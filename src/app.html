@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <link rel="icon" href="%sveltekit.assets%/favicon.png" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ClassMate</title>
+    <script>
+      // Initiales Theme vor dem ersten Paint setzen (mode-watcher-Defaults:
+      // localStorage-Key "mode-watcher-mode", Default "system", Klasse "dark" auf <html>).
+      (() => {
+        try {
+          const mode = localStorage.getItem("mode-watcher-mode") || "system";
+          const dark =
+            mode === "dark" ||
+            (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.classList.toggle("dark", dark);
+          document.documentElement.style.colorScheme = dark ? "dark" : "light";
+        } catch (e) {}
+      })();
+      // Akzentfarbe vor dem ersten Paint setzen (localStorage-Key "classmate-settings",
+      // gespiegelt von app-settings.svelte.ts; unbekannte Werte fallen auf den :root-Default zurück).
+      (() => {
+        try {
+          const raw = localStorage.getItem("classmate-settings");
+          const accent = raw ? JSON.parse(raw)?.accent : null;
+          if (typeof accent === "string") document.documentElement.dataset.accent = accent;
+        } catch (e) {}
+      })();
+    </script>
+    %sveltekit.head%
+  </head>
+  <body data-sveltekit-preload-data="hover">
+    <div style="display: contents">%sveltekit.body%</div>
+  </body>
+</html>

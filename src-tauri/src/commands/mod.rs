@@ -1,0 +1,5352 @@
+use std::collections::HashMap;
+use std::sync::MutexGuard;
+
+use rusqlite::{ffi, params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::grading::{
+    RoundingMode, SchemeKind, is_valid_scheme_value, percent_from_points, value_from_percent,
+    weight_share, weighted_average,
+};
+use crate::state::AppState;
+
+const MAX_CLASS_NAME_LEN: usize = 100;
+const MAX_SUBJECT_NAME_LEN: usize = 100;
+const MAX_PERSON_NAME_LEN: usize = 100;
+const MAX_EXAM_KIND_LEN: usize = 50;
+const MAX_EXAM_TITLE_LEN: usize = 200;
+const MAX_TASK_TITLE_LEN: usize = 200;
+const MAX_NOTE_LEN: usize = 500;
+const MAX_SCHEME_NAME_LEN: usize = 100;
+
+/// Feste Notentypen für Einzelnoten (CHECK-Constraint in Migration 0004).
+pub const GRADE_TYPES: [&str; 3] = ["muendlich", "heft", "sonstige"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Class {
+    pub id: i64,
+    pub name: String,
+    /// Notenschema der Klasse (Bewertungssystem), siehe grading_schemes.
+    pub grading_scheme_id: i64,
+    /// Archiv-Flag (Migration 0007): archivierte Klassen erscheinen in keinem
+    /// Standard-View (Listen, Dashboard, Dropdowns), sondern nur im Archiv-Bereich.
+    pub archived: bool,
+}
+
+/// Ein Notenschema (Bewertungssystem) inkl. seiner Schwellenzeilen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GradingScheme {
+    pub id: i64,
+    pub name: String,
+    /// 'grade' (Noten, kleiner ist besser) oder 'points' (Notenpunkte, größer ist besser).
+    pub kind: SchemeKind,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub step: f64,
+    /// 'none' oder 'ceil' (Prozentwert vor der Schwellenabfrage aufrunden, BW).
+    pub rounding_mode: RoundingMode,
+    /// Schwellenzeilen (value, min_percent), aufsteigend nach value.
+    pub thresholds: Vec<SchemeThreshold>,
+}
+
+/// Eine Schwellenzeile eines Notenschemas: Wert `value` ab Prozentanteil `min_percent`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemeThreshold {
+    pub scheme_id: i64,
+    pub value: f64,
+    pub min_percent: f64,
+}
+
+/// Eingabe für add_grading_scheme / update_grading_scheme (Command-Argumente camelCase).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewGradingScheme {
+    pub name: String,
+    pub kind: SchemeKind,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub step: f64,
+    pub rounding_mode: RoundingMode,
+    pub thresholds: Vec<NewSchemeThreshold>,
+}
+
+/// Eine Schwellenzeile in der Eingabe (ohne scheme_id — die setzt der Command).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSchemeThreshold {
+    pub value: f64,
+    pub min_percent: f64,
+}
+
+/// Auswirkung eines Schema-Wechsels auf die bestehenden Noten einer Klasse
+/// (für die Warnung im Edit-Dialog).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemeChangeImpact {
+    /// Noten der Klasse insgesamt.
+    pub total_grades: i64,
+    /// Noten, die im neuen Schema außerhalb des Wertebereichs/Rasters liegen.
+    pub out_of_range: i64,
+}
+
+/// Aus der DB geladenes Schema: Skala + Schwellen als (value, min_percent)-Paare.
+struct LoadedScheme {
+    id: i64,
+    name: String,
+    kind: SchemeKind,
+    min_value: f64,
+    max_value: f64,
+    step: f64,
+    rounding_mode: RoundingMode,
+    thresholds: Vec<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Student {
+    pub id: i64,
+    pub class_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+}
+
+/// Ein Schüler für die Bulk-Anlage. Serde erwartet camelCase-Felder, damit das
+/// Frontend (ipc.ts) die gleiche Konvention wie bei den Command-Argumenten hat.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewStudent {
+    pub first_name: String,
+    pub last_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subject {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Exam {
+    pub id: i64,
+    pub subject_id: i64,
+    pub class_id: i64,
+    pub date: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub weighting: f64,
+    /// Gesamtpunktzahl der Arbeit (Nenner für den Prozentwert im Punktesystem), sonst NULL.
+    pub max_points: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grade {
+    pub id: i64,
+    pub subject_id: i64,
+    pub class_id: i64,
+    pub student_id: i64,
+    pub exam_id: Option<i64>,
+    pub value: f64,
+    pub date: String,
+    pub note: Option<String>,
+    /// Gewichtung — nur für Einzelnoten relevant (exam_id NULL); bei
+    /// Klassenarbeitsnoten bleibt die Gewichtung der Arbeit (exams.weighting) maßgeblich.
+    pub weighting: f64,
+    /// Notentyp einer Einzelnote: 'muendlich', 'heft' oder 'sonstige'.
+    pub grade_type: String,
+}
+
+/// Eine Einzelnote (exam_id IS NULL) inkl. Fachname für die Anzeige im Dialog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndividualGrade {
+    pub id: i64,
+    pub subject_id: i64,
+    pub subject_name: String,
+    pub class_id: i64,
+    pub student_id: i64,
+    pub value: f64,
+    pub weighting: f64,
+    pub grade_type: String,
+    pub date: String,
+    pub note: Option<String>,
+}
+
+/// Eine Zeile der Leistungs-Übersicht: `value` ist `None`, wenn noch keine Note vergeben wurde.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamOverviewEntry {
+    pub student_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub value: Option<f64>,
+}
+
+/// Gewichteter Notenschnitt eines Schülers in einem Fach: `average` ist `None`,
+/// wenn der Schüler in diesem Fach noch keine Noten über Leistungen hat.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudentAverage {
+    pub student_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub average: Option<f64>,
+}
+
+/// Eine Spalte der Klassen-Übersicht: eine Leistung der Klasse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassOverviewColumn {
+    pub exam_id: i64,
+    pub subject_id: i64,
+    pub subject_name: String,
+    pub kind: String,
+    pub date: String,
+    /// Gewichtung der Leistung für gewichtete Schnitte.
+    pub weighting: f64,
+    /// Prozentuale Wirkung der Gewichtung im Fach der Klasse:
+    /// `weighting / Gesamtgewicht aller Noten des Fachs in der Klasse`
+    /// (Klassenarbeits-Gewichtungen + Einzelnoten-Gewichtungen), als Anteil 0..=1.
+    pub weight_percent: Option<f64>,
+}
+
+/// Eine Zeile der Klassen-Übersicht: ein Schüler der Klasse mit je einer Note pro Spalte
+/// (`values[i]` gehört zu `columns[i]`); `None` = keine Note vergeben. `individual_grades`
+/// sind die Einzelnoten des Schülers (keine Raster-Spalten, fließen aber in den Schnitt ein).
+/// `average` ist der gewichtete Schnitt über ALLE Noten des Schülers in der Klasse
+/// (Klassenarbeitsnoten mit `exams.weighting`, Einzelnoten mit `grades.weighting`,
+/// berechnet im Backend via `weighted_average`); `None`, wenn keine Note vorliegt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassOverviewRow {
+    pub student_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub values: Vec<Option<f64>>,
+    pub individual_grades: Vec<IndividualGrade>,
+    pub average: Option<f64>,
+}
+
+/// Notenmatrix einer Klasse: Spalten = Leistungen, Zeilen = Schüler.
+/// `class_average` ist der gewichtete Klassenschnitt über alle erfassten Noten der
+/// Klasse (Klassenarbeiten UND Einzelnoten); `None`, wenn keine Noten vorliegen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassOverview {
+    /// Notenschema der Klasse (Bewertungssystem für Anzeige/Sortierung der Werte).
+    pub grading_scheme_id: i64,
+    pub columns: Vec<ClassOverviewColumn>,
+    pub rows: Vec<ClassOverviewRow>,
+    pub class_average: Option<f64>,
+}
+
+/// Eine Aufgabe einer Leistung (Punktesystem).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamTask {
+    pub id: i64,
+    pub exam_id: i64,
+    pub nr: i64,
+    pub title: Option<String>,
+    pub max_points: f64,
+}
+
+/// Ein eingetragener Punktwert eines Schülers für eine Aufgabe.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskPoint {
+    pub id: i64,
+    pub task_id: i64,
+    pub student_id: i64,
+    pub points: f64,
+}
+
+/// Eine Aufgaben-Spalte der Punkte-Übersicht einer Leistung.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamPointOverviewTask {
+    pub id: i64,
+    pub nr: i64,
+    pub title: Option<String>,
+    pub max_points: f64,
+}
+
+/// Eine Schülerzeile der Punkte-Übersicht: `points[i]` gehört zu `tasks[i]` (NULL = nicht
+/// eingetragen). `sum` und `grade` sind NULL, solange nicht für alle Aufgaben Punkte vorliegen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamPointOverviewRow {
+    pub student_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub points: Vec<Option<f64>>,
+    pub sum: Option<f64>,
+    pub grade: Option<f64>,
+}
+
+/// EIN Aufruf für die Punkte-Übersicht einer Leistung: Aufgaben als Spalten,
+/// Schüler der Klasse als Zeilen mit Punktwerten, Summe und berechneter Note.
+/// Die Note wird über das Notenschema der Klasse umgerechnet (Prozentanteil -> Schema-Wert).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamPointOverview {
+    pub exam_id: i64,
+    pub tasks: Vec<ExamPointOverviewTask>,
+    pub max_points: Option<f64>,
+    /// Notenschema der Klasse dieser Leistung (inkl. Schwellen für Anzeige/Notenspiegel).
+    pub scheme: GradingScheme,
+    pub rows: Vec<ExamPointOverviewRow>,
+}
+
+/// Eine anstehende Leistung (Datum heute oder in der Zukunft) für das Dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardUpcomingExam {
+    pub exam_id: i64,
+    pub class_id: i64,
+    pub class_name: String,
+    pub subject_name: String,
+    pub date: String,
+    pub kind: String,
+    pub title: Option<String>,
+}
+
+/// Eine vergangene Leistung mit noch fehlenden Noten inkl. Erfassungs-Zähler.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardIncompleteExam {
+    pub exam_id: i64,
+    pub class_id: i64,
+    pub class_name: String,
+    pub subject_name: String,
+    pub date: String,
+    pub kind: String,
+    pub title: Option<String>,
+    /// Schüler der Klasse mit erfasster Note.
+    pub entered: i64,
+    /// Schüler der Klasse insgesamt.
+    pub total: i64,
+}
+
+/// Eine Klasse des Dashboards: Schülerzahl und gewichteter Klassenschnitt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardClass {
+    pub class_id: i64,
+    pub name: String,
+    /// Notenschema der Klasse (Bewertungssystem für die Anzeige des Schnitts).
+    pub grading_scheme_id: i64,
+    pub student_count: i64,
+    /// Gewichteter Klassenschnitt über alle Noten der Klasse (KA + Einzelnoten);
+    /// `None`, wenn keine Noten vorliegen.
+    pub class_average: Option<f64>,
+}
+
+/// Eine zuletzt erfasste Note (Klassenarbeits- oder Einzelnote) für das Dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardRecentGrade {
+    pub grade_id: i64,
+    pub student_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub class_id: i64,
+    pub class_name: String,
+    pub subject_name: String,
+    pub exam_id: Option<i64>,
+    /// Art der Leistung bei Klassenarbeitsnoten (exams.kind), sonst der Notentyp
+    /// der Einzelnote (grades.grade_type: 'muendlich' | 'heft' | 'sonstige').
+    pub kind: String,
+    pub value: f64,
+    pub date: String,
+}
+
+/// EIN read-only Aufruf für das Dashboard: anstehende und unvollständige Leistungen,
+/// Klassen mit Schülerzahl und Klassenschnitt sowie die zuletzt erfassten Noten.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardSummary {
+    pub upcoming_exams: Vec<DashboardUpcomingExam>,
+    pub incomplete_exams: Vec<DashboardIncompleteExam>,
+    pub classes: Vec<DashboardClass>,
+    pub recent_grades: Vec<DashboardRecentGrade>,
+}
+
+fn to_err(e: rusqlite::Error) -> String {
+    e.to_string()
+}
+
+/// Kontext, in dem ein Datenbankfehler auftritt, damit Constraint-Verletzungen
+/// in verständliche Meldungen übersetzt werden können.
+#[derive(Clone, Copy)]
+enum DbContext {
+    Class,
+    Subject,
+    Student,
+    Exam,
+    Grade,
+    ExamTask,
+    TaskPoint,
+    GradingScheme,
+}
+
+impl DbContext {
+    fn unique_message(self) -> &'static str {
+        match self {
+            DbContext::Class => "Eine Klasse mit diesem Namen existiert bereits.",
+            DbContext::Subject => "Ein Fach mit diesem Namen existiert bereits.",
+            DbContext::GradingScheme => "Ein Notenschema mit diesem Namen existiert bereits.",
+            DbContext::ExamTask => {
+                "Eine Aufgabe mit dieser Nummer existiert bereits in dieser Klassenarbeit."
+            }
+            DbContext::TaskPoint => {
+                "Für diese Aufgabe und diesen Schüler sind bereits Punkte eingetragen."
+            }
+            _ => "Ein Datensatz mit diesen Angaben existiert bereits.",
+        }
+    }
+
+    fn foreign_key_message(self) -> &'static str {
+        match self {
+            DbContext::Class => {
+                "Die Klasse wird noch von Schülern, Klassenarbeiten oder Noten verwendet."
+            }
+            DbContext::Subject => {
+                "Das Fach wird noch von Klassenarbeiten oder Noten verwendet."
+            }
+            DbContext::Student => "Die gewählte Klasse existiert nicht.",
+            DbContext::Exam => "Das gewählte Fach oder die gewählte Klasse existiert nicht.",
+            DbContext::Grade => {
+                "Die verknüpfte Klassenarbeit, der Schüler, die Klasse oder das Fach existiert nicht."
+            }
+            DbContext::ExamTask => "Die gewählte Klassenarbeit existiert nicht.",
+            DbContext::TaskPoint => "Die gewählte Aufgabe oder der gewählte Schüler existiert nicht.",
+            DbContext::GradingScheme => "Das gewählte Notenschema existiert nicht.",
+        }
+    }
+}
+
+/// Übersetzt UNIQUE- und Fremdschlüssel-Verletzungen in Klartext;
+/// alle anderen DB-Fehler werden unverändert durchgereicht.
+fn db_err(ctx: DbContext) -> impl Fn(rusqlite::Error) -> String {
+    move |e| {
+        if let rusqlite::Error::SqliteFailure(err, _) = &e {
+            match err.extended_code {
+                ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
+                    return ctx.unique_message().to_string();
+                }
+                ffi::SQLITE_CONSTRAINT_FOREIGNKEY => return ctx.foreign_key_message().to_string(),
+                _ => {}
+            }
+        }
+        e.to_string()
+    }
+}
+
+fn lock_conn<'a>(state: &'a State<'_, AppState>) -> Result<MutexGuard<'a, Connection>, String> {
+    state
+        .db
+        .lock()
+        .map_err(|_| "database lock poisoned".to_string())
+}
+
+fn row_exists<P: rusqlite::Params>(conn: &Connection, sql: &str, args: P) -> Result<bool, String> {
+    conn.query_row(sql, args, |row| row.get(0)).map_err(to_err)
+}
+
+fn class_exists(conn: &Connection, id: i64) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM classes WHERE id = ?1)",
+        params![id],
+    )
+}
+
+/// Archiv-Flag einer Klasse (Migration 0007).
+fn class_archived(conn: &Connection, id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT archived FROM classes WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .map_err(to_err)
+}
+
+fn student_exists(conn: &Connection, id: i64) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM students WHERE id = ?1)",
+        params![id],
+    )
+}
+
+fn subject_exists(conn: &Connection, id: i64) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM subjects WHERE id = ?1)",
+        params![id],
+    )
+}
+
+fn exam_exists(conn: &Connection, id: i64) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM exams WHERE id = ?1)",
+        params![id],
+    )
+}
+
+fn scheme_exists(conn: &Connection, id: i64) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM grading_schemes WHERE id = ?1)",
+        params![id],
+    )
+}
+
+/// Lädt ein Notenschema inkl. Schwellenzeilen (value, min_percent) aus der DB.
+fn load_scheme(conn: &Connection, scheme_id: i64) -> Result<LoadedScheme, String> {
+    let (name, kind, min_value, max_value, step, rounding_mode) = conn
+        .query_row(
+            "SELECT name, kind, min_value, max_value, step, rounding_mode
+             FROM grading_schemes WHERE id = ?1",
+            params![scheme_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Kein Notenschema mit der ID {scheme_id} gefunden."))?;
+    let kind = SchemeKind::parse(&kind)
+        .ok_or_else(|| format!("Ungültiger Schema-Typ „{kind}“ in der Datenbank."))?;
+    let rounding_mode = RoundingMode::parse(&rounding_mode)
+        .ok_or_else(|| format!("Ungültiger Rundungsmodus „{rounding_mode}“ in der Datenbank."))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT value, min_percent FROM grading_scheme_thresholds
+             WHERE scheme_id = ?1 ORDER BY value",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![scheme_id], |row| {
+            Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_err)?;
+    let thresholds = rows.collect::<Result<Vec<_>, _>>().map_err(to_err)?;
+    drop(stmt);
+    Ok(LoadedScheme {
+        id: scheme_id,
+        name,
+        kind,
+        min_value,
+        max_value,
+        step,
+        rounding_mode,
+        thresholds,
+    })
+}
+
+/// Lädt das Notenschema einer Klasse.
+fn class_scheme(conn: &Connection, class_id: i64) -> Result<LoadedScheme, String> {
+    let scheme_id: i64 = conn
+        .query_row(
+            "SELECT grading_scheme_id FROM classes WHERE id = ?1",
+            params![class_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    load_scheme(conn, scheme_id)
+}
+
+/// DTO eines Schemas inkl. Schwellen, aus einem LoadedScheme gebaut.
+fn scheme_dto(s: &LoadedScheme) -> GradingScheme {
+    GradingScheme {
+        id: s.id,
+        name: s.name.clone(),
+        kind: s.kind,
+        min_value: s.min_value,
+        max_value: s.max_value,
+        step: s.step,
+        rounding_mode: s.rounding_mode,
+        thresholds: s
+            .thresholds
+            .iter()
+            .map(|(value, min_percent)| SchemeThreshold {
+                scheme_id: s.id,
+                value: *value,
+                min_percent: *min_percent,
+            })
+            .collect(),
+    }
+}
+
+/// Dezimalzahl mit deutschem Komma (1.0 -> „1“, 0.25 -> „0,25“) für Fehlermeldungen.
+fn fmt_de(x: f64) -> String {
+    format!("{x}").replace('.', ",")
+}
+
+fn class_name_taken(conn: &Connection, name: &str, exclude_id: Option<i64>) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM classes WHERE name = ?1 AND (?2 IS NULL OR id != ?2))",
+        params![name, exclude_id],
+    )
+}
+
+fn subject_name_taken(conn: &Connection, name: &str, exclude_id: Option<i64>) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM subjects WHERE name = ?1 AND (?2 IS NULL OR id != ?2))",
+        params![name, exclude_id],
+    )
+}
+
+fn map_class(row: &Row<'_>) -> rusqlite::Result<Class> {
+    Ok(Class {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        grading_scheme_id: row.get(2)?,
+        archived: row.get(3)?,
+    })
+}
+
+fn map_student(row: &Row<'_>) -> rusqlite::Result<Student> {
+    Ok(Student {
+        id: row.get(0)?,
+        class_id: row.get(1)?,
+        first_name: row.get(2)?,
+        last_name: row.get(3)?,
+    })
+}
+
+fn map_subject(row: &Row<'_>) -> rusqlite::Result<Subject> {
+    Ok(Subject {
+        id: row.get(0)?,
+        name: row.get(1)?,
+    })
+}
+
+fn map_exam(row: &Row<'_>) -> rusqlite::Result<Exam> {
+    Ok(Exam {
+        id: row.get(0)?,
+        subject_id: row.get(1)?,
+        class_id: row.get(2)?,
+        date: row.get(3)?,
+        kind: row.get(4)?,
+        title: row.get(5)?,
+        weighting: row.get(6)?,
+        max_points: row.get(7)?,
+    })
+}
+
+fn map_grade(row: &Row<'_>) -> rusqlite::Result<Grade> {
+    Ok(Grade {
+        id: row.get(0)?,
+        subject_id: row.get(1)?,
+        class_id: row.get(2)?,
+        student_id: row.get(3)?,
+        exam_id: row.get(4)?,
+        value: row.get(5)?,
+        date: row.get(6)?,
+        note: row.get(7)?,
+        weighting: row.get(8)?,
+        grade_type: row.get(9)?,
+    })
+}
+
+fn map_individual_grade(row: &Row<'_>) -> rusqlite::Result<IndividualGrade> {
+    Ok(IndividualGrade {
+        id: row.get(0)?,
+        subject_id: row.get(1)?,
+        subject_name: row.get(2)?,
+        class_id: row.get(3)?,
+        student_id: row.get(4)?,
+        value: row.get(5)?,
+        weighting: row.get(6)?,
+        grade_type: row.get(7)?,
+        date: row.get(8)?,
+        note: row.get(9)?,
+    })
+}
+
+/// Spaltenliste für SELECTs auf `grades`, passend zu map_grade.
+const GRADE_COLUMNS: &str =
+    "id, subject_id, class_id, student_id, exam_id, value, date, note, weighting, grade_type";
+
+fn map_exam_task(row: &Row<'_>) -> rusqlite::Result<ExamTask> {
+    Ok(ExamTask {
+        id: row.get(0)?,
+        exam_id: row.get(1)?,
+        nr: row.get(2)?,
+        title: row.get(3)?,
+        max_points: row.get(4)?,
+    })
+}
+
+fn check_text_len(value: &str, max_len: usize, field_label: &str) -> Result<(), String> {
+    if value.chars().count() > max_len {
+        return Err(format!(
+            "{field_label} darf höchstens {max_len} Zeichen lang sein."
+        ));
+    }
+    Ok(())
+}
+
+fn required_text(value: &str, max_len: usize, field_label: &str) -> Result<String, String> {
+    let trimmed = value.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("{field_label} darf nicht leer sein."));
+    }
+    check_text_len(&trimmed, max_len, field_label)?;
+    Ok(trimmed)
+}
+
+fn optional_text(
+    value: Option<String>,
+    max_len: usize,
+    field_label: &str,
+) -> Result<Option<String>, String> {
+    let trimmed = value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    if let Some(v) = &trimmed {
+        check_text_len(v, max_len, field_label)?;
+    }
+    Ok(trimmed)
+}
+
+fn is_valid_iso_date(date: &str) -> bool {
+    let mut parts = date.split('-');
+    let (Some(y), Some(m), Some(d), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(y, 4) || !digits(m, 2) || !digits(d, 2) {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (y.parse::<i64>(), m.parse::<u32>(), d.parse::<u32>())
+    else {
+        return false;
+    };
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
+    };
+    (1..=days_in_month).contains(&day)
+}
+
+fn valid_date(value: &str, field_label: &str) -> Result<String, String> {
+    let date = value.trim().to_string();
+    if date.is_empty() {
+        return Err(format!("{field_label} darf nicht leer sein."));
+    }
+    if !is_valid_iso_date(&date) {
+        return Err(format!(
+            "{field_label} muss ein gültiges Kalenderdatum im Format JJJJ-MM-TT sein."
+        ));
+    }
+    Ok(date)
+}
+
+fn valid_weighting(weighting: Option<f64>) -> Result<f64, String> {
+    match weighting {
+        Some(w) if !w.is_finite() || w <= 0.0 => {
+            Err("Gewichtung muss eine positive Zahl sein (größer als 0).".to_string())
+        }
+        Some(w) => Ok(w),
+        None => Ok(1.0),
+    }
+}
+
+/// Scheme-aware Validierung eines Notenwerts: Der Wert muss auf der Skala des Schemas
+/// liegen — endlich, innerhalb [min_value, max_value] und auf dem Schritt-Raster
+/// (z. B. Noten 1-6 in 0,25-Schritten oder Notenpunkte 15-0 in 1er-Schritten).
+fn valid_grade_value(scheme: &LoadedScheme, value: f64) -> Result<f64, String> {
+    if !value.is_finite() {
+        return Err("Notenwert muss eine gültige Zahl sein.".to_string());
+    }
+    if !is_valid_scheme_value(scheme.min_value, scheme.max_value, scheme.step, value) {
+        return Err(format!(
+            "Notenwert muss zwischen {} und {} liegen und auf dem Schritt-Raster von {} liegen (Schema „{}“).",
+            fmt_de(scheme.min_value),
+            fmt_de(scheme.max_value),
+            fmt_de(scheme.step),
+            scheme.name
+        ));
+    }
+    Ok(value)
+}
+
+/// Validiert die Skalen-Parameter und Schwellenzeilen eines Notenschemas (add/update).
+/// Regeln: min < max, step > 0 und (max - min) glatt durch step teilbar; Werte endlich,
+/// innerhalb der Skala und auf dem Raster; min_percent in 0..=100; Werte eindeutig;
+/// mindestens eine Zeile für min_value und max_value; min_percent streng monoton in
+/// der Richtung des kind ('points': mit steigendem Wert steigend, 'grade': fallend —
+/// keine Überlappung).
+fn valid_scheme_input(
+    name: &str,
+    kind: SchemeKind,
+    min_value: f64,
+    max_value: f64,
+    step: f64,
+    thresholds: &[(f64, f64)],
+) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Der Schemaname darf nicht leer sein.".to_string());
+    }
+    check_text_len(name, MAX_SCHEME_NAME_LEN, "Schemaname")?;
+    for v in [min_value, max_value, step] {
+        if !v.is_finite() {
+            return Err("Skalenwerte (min, max, Schritt) müssen gültige Zahlen sein.".to_string());
+        }
+    }
+    if min_value >= max_value {
+        return Err("Der Minimalwert muss kleiner als der Maximalwert sein.".to_string());
+    }
+    if step <= 0.0 {
+        return Err("Die Schrittweite muss größer als 0 sein.".to_string());
+    }
+    let steps = (max_value - min_value) / step;
+    if (steps - steps.round()).abs() > 1e-6 {
+        return Err(
+            "Der Abstand von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein."
+                .to_string(),
+        );
+    }
+    if thresholds.is_empty() {
+        return Err("Das Schema braucht mindestens eine Schwellenzeile.".to_string());
+    }
+    let mut sorted: Vec<(f64, f64)> = thresholds.to_vec();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut prev: Option<(f64, f64)> = None;
+    for (value, min_percent) in &sorted {
+        if !value.is_finite() || !min_percent.is_finite() {
+            return Err("Schwellenwerte müssen gültige Zahlen sein.".to_string());
+        }
+        if !is_valid_scheme_value(min_value, max_value, step, *value) {
+            return Err(format!(
+                "Schwellenwert {} liegt nicht auf der Skala ({} bis {}, Schritt {}).",
+                fmt_de(*value),
+                fmt_de(min_value),
+                fmt_de(max_value),
+                fmt_de(step)
+            ));
+        }
+        if !(*min_percent >= 0.0 && *min_percent <= 100.0) {
+            return Err(format!(
+                "Der Prozentwert {} muss zwischen 0 und 100 liegen.",
+                fmt_de(*min_percent)
+            ));
+        }
+        if let Some((p_value, p_percent)) = prev {
+            if (p_value - value).abs() <= 1e-9 {
+                return Err(format!(
+                    "Der Schwellenwert {} kommt doppelt vor.",
+                    fmt_de(*value)
+                ));
+            }
+            // Strenge Monotonie in der Richtung des kind: 'points' — höherer Wert braucht
+            // höhere Schwelle; 'grade' — höherer (schlechterer) Wert niedrigere Schwelle.
+            let increasing = match kind {
+                SchemeKind::Points => *min_percent > p_percent,
+                SchemeKind::Grade => *min_percent < p_percent,
+            };
+            if !increasing {
+                return Err(
+                    "Die Prozentwerte der Schwellen müssen streng monoton sein (bei Notenpunkte: mit steigendem Wert steigend, bei Noten: fallend) — Überlappungen sind nicht erlaubt."
+                        .to_string(),
+                );
+            }
+        }
+        prev = Some((*value, *min_percent));
+    }
+    // Mindestens eine Zeile für min_value und max_value.
+    let has = |target: f64| sorted.iter().any(|(v, _)| (v - target).abs() <= 1e-9);
+    if !has(min_value) || !has(max_value) {
+        return Err(
+            "Es fehlt eine Schwellenzeile für den Minimal- oder Maximalwert der Skala.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Notentyp einer Einzelnote: einer der festen Werte aus GRADE_TYPES.
+fn valid_grade_type(grade_type: &str) -> Result<&str, String> {
+    if GRADE_TYPES.contains(&grade_type) {
+        Ok(grade_type)
+    } else {
+        Err(format!(
+            "Ungültiger Notentyp „{grade_type}“. Erlaubt sind: mündlich, heft, sonstige."
+        ))
+    }
+}
+
+/// Maximale Punktzahl einer Aufgabe: endlich und größer als 0.
+fn valid_task_max_points(max_points: f64) -> Result<f64, String> {
+    if !max_points.is_finite() || max_points <= 0.0 {
+        return Err("Maximale Punktzahl muss eine positive Zahl sein (größer als 0).".to_string());
+    }
+    Ok(max_points)
+}
+
+/// Optionale Gesamtpunktzahl einer Leistung: NULL oder endlich und größer als 0.
+fn valid_exam_max_points(max_points: Option<f64>) -> Result<Option<f64>, String> {
+    match max_points {
+        Some(p) => valid_task_max_points(p).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Punktwert eines Schülers: muss im Bereich 0..=max_points der Aufgabe liegen.
+fn valid_task_points(points: f64, max_points: f64) -> Result<f64, String> {
+    if !points.is_finite() {
+        return Err("Punktzahl muss eine gültige Zahl sein.".to_string());
+    }
+    if !(0.0..=max_points).contains(&points) {
+        return Err(format!(
+            "Punktzahl muss zwischen 0 und {max_points} liegen."
+        ));
+    }
+    Ok(points)
+}
+
+/// Notenwert einer Leistung aus der Punktsumme über das Notenschema der Klasse:
+/// Prozentanteil = Punktsumme / Nenner * 100, dann Schwellentabelle des Schemas.
+/// Nenner ist `exams.max_points`, hilfsweise die Summe der Aufgaben-Maxima.
+/// Liefert `None`, wenn kein Nenner bestimmbar ist (dann bleibt eine ggf. vorhandene
+/// manuelle Note unangetastet).
+fn scheme_value_for_sum(
+    scheme: &LoadedScheme,
+    sum_points: f64,
+    max_points: Option<f64>,
+    tasks_max_sum: f64,
+) -> Option<f64> {
+    let denominator = match max_points {
+        Some(mp) if mp.is_finite() && mp > 0.0 => mp,
+        _ if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 => tasks_max_sum,
+        _ => return None,
+    };
+    let percent = percent_from_points(sum_points, denominator)?;
+    value_from_percent(
+        scheme.kind,
+        scheme.rounding_mode,
+        scheme.min_value,
+        scheme.max_value,
+        &scheme.thresholds,
+        percent,
+    )
+}
+
+/// Berechnet die Note eines Schülers für eine Leistung aus den eingetragenen
+/// Aufgabenpunkten und schreibt sie als Upsert in `grades` (bleibt Quelle für den
+/// Schüler-Schnitt). Die Umrechnung läuft über das Notenschema der Klasse:
+/// Prozentanteil der Punktsumme -> Schema-Wert (siehe `scheme_value_for_sum`).
+/// Fehlen für eine Aufgabe die Punkte, ergibt das keine Note (NULL) und ein ggf.
+/// vorhandener Datensatz wird entfernt. Ohne Aufgaben bzw. ohne bestimmbaren Nenner
+/// (max_points/Summe der Aufgaben-Maxima) bleiben vorhandene Noten unangetastet.
+/// Läuft innerhalb der übergebenen Connection/Transaction.
+fn recompute_exam_grade(conn: &Connection, exam_id: i64, student_id: i64) -> Result<(), String> {
+    let (subject_id, class_id, date, max_points) = conn
+        .query_row(
+            "SELECT subject_id, class_id, date, max_points FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
+                ))
+            },
+        )
+        .map_err(to_err)?;
+    let scheme = class_scheme(conn, class_id)?;
+    let task_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    // Ohne Aufgaben kann keine Summe gebildet werden — vorhandene Noten unangetastet lassen.
+    if task_count == 0 {
+        return Ok(());
+    }
+    let tasks_max_sum: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(max_points), 0.0) FROM exam_tasks WHERE exam_id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    // Summe nur, wenn für ALLE Aufgaben der Arbeit Punkte eingetragen sind.
+    let missing: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM exam_tasks t
+                 WHERE t.exam_id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM task_points p
+                       WHERE p.task_id = t.id AND p.student_id = ?2
+                   )
+             )",
+            params![exam_id, student_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    let grade: Option<f64> = if missing == 0 {
+        let sum: f64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(p.points), 0.0)
+                 FROM exam_tasks t
+                 JOIN task_points p ON p.task_id = t.id
+                 WHERE t.exam_id = ?1 AND p.student_id = ?2",
+                params![exam_id, student_id],
+                |row| row.get(0),
+            )
+            .map_err(to_err)?;
+        scheme_value_for_sum(&scheme, sum, max_points, tasks_max_sum)
+    } else {
+        None
+    };
+    let existing_grade_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM grades WHERE exam_id = ?1 AND student_id = ?2",
+            params![exam_id, student_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_err)?;
+    match (grade, existing_grade_id) {
+        (Some(value), Some(grade_id)) => {
+            conn.execute(
+                "UPDATE grades SET subject_id = ?1, class_id = ?2, value = ?3, date = ?4 WHERE id = ?5",
+                params![subject_id, class_id, value, date, grade_id],
+            )
+            .map_err(db_err(DbContext::Grade))?;
+        }
+        (Some(value), None) => {
+            conn.execute(
+                "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![subject_id, class_id, student_id, exam_id, value, date],
+            )
+            .map_err(db_err(DbContext::Grade))?;
+        }
+        (None, Some(grade_id)) => {
+            // Fehlende Punkte ergeben keine Note: berechneten Datensatz entfernen.
+            conn.execute("DELETE FROM grades WHERE id = ?1", params![grade_id])
+                .map_err(to_err)?;
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// Berechnet die Noten aller Schüler der Klasse einer Leistung neu
+/// (z. B. nach Änderungen an Aufgaben oder Notenschwellen).
+fn recompute_all_exam_grades(conn: &Connection, exam_id: i64) -> Result<(), String> {
+    let class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM students WHERE class_id = ?1")
+        .map_err(to_err)?;
+    let student_ids = stmt
+        .query_map(params![class_id], |row| row.get::<_, i64>(0))
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+    for student_id in student_ids {
+        recompute_exam_grade(conn, exam_id, student_id)?;
+    }
+    Ok(())
+}
+
+// ---------- Notenschemata ----------
+
+/// Default-Schema für neue Klassen: das erste 'grade'-Schema (Seed: „Noten (1-6)“).
+fn default_scheme_id(conn: &Connection) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT id FROM grading_schemes WHERE kind = 'grade' ORDER BY id LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(to_err)?
+    .ok_or_else(|| "Kein Noten-Schema (kind 'grade') in der Datenbank gefunden.".to_string())
+}
+
+#[tauri::command]
+pub fn list_grading_schemes(state: State<'_, AppState>) -> Result<Vec<GradingScheme>, String> {
+    let conn = lock_conn(&state)?;
+    let mut stmt = conn
+        .prepare("SELECT id FROM grading_schemes ORDER BY name COLLATE NOCASE, id")
+        .map_err(to_err)?;
+    let ids = stmt
+        .query_map([], |row| row.get::<_, i64>(0))
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+    ids.iter().map(|id| Ok(scheme_dto(&load_scheme(&conn, *id)?))).collect()
+}
+
+#[tauri::command]
+pub fn add_grading_scheme(
+    state: State<'_, AppState>,
+    scheme: NewGradingScheme,
+) -> Result<GradingScheme, String> {
+    let name = required_text(&scheme.name, MAX_SCHEME_NAME_LEN, "Schemaname")?;
+    let thresholds: Vec<(f64, f64)> = scheme
+        .thresholds
+        .iter()
+        .map(|t| (t.value, t.min_percent))
+        .collect();
+    valid_scheme_input(
+        &name,
+        scheme.kind,
+        scheme.min_value,
+        scheme.max_value,
+        scheme.step,
+        &thresholds,
+    )?;
+    let mut conn = lock_conn(&state)?;
+    let taken: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM grading_schemes WHERE name = ?1",
+            params![&name],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if taken > 0 {
+        return Err(format!("Ein Notenschema namens „{name}“ existiert bereits."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO grading_schemes (name, kind, min_value, max_value, step, rounding_mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            &name,
+            scheme.kind.as_str(),
+            scheme.min_value,
+            scheme.max_value,
+            scheme.step,
+            scheme.rounding_mode.as_str(),
+        ],
+    )
+    .map_err(db_err(DbContext::GradingScheme))?;
+    let scheme_id = tx.last_insert_rowid();
+    insert_thresholds(&tx, scheme_id, &thresholds)?;
+    let loaded = load_scheme(&tx, scheme_id)?;
+    let dto = scheme_dto(&loaded);
+    tx.commit().map_err(to_err)?;
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn update_grading_scheme(
+    state: State<'_, AppState>,
+    id: i64,
+    scheme: NewGradingScheme,
+) -> Result<GradingScheme, String> {
+    let name = required_text(&scheme.name, MAX_SCHEME_NAME_LEN, "Schemaname")?;
+    let thresholds: Vec<(f64, f64)> = scheme
+        .thresholds
+        .iter()
+        .map(|t| (t.value, t.min_percent))
+        .collect();
+    valid_scheme_input(
+        &name,
+        scheme.kind,
+        scheme.min_value,
+        scheme.max_value,
+        scheme.step,
+        &thresholds,
+    )?;
+    let mut conn = lock_conn(&state)?;
+    if !scheme_exists(&conn, id)? {
+        return Err(format!("Kein Notenschema mit der ID {id} gefunden."));
+    }
+    let taken: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM grading_schemes WHERE name = ?1 AND id != ?2",
+            params![&name, id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if taken > 0 {
+        return Err(format!("Ein Notenschema namens „{name}“ existiert bereits."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE grading_schemes SET name = ?1, kind = ?2, min_value = ?3, max_value = ?4,
+                                    step = ?5, rounding_mode = ?6 WHERE id = ?7",
+        params![
+            &name,
+            scheme.kind.as_str(),
+            scheme.min_value,
+            scheme.max_value,
+            scheme.step,
+            scheme.rounding_mode.as_str(),
+            id,
+        ],
+    )
+    .map_err(db_err(DbContext::GradingScheme))?;
+    // Schwellen komplett ersetzen (einfacher und konsistent als Merge).
+    tx.execute(
+        "DELETE FROM grading_scheme_thresholds WHERE scheme_id = ?1",
+        params![id],
+    )
+    .map_err(to_err)?;
+    insert_thresholds(&tx, id, &thresholds)?;
+    // Geänderte Schwellen/Skala wirken sich auf berechnete Noten aus: alle Leistungen
+    // der Klassen mit diesem Schema neu berechnen.
+    recompute_scheme_grades(&tx, id)?;
+    let loaded = load_scheme(&tx, id)?;
+    let dto = scheme_dto(&loaded);
+    tx.commit().map_err(to_err)?;
+    Ok(dto)
+}
+
+#[tauri::command]
+pub fn delete_grading_scheme(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    if !scheme_exists(&conn, id)? {
+        return Err(format!("Kein Notenschema mit der ID {id} gefunden."));
+    }
+    // In-Use-Prüfung: solange Klassen das Schema verwenden, ist Löschen verboten.
+    let class_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM classes WHERE grading_scheme_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if class_count > 0 {
+        return Err(format!(
+            "Notenschema kann nicht gelöscht werden: {class_count} Klasse(n) verwenden es noch."
+        ));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    // Schwellen explizit entfernen (unabhängig vom FK-Pragma).
+    tx.execute(
+        "DELETE FROM grading_scheme_thresholds WHERE scheme_id = ?1",
+        params![id],
+    )
+    .map_err(to_err)?;
+    tx.execute("DELETE FROM grading_schemes WHERE id = ?1", params![id])
+        .map_err(db_err(DbContext::GradingScheme))?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+/// Auswirkung eines Schema-Wechsels auf die bestehenden Noten einer Klasse:
+/// wie viele Noten liegen im neuen Schema außerhalb von Wertebereich/Raster?
+/// (Basis für die Warnung im Klasse-Edit-Dialog; das Wechseln bleibt erlaubt.)
+#[tauri::command]
+pub fn class_scheme_impact(
+    state: State<'_, AppState>,
+    class_id: i64,
+    new_scheme_id: i64,
+) -> Result<SchemeChangeImpact, String> {
+    let conn = lock_conn(&state)?;
+    class_scheme_impact_impl(&conn, class_id, new_scheme_id)
+}
+
+fn class_scheme_impact_impl(
+    conn: &Connection,
+    class_id: i64,
+    new_scheme_id: i64,
+) -> Result<SchemeChangeImpact, String> {
+    if !class_exists(conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let scheme = load_scheme(conn, new_scheme_id)?;
+    let mut stmt = conn
+        .prepare("SELECT value FROM grades WHERE class_id = ?1")
+        .map_err(to_err)?;
+    let values = stmt
+        .query_map(params![class_id], |row| row.get::<_, f64>(0))
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+    let total_grades = values.len() as i64;
+    let out_of_range = values
+        .iter()
+        .filter(|v| !is_valid_scheme_value(scheme.min_value, scheme.max_value, scheme.step, **v))
+        .count() as i64;
+    Ok(SchemeChangeImpact {
+        total_grades,
+        out_of_range,
+    })
+}
+
+/// Schreibt die Schwellenzeilen eines Schemas (innerhalb einer Transaction).
+fn insert_thresholds(
+    conn: &Connection,
+    scheme_id: i64,
+    thresholds: &[(f64, f64)],
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO grading_scheme_thresholds (scheme_id, value, min_percent)
+             VALUES (?1, ?2, ?3)",
+        )
+        .map_err(to_err)?;
+    for (value, min_percent) in thresholds {
+        stmt.execute(params![scheme_id, value, min_percent])
+            .map_err(db_err(DbContext::GradingScheme))?;
+    }
+    Ok(())
+}
+
+/// Berechnet die Noten aller Leistungen aller Klassen mit diesem Schema neu
+/// (z. B. nach einer Schema-Änderung in update_grading_scheme).
+fn recompute_scheme_grades(conn: &Connection, scheme_id: i64) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id FROM exams e JOIN classes c ON c.id = e.class_id
+             WHERE c.grading_scheme_id = ?1 ORDER BY e.id",
+        )
+        .map_err(to_err)?;
+    let exam_ids = stmt
+        .query_map(params![scheme_id], |row| row.get::<_, i64>(0))
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+    for exam_id in exam_ids {
+        recompute_all_exam_grades(conn, exam_id)?;
+    }
+    Ok(())
+}
+
+// ---------- Klassen ----------
+
+/// Klassenliste. Standardmäßig nur aktive Klassen (`archived = 0`) — archivierte Klassen
+/// erscheinen ausschließlich im Archiv-Bereich, der `include_archived = true` übergibt und
+/// die Ergebnisse anhand des `archived`-Flags weiter aufteilt.
+#[tauri::command]
+pub fn list_classes(
+    state: State<'_, AppState>,
+    include_archived: Option<bool>,
+) -> Result<Vec<Class>, String> {
+    let conn = lock_conn(&state)?;
+    list_classes_impl(&conn, include_archived.unwrap_or(false))
+}
+
+fn list_classes_impl(conn: &Connection, include_archived: bool) -> Result<Vec<Class>, String> {
+    let sql = if include_archived {
+        "SELECT id, name, grading_scheme_id, archived FROM classes ORDER BY name COLLATE NOCASE"
+    } else {
+        "SELECT id, name, grading_scheme_id, archived FROM classes WHERE archived = 0
+         ORDER BY name COLLATE NOCASE"
+    };
+    let mut stmt = conn.prepare(sql).map_err(to_err)?;
+    let rows = stmt.query_map([], map_class).map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+/// Legt eine Klasse an. `grading_scheme_id` ist optional; ohne Angabe wird das
+/// Default-Schema verwendet (erstes 'grade'-Schema, Seed: „Noten (1-6)“).
+#[tauri::command]
+pub fn add_class(
+    state: State<'_, AppState>,
+    name: String,
+    grading_scheme_id: Option<i64>,
+) -> Result<Class, String> {
+    let name = required_text(&name, MAX_CLASS_NAME_LEN, "Klassenname")?;
+    let mut conn = lock_conn(&state)?;
+    if class_name_taken(&conn, &name, None)? {
+        return Err(format!("Eine Klasse namens „{name}“ existiert bereits."));
+    }
+    let scheme_id = match grading_scheme_id {
+        Some(id) => {
+            if !scheme_exists(&conn, id)? {
+                return Err(format!("Kein Notenschema mit der ID {id} gefunden."));
+            }
+            id
+        }
+        None => default_scheme_id(&conn)?,
+    };
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO classes (name, grading_scheme_id) VALUES (?1, ?2)",
+        params![name, scheme_id],
+    )
+    .map_err(db_err(DbContext::Class))?;
+    let class = Class {
+        id: tx.last_insert_rowid(),
+        name,
+        grading_scheme_id: scheme_id,
+        archived: false,
+    };
+    tx.commit().map_err(to_err)?;
+    Ok(class)
+}
+
+/// Ändert Name und/oder Notenschema einer Klasse. Ein Schema-Wechsel ist erlaubt,
+/// auch wenn bestehende Noten danach außerhalb des neuen Wertebereichs liegen —
+/// die Auswirkung kann vorher über `class_scheme_impact` geprüft werden (Warnung im UI).
+#[tauri::command]
+pub fn update_class(
+    state: State<'_, AppState>,
+    id: i64,
+    name: String,
+    grading_scheme_id: i64,
+) -> Result<Class, String> {
+    let name = required_text(&name, MAX_CLASS_NAME_LEN, "Klassenname")?;
+    let mut conn = lock_conn(&state)?;
+    if !class_exists(&conn, id)? {
+        return Err(format!("Keine Klasse mit der ID {id} gefunden."));
+    }
+    if class_name_taken(&conn, &name, Some(id))? {
+        return Err(format!("Eine Klasse namens „{name}“ existiert bereits."));
+    }
+    if !scheme_exists(&conn, grading_scheme_id)? {
+        return Err(format!(
+            "Kein Notenschema mit der ID {grading_scheme_id} gefunden."
+        ));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE classes SET name = ?1, grading_scheme_id = ?2 WHERE id = ?3",
+        params![name, grading_scheme_id, id],
+    )
+    .map_err(db_err(DbContext::Class))?;
+    tx.commit().map_err(to_err)?;
+    Ok(Class {
+        id,
+        name,
+        grading_scheme_id,
+        archived: class_archived(&conn, id)?,
+    })
+}
+
+#[tauri::command]
+pub fn delete_class(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    if !class_exists(&conn, id)? {
+        return Err(format!("Keine Klasse mit der ID {id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    // Schüler, Leistungen und Noten werden über ON DELETE CASCADE entfernt.
+    tx.execute("DELETE FROM classes WHERE id = ?1", params![id])
+        .map_err(db_err(DbContext::Class))?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+/// Schaltet das Archiv-Flag einer Klasse um (archivieren / wiederherstellen).
+/// Validierung: die Klasse muss existieren. Beim Wiederherstellen (archived = 0) kann
+/// `classes.name UNIQUE` kollidieren, wenn der Name inzwischen von einer anderen Klasse
+/// belegt ist — der Constraint-Fehler wird als Klartext ausgegeben und die Transaktion
+/// rollt zurück (der alte Zustand bleibt unverändert).
+#[tauri::command]
+pub fn set_class_archived(
+    state: State<'_, AppState>,
+    class_id: i64,
+    archived: bool,
+) -> Result<Class, String> {
+    let mut conn = lock_conn(&state)?;
+    set_class_archived_impl(&mut conn, class_id, archived)
+}
+
+fn set_class_archived_impl(
+    conn: &mut Connection,
+    class_id: i64,
+    archived: bool,
+) -> Result<Class, String> {
+    if !class_exists(conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE classes SET archived = ?1 WHERE id = ?2",
+        params![archived, class_id],
+    )
+    .map_err(db_err(DbContext::Class))?;
+    let class = tx
+        .query_row(
+            "SELECT id, name, grading_scheme_id, archived FROM classes WHERE id = ?1",
+            params![class_id],
+            map_class,
+        )
+        .map_err(to_err)?;
+    tx.commit().map_err(to_err)?;
+    Ok(class)
+}
+
+/// Hochstufen einer Klasse (Schuljahreswechsel) als EINE transaktionale Operation —
+/// alles oder nichts:
+/// 1. neue Klasse mit `new_name`, gleichem `grading_scheme_id`, `archived = 0` anlegen
+///    (UNIQUE(name) wird geprüft; derselbe Name wie die Quellklasse ist unzulässig),
+/// 2. alle Schüler der Quellklasse als NEUE Datensätze in die neue Klasse kopieren
+///    (keine Wiederverwendung von Schüler-IDs über Klassen hinweg),
+/// 3. Quellklasse auf `archived = 1` setzen.
+/// Leistungen, Noten, Aufgaben und Einzelnoten werden NICHT kopiert — die neue Klasse
+/// startet ohne Bewertungen; die alten bleiben vollständig an der Archiv-Klasse.
+/// Schlägt ein Schritt fehl, rollt die Transaktion zurück und es bleibt nichts stehen.
+#[tauri::command]
+pub fn promote_class(
+    state: State<'_, AppState>,
+    class_id: i64,
+    new_name: String,
+) -> Result<Class, String> {
+    let mut conn = lock_conn(&state)?;
+    promote_class_impl(&mut conn, class_id, &new_name)
+}
+
+fn promote_class_impl(
+    conn: &mut Connection,
+    class_id: i64,
+    new_name: &str,
+) -> Result<Class, String> {
+    let new_name = required_text(new_name, MAX_CLASS_NAME_LEN, "Name der neuen Klasse")?;
+    let (src_name, src_scheme_id, src_archived): (String, i64, bool) = conn
+        .query_row(
+            "SELECT name, grading_scheme_id, archived FROM classes WHERE id = ?1",
+            params![class_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Keine Klasse mit der ID {class_id} gefunden."))?;
+    if src_archived {
+        return Err(format!(
+            "Die Klasse „{src_name}“ ist bereits archiviert und kann nicht erneut hochgestuft werden."
+        ));
+    }
+    if new_name == src_name {
+        return Err(format!(
+            "Der Name der neuen Klasse muss sich von „{src_name}“ unterscheiden — bitte einen anderen Namen wählen (z. B. die nächsthöhere Jahrgangsstufe)."
+        ));
+    }
+    if class_name_taken(conn, &new_name, None)? {
+        return Err(format!("Eine Klasse namens „{new_name}“ existiert bereits."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO classes (name, grading_scheme_id, archived) VALUES (?1, ?2, 0)",
+        params![&new_name, src_scheme_id],
+    )
+    .map_err(db_err(DbContext::Class))?;
+    let new_id = tx.last_insert_rowid();
+    // Schüler als NEUE Datensätze kopieren — alte Schüler-IDs bleiben an der Archiv-Klasse.
+    tx.execute(
+        "INSERT INTO students (class_id, first_name, last_name)
+         SELECT ?1, first_name, last_name FROM students WHERE class_id = ?2",
+        params![new_id, class_id],
+    )
+    .map_err(db_err(DbContext::Student))?;
+    tx.execute("UPDATE classes SET archived = 1 WHERE id = ?1", params![class_id])
+        .map_err(to_err)?;
+    let new_class = tx
+        .query_row(
+            "SELECT id, name, grading_scheme_id, archived FROM classes WHERE id = ?1",
+            params![new_id],
+            map_class,
+        )
+        .map_err(to_err)?;
+    tx.commit().map_err(to_err)?;
+    Ok(new_class)
+}
+
+// ---------- Schüler ----------
+
+#[tauri::command]
+pub fn list_students(state: State<'_, AppState>, class_id: i64) -> Result<Vec<Student>, String> {
+    let conn = lock_conn(&state)?;
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, class_id, first_name, last_name
+             FROM students
+             WHERE class_id = ?1
+             ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE",
+        )
+        .map_err(to_err)?;
+    let rows = stmt.query_map(params![class_id], map_student).map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+#[tauri::command]
+pub fn add_student(
+    state: State<'_, AppState>,
+    class_id: i64,
+    first_name: String,
+    last_name: String,
+) -> Result<Student, String> {
+    let first_name = required_text(&first_name, MAX_PERSON_NAME_LEN, "Vorname")?;
+    let last_name = required_text(&last_name, MAX_PERSON_NAME_LEN, "Nachname")?;
+    let mut conn = lock_conn(&state)?;
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO students (class_id, first_name, last_name) VALUES (?1, ?2, ?3)",
+        params![class_id, first_name, last_name],
+    )
+    .map_err(db_err(DbContext::Student))?;
+    let student = Student {
+        id: tx.last_insert_rowid(),
+        class_id,
+        first_name,
+        last_name,
+    };
+    tx.commit().map_err(to_err)?;
+    Ok(student)
+}
+
+/// Legt mehrere Schüler in EINER Transaktion an: entweder alle oder keiner.
+/// Gedacht für den Listen-Import aus dem Frontend (Bulk-Anlage).
+fn add_students_bulk_impl(
+    conn: &mut Connection,
+    class_id: i64,
+    students: Vec<NewStudent>,
+) -> Result<Vec<Student>, String> {
+    if students.is_empty() {
+        return Err("Die Schülerliste darf nicht leer sein.".to_string());
+    }
+    const MAX_BULK_STUDENTS: usize = 500;
+    if students.len() > MAX_BULK_STUDENTS {
+        return Err(format!(
+            "Die Schülerliste darf höchstens {MAX_BULK_STUDENTS} Einträge enthalten."
+        ));
+    }
+    // Validierung vor der Transaktion, damit ungültige Einträge sofort ablehnen.
+    let mut validated = Vec::with_capacity(students.len());
+    for student in &students {
+        let first_name = required_text(&student.first_name, MAX_PERSON_NAME_LEN, "Vorname")?;
+        let last_name = required_text(&student.last_name, MAX_PERSON_NAME_LEN, "Nachname")?;
+        validated.push((first_name, last_name));
+    }
+    if !class_exists(conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    let mut created = Vec::with_capacity(validated.len());
+    {
+        let mut stmt = tx
+            .prepare("INSERT INTO students (class_id, first_name, last_name) VALUES (?1, ?2, ?3)")
+            .map_err(to_err)?;
+        for (first_name, last_name) in validated {
+            stmt.execute(params![class_id, first_name, last_name])
+                .map_err(db_err(DbContext::Student))?;
+            created.push(Student {
+                id: tx.last_insert_rowid(),
+                class_id,
+                first_name,
+                last_name,
+            });
+        }
+    }
+    // Fehler beim Commit -> Transaction wird verworfen, nichts landet in der DB.
+    tx.commit().map_err(to_err)?;
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn add_students_bulk(
+    state: State<'_, AppState>,
+    class_id: i64,
+    students: Vec<NewStudent>,
+) -> Result<Vec<Student>, String> {
+    let mut conn = lock_conn(&state)?;
+    add_students_bulk_impl(&mut conn, class_id, students)
+}
+
+#[tauri::command]
+pub fn update_student(
+    state: State<'_, AppState>,
+    id: i64,
+    class_id: i64,
+    first_name: String,
+    last_name: String,
+) -> Result<Student, String> {
+    let first_name = required_text(&first_name, MAX_PERSON_NAME_LEN, "Vorname")?;
+    let last_name = required_text(&last_name, MAX_PERSON_NAME_LEN, "Nachname")?;
+    let mut conn = lock_conn(&state)?;
+    if !student_exists(&conn, id)? {
+        return Err(format!("Kein Schüler mit der ID {id} gefunden."));
+    }
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE students SET class_id = ?1, first_name = ?2, last_name = ?3 WHERE id = ?4",
+        params![class_id, first_name, last_name, id],
+    )
+    .map_err(db_err(DbContext::Student))?;
+    tx.commit().map_err(to_err)?;
+    Ok(Student {
+        id,
+        class_id,
+        first_name,
+        last_name,
+    })
+}
+
+#[tauri::command]
+pub fn delete_student(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    if !student_exists(&conn, id)? {
+        return Err(format!("Kein Schüler mit der ID {id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    // Alle Noten des Schülers werden über ON DELETE CASCADE entfernt.
+    tx.execute("DELETE FROM students WHERE id = ?1", params![id])
+        .map_err(db_err(DbContext::Student))?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+// ---------- Fächer ----------
+
+#[tauri::command]
+pub fn list_subjects(state: State<'_, AppState>) -> Result<Vec<Subject>, String> {
+    let conn = lock_conn(&state)?;
+    let mut stmt = conn
+        .prepare("SELECT id, name FROM subjects ORDER BY name COLLATE NOCASE")
+        .map_err(to_err)?;
+    let rows = stmt.query_map([], map_subject).map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+#[tauri::command]
+pub fn add_subject(state: State<'_, AppState>, name: String) -> Result<Subject, String> {
+    let name = required_text(&name, MAX_SUBJECT_NAME_LEN, "Fachname")?;
+    let mut conn = lock_conn(&state)?;
+    if subject_name_taken(&conn, &name, None)? {
+        return Err(format!("Ein Fach namens „{name}“ existiert bereits."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute("INSERT INTO subjects (name) VALUES (?1)", params![name])
+        .map_err(db_err(DbContext::Subject))?;
+    let subject = Subject {
+        id: tx.last_insert_rowid(),
+        name,
+    };
+    tx.commit().map_err(to_err)?;
+    Ok(subject)
+}
+
+#[tauri::command]
+pub fn update_subject(state: State<'_, AppState>, id: i64, name: String) -> Result<Subject, String> {
+    let name = required_text(&name, MAX_SUBJECT_NAME_LEN, "Fachname")?;
+    let mut conn = lock_conn(&state)?;
+    if !subject_exists(&conn, id)? {
+        return Err(format!("Kein Fach mit der ID {id} gefunden."));
+    }
+    if subject_name_taken(&conn, &name, Some(id))? {
+        return Err(format!("Ein Fach namens „{name}“ existiert bereits."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute("UPDATE subjects SET name = ?1 WHERE id = ?2", params![name, id])
+        .map_err(db_err(DbContext::Subject))?;
+    tx.commit().map_err(to_err)?;
+    Ok(Subject { id, name })
+}
+
+#[tauri::command]
+pub fn delete_subject(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    if !subject_exists(&conn, id)? {
+        return Err(format!("Kein Fach mit der ID {id} gefunden."));
+    }
+    // In-Use-Prüfung: solange Leistungen das Fach verwenden, ist Löschen verboten.
+    // Die Fehlermeldung nennt die Anzahl der verwendeten Leistungen.
+    let exam_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM exams WHERE subject_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if exam_count > 0 {
+        return Err(if exam_count == 1 {
+            "Fach kann nicht gelöscht werden: 1 Klassenarbeit verwendet dieses Fach.".to_string()
+        } else {
+            format!(
+                "Fach kann nicht gelöscht werden: {exam_count} Klassenarbeiten verwenden dieses Fach."
+            )
+        });
+    }
+    if row_exists(
+        &conn,
+        "SELECT EXISTS(SELECT 1 FROM grades WHERE subject_id = ?1)",
+        params![id],
+    )? {
+        return Err(
+            "Fach kann nicht gelöscht werden, solange Noten zugeordnet sind.".to_string(),
+        );
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute("DELETE FROM subjects WHERE id = ?1", params![id])
+        .map_err(db_err(DbContext::Subject))?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+// ---------- Klassen-Übersicht (Notenmatrix) ----------
+
+/// Gesamtgewicht aller Noten eines Fachs in einer Klasse: Summe der
+/// `exams.weighting` aller Leistungen des Fachs plus Summe der `grades.weighting`
+/// aller Einzelnoten des Fachs (klassenweit, ohne Schülerbezug).
+fn subject_weight_total(conn: &Connection, class_id: i64, subject_id: i64) -> Result<f64, String> {
+    let exams_sum: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(weighting), 0.0) FROM exams WHERE class_id = ?1 AND subject_id = ?2",
+            params![class_id, subject_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    let grades_sum: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(weighting), 0.0) FROM grades
+             WHERE class_id = ?1 AND subject_id = ?2 AND exam_id IS NULL",
+            params![class_id, subject_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    Ok(exams_sum + grades_sum)
+}
+
+/// Gesamtgewicht aller Noten eines Schülers in einem Fach der Klasse: Summe der
+/// effektiven Gewichte (Klassenarbeitsnoten mit `exams.weighting`, Einzelnoten mit
+/// `grades.weighting`) — jede Noten-Zeile genau einmal.
+fn student_subject_weight_total(
+    conn: &Connection,
+    class_id: i64,
+    subject_id: i64,
+    student_id: i64,
+) -> Result<f64, String> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END), 0.0)
+         FROM grades g
+         LEFT JOIN exams e ON g.exam_id = e.id
+         WHERE g.student_id = ?1 AND g.class_id = ?2 AND g.subject_id = ?3",
+        params![student_id, class_id, subject_id],
+        |row| row.get(0),
+    )
+    .map_err(to_err)
+}
+
+/// Alle Noten eines Schülers in der Klasse als `(Notenwert, effektives Gewicht)`-Paare.
+/// Klassenarbeitsnoten mit `exams.weighting`, Einzelnoten mit `grades.weighting` —
+/// jede Noten-Zeile genau einmal gewichtet (keine Doppelgewichtung).
+fn student_notes_with_weights(
+    conn: &Connection,
+    class_id: i64,
+    student_id: i64,
+) -> Result<Vec<(f64, f64)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.value, CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END
+             FROM grades g
+             LEFT JOIN exams e ON g.exam_id = e.id
+             WHERE g.student_id = ?1 AND g.class_id = ?2",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![student_id, class_id], |row| {
+            Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+/// EIN Aufruf für die Matrix: Spalten = Leistungen der Klasse (id, Fach, Art, Datum,
+/// Gewichtung, Prozentwirkung), Zeilen = Schüler der Klasse mit `values[i]` = Note in
+/// Spalte `columns[i]` (NULL = keine Note) und `average` = gewichteter Schnitt über alle
+/// Noten des Schülers in der Klasse (Backend-Berechnung via `weighted_average`).
+/// `class_average` ist der gewichtete Klassenschnitt über alle Noten der Klasse
+/// (Klassenarbeiten und Einzelnoten).
+#[tauri::command]
+pub fn class_overview(
+    state: State<'_, AppState>,
+    class_id: i64,
+) -> Result<ClassOverview, String> {
+    let conn = lock_conn(&state)?;
+    class_overview_impl(&conn, class_id)
+}
+
+fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview, String> {
+    if !class_exists(conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let grading_scheme_id: i64 = conn
+        .query_row(
+            "SELECT grading_scheme_id FROM classes WHERE id = ?1",
+            params![class_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.subject_id, s.name, e.kind, e.date, e.weighting
+             FROM exams e
+             JOIN subjects s ON s.id = e.subject_id
+             WHERE e.class_id = ?1
+             ORDER BY e.date, e.id",
+        )
+        .map_err(to_err)?;
+    let raw_columns = stmt
+        .query_map(params![class_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // Prozentwirkung je Leistung: Gewichtung / Gesamtgewicht des Fachs in der Klasse
+    // (alle Leistungen des Fachs + alle Einzelnoten des Fachs, inklusive dieser Spalte).
+    let columns = raw_columns
+        .into_iter()
+        .map(|(exam_id, subject_id, subject_name, kind, date, weighting)| {
+            let total = subject_weight_total(conn, class_id, subject_id)?;
+            Ok(ClassOverviewColumn {
+                exam_id,
+                subject_id,
+                subject_name,
+                kind,
+                date,
+                weighting,
+                weight_percent: weight_share(weighting, total),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, first_name, last_name
+             FROM students
+             WHERE class_id = ?1
+             ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE",
+        )
+        .map_err(to_err)?;
+    let students = stmt
+        .query_map(params![class_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // Noten der Klasse als Lookup (exam_id, student_id) -> value.
+    let mut stmt = conn
+        .prepare(
+            "SELECT exam_id, student_id, value
+             FROM grades
+             WHERE class_id = ?1 AND exam_id IS NOT NULL",
+        )
+        .map_err(to_err)?;
+    let grade_rows = stmt
+        .query_map(params![class_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(to_err)?;
+    let mut grades: HashMap<(i64, i64), f64> = HashMap::new();
+    for row in grade_rows {
+        let (exam_id, student_id, value) = row.map_err(to_err)?;
+        grades.insert((exam_id, student_id), value);
+    }
+    drop(stmt);
+
+    // Einzelnoten der Klasse als Lookup student_id -> Vec<IndividualGrade>
+    // (chronologisch absteigend). Sie sind keine Raster-Spalten, fließen aber
+    // gewichtet in den Schüler-Schnitt ein.
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, g.subject_id, s.name, g.class_id, g.student_id, g.value,
+                    g.weighting, g.grade_type, g.date, g.note
+             FROM grades g
+             JOIN subjects s ON s.id = g.subject_id
+             WHERE g.class_id = ?1 AND g.exam_id IS NULL
+             ORDER BY g.date DESC, g.id DESC",
+        )
+        .map_err(to_err)?;
+    let individual_rows = stmt
+        .query_map(params![class_id], map_individual_grade)
+        .map_err(to_err)?;
+    let mut individual_grades: HashMap<i64, Vec<IndividualGrade>> = HashMap::new();
+    for row in individual_rows {
+        let grade = row.map_err(to_err)?;
+        individual_grades
+            .entry(grade.student_id)
+            .or_default()
+            .push(grade);
+    }
+    drop(stmt);
+
+    let mut rows = Vec::with_capacity(students.len());
+    // Alle (value, weight)-Paare der Klasse für den Klassenschnitt.
+    let mut all_pairs: Vec<(f64, f64)> = Vec::new();
+    for (student_id, first_name, last_name) in students {
+        let values: Vec<Option<f64>> = columns
+            .iter()
+            .map(|col| grades.get(&(col.exam_id, student_id)).copied())
+            .collect();
+        let individual = individual_grades.remove(&student_id).unwrap_or_default();
+        // Gewichteter Schnitt des Schülers im Backend: KA-Noten mit exams.weighting,
+        // Einzelnoten mit grades.weighting — jede Note genau einmal.
+        let pairs = student_notes_with_weights(conn, class_id, student_id)?;
+        for (value, weight) in &pairs {
+            all_pairs.push((*value, *weight));
+        }
+        let average = weighted_average(&pairs);
+        rows.push(ClassOverviewRow {
+            student_id,
+            first_name,
+            last_name,
+            values,
+            individual_grades: individual,
+            average,
+        });
+    }
+
+    Ok(ClassOverview {
+        grading_scheme_id,
+        class_average: weighted_average(&all_pairs),
+        columns,
+        rows,
+    })
+}
+
+// ---------- Leistungen ----------
+
+/// Leistungsliste. Standardmäßig ohne Leistungen archivierter Klassen (`archived = 0`);
+/// `include_archived = true` (Archiv-Bereich / Detailauflösung) lässt sie zu.
+#[tauri::command]
+pub fn list_exams(
+    state: State<'_, AppState>,
+    class_id: Option<i64>,
+    subject_id: Option<i64>,
+    include_archived: Option<bool>,
+) -> Result<Vec<Exam>, String> {
+    let conn = lock_conn(&state)?;
+    list_exams_impl(&conn, class_id, subject_id, include_archived.unwrap_or(false))
+}
+
+fn list_exams_impl(
+    conn: &Connection,
+    class_id: Option<i64>,
+    subject_id: Option<i64>,
+    include_archived: bool,
+) -> Result<Vec<Exam>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.subject_id, e.class_id, e.date, e.kind, e.title, e.weighting, e.max_points
+             FROM exams e
+             JOIN classes c ON c.id = e.class_id
+             WHERE (?1 IS NULL OR e.class_id = ?1)
+               AND (?2 IS NULL OR e.subject_id = ?2)
+               AND (?3 = 1 OR c.archived = 0)
+             ORDER BY e.date DESC, e.id DESC",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![class_id, subject_id, include_archived], map_exam)
+        .map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+/// Legt eine Leistung an. `max_points` ist der Nenner für den Prozentwert im Punktesystem;
+/// die Umrechnung in den Notenwert läuft über das Notenschema der Klasse (nicht mehr pro Arbeit).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn add_exam(
+    state: State<'_, AppState>,
+    subject_id: i64,
+    class_id: i64,
+    date: String,
+    kind: String,
+    title: Option<String>,
+    weighting: Option<f64>,
+    max_points: Option<f64>,
+) -> Result<Exam, String> {
+    let date = valid_date(&date, "Datum")?;
+    let kind = required_text(&kind, MAX_EXAM_KIND_LEN, "Art der Klassenarbeit")?;
+    let title = optional_text(title, MAX_EXAM_TITLE_LEN, "Titel")?;
+    let weighting = valid_weighting(weighting)?;
+    let max_points = valid_exam_max_points(max_points)?;
+    let mut conn = lock_conn(&state)?;
+    if !subject_exists(&conn, subject_id)? {
+        return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
+    }
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO exams (subject_id, class_id, date, kind, title, weighting, max_points)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![subject_id, class_id, date, kind, title, weighting, max_points],
+    )
+    .map_err(db_err(DbContext::Exam))?;
+    let exam = Exam {
+        id: tx.last_insert_rowid(),
+        subject_id,
+        class_id,
+        date,
+        kind,
+        title,
+        weighting,
+        max_points,
+    };
+    tx.commit().map_err(to_err)?;
+    Ok(exam)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn update_exam(
+    state: State<'_, AppState>,
+    id: i64,
+    subject_id: i64,
+    class_id: i64,
+    date: String,
+    kind: String,
+    title: Option<String>,
+    weighting: Option<f64>,
+    max_points: Option<f64>,
+) -> Result<Exam, String> {
+    let date = valid_date(&date, "Datum")?;
+    let kind = required_text(&kind, MAX_EXAM_KIND_LEN, "Art der Klassenarbeit")?;
+    let title = optional_text(title, MAX_EXAM_TITLE_LEN, "Titel")?;
+    let weighting = valid_weighting(weighting)?;
+    let max_points = valid_exam_max_points(max_points)?;
+    let mut conn = lock_conn(&state)?;
+    if !exam_exists(&conn, id)? {
+        return Err(format!("Keine Klassenarbeit mit der ID {id} gefunden."));
+    }
+    if !subject_exists(&conn, subject_id)? {
+        return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
+    }
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE exams SET subject_id = ?1, class_id = ?2, date = ?3, kind = ?4, title = ?5, weighting = ?6,
+                        max_points = ?7
+         WHERE id = ?8",
+        params![subject_id, class_id, date, kind, title, weighting, max_points, id],
+    )
+    .map_err(db_err(DbContext::Exam))?;
+    // Bestehende Noten mitziehen, damit subject_id/class_id/date der Noten zur Leistung passen.
+    tx.execute(
+        "UPDATE grades SET subject_id = ?1, class_id = ?2, date = ?3 WHERE exam_id = ?4",
+        params![subject_id, class_id, date, id],
+    )
+    .map_err(db_err(DbContext::Grade))?;
+    // Geänderte Klasse (anderes Schema) oder max_points (Nenner): berechnete Noten neu bestimmen.
+    recompute_all_exam_grades(&tx, id)?;
+    tx.commit().map_err(to_err)?;
+    Ok(Exam {
+        id,
+        subject_id,
+        class_id,
+        date,
+        kind,
+        title,
+        weighting,
+        max_points,
+    })
+}
+
+/// Löscht eine Leistung physisch und atomar: in EINER Transaktion werden zuerst die
+/// abhängigen Datensätze entfernt (task_points -> exam_tasks -> grades mit exam_id),
+/// dann die Leistung selbst. Die expliziten DELETEs stellen sicher, dass auch ohne
+/// aktives `PRAGMA foreign_keys` keine Waisen zurückbleiben; die ON-DELETE-CASCADE-FKs
+/// (Migration 0003) sind ein zusätzliches Sicherheitsnetz. Schlägt ein Schritt fehl,
+/// rollt die Transaktion zurück und es bleibt nichts stehen. Einzelnoten
+/// (grades.exam_id IS NULL) werden nicht angetastet.
+fn delete_exam_tx(conn: &mut Connection, id: i64) -> Result<(), String> {
+    if !exam_exists(conn, id)? {
+        return Err(format!("Keine Klassenarbeit mit der ID {id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "DELETE FROM task_points WHERE task_id IN (SELECT id FROM exam_tasks WHERE exam_id = ?1)",
+        params![id],
+    )
+    .map_err(db_err(DbContext::TaskPoint))?;
+    tx.execute("DELETE FROM exam_tasks WHERE exam_id = ?1", params![id])
+        .map_err(db_err(DbContext::ExamTask))?;
+    tx.execute("DELETE FROM grades WHERE exam_id = ?1", params![id])
+        .map_err(db_err(DbContext::Grade))?;
+    tx.execute("DELETE FROM exams WHERE id = ?1", params![id])
+        .map_err(db_err(DbContext::Exam))?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_exam(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    delete_exam_tx(&mut conn, id)
+}
+
+// ---------- Noten ----------
+
+#[tauri::command]
+pub fn set_grade(
+    state: State<'_, AppState>,
+    exam_id: i64,
+    student_id: i64,
+    value: f64,
+) -> Result<Grade, String> {
+    let mut conn = lock_conn(&state)?;
+    if !exam_exists(&conn, exam_id)? {
+        return Err(format!("Keine Klassenarbeit mit der ID {exam_id} gefunden."));
+    }
+    if !student_exists(&conn, student_id)? {
+        return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
+    }
+    let (subject_id, exam_class_id, exam_date) = conn
+        .query_row(
+            "SELECT subject_id, class_id, date FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .map_err(to_err)?;
+    let student_class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM students WHERE id = ?1",
+            params![student_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if student_class_id != exam_class_id {
+        return Err("Schüler gehört nicht zur Klasse dieser Klassenarbeit.".to_string());
+    }
+    // Scheme-aware Validierung: erlaubter Wertebereich/Raster aus dem Schema der Klasse.
+    let scheme = class_scheme(&conn, exam_class_id)?;
+    let value = valid_grade_value(&scheme, value)?;
+    let tx = conn.transaction().map_err(to_err)?;
+    let existing_grade_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM grades WHERE exam_id = ?1 AND student_id = ?2",
+            params![exam_id, student_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_err)?;
+    let grade_id = match existing_grade_id {
+        Some(grade_id) => {
+            tx.execute(
+                "UPDATE grades SET value = ?1, date = ?2 WHERE id = ?3",
+                params![value, exam_date, grade_id],
+            )
+            .map_err(db_err(DbContext::Grade))?;
+            grade_id
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                params![subject_id, exam_class_id, student_id, exam_id, value, exam_date],
+            )
+            .map_err(db_err(DbContext::Grade))?;
+            tx.last_insert_rowid()
+        }
+    };
+    let grade = tx
+        .query_row(
+            &format!("SELECT {GRADE_COLUMNS} FROM grades WHERE id = ?1"),
+            params![grade_id],
+            map_grade,
+        )
+        .map_err(to_err)?;
+    tx.commit().map_err(to_err)?;
+    Ok(grade)
+}
+
+#[tauri::command]
+pub fn list_exam_overview(
+    state: State<'_, AppState>,
+    exam_id: i64,
+) -> Result<Vec<ExamOverviewEntry>, String> {
+    let conn = lock_conn(&state)?;
+    if !exam_exists(&conn, exam_id)? {
+        return Err(format!("Keine Klassenarbeit mit der ID {exam_id} gefunden."));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.first_name, s.last_name, g.value
+             FROM students s
+             LEFT JOIN grades g ON g.student_id = s.id AND g.exam_id = ?1
+             WHERE s.class_id = (SELECT class_id FROM exams WHERE id = ?1)
+             ORDER BY s.last_name COLLATE NOCASE, s.first_name COLLATE NOCASE",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![exam_id], |row| {
+            Ok(ExamOverviewEntry {
+                student_id: row.get(0)?,
+                first_name: row.get(1)?,
+                last_name: row.get(2)?,
+                value: row.get(3)?,
+            })
+        })
+        .map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+/// Gewichteter Schnitt pro Schüler der Klasse im Fach (Endnote je Schüler/Fach).
+/// Klassenarbeitsnoten gehen mit der Gewichtung der Arbeit (exams.weighting) ein,
+/// Einzelnoten (exam_id IS NULL) mit ihrer eigenen Gewichtung (grades.weighting) —
+/// jede Noten-Zeile wird über den CASE genau einmal gewichtet, eine Doppelgewichtung
+/// der Klassenarbeitsnoten ist damit ausgeschlossen. Die Aggregation läuft im Rust
+/// via `weighted_average`; der LEFT JOIN ab `students` sorgt dafür, dass Schüler ohne
+/// Noten mit `average = NULL` erscheinen (ihre einzige Zeile hat value/w = NULL).
+fn query_student_averages(
+    conn: &Connection,
+    class_id: i64,
+    subject_id: i64,
+) -> Result<Vec<StudentAverage>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.first_name, s.last_name, g.value,
+                    CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END AS w
+             FROM students s
+             LEFT JOIN grades g ON g.student_id = s.id AND g.subject_id = ?2 AND g.class_id = ?1
+             LEFT JOIN exams e ON g.exam_id = e.id AND e.class_id = ?1 AND e.subject_id = ?2
+             WHERE s.class_id = ?1
+             ORDER BY s.last_name COLLATE NOCASE, s.first_name COLLATE NOCASE, g.id",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![class_id, subject_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<f64>>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+            ))
+        })
+        .map_err(to_err)?;
+    // Schüler stehen dank ORDER BY blockweise hintereinander; pro Block die Paare
+    // an weighted_average geben. Zeilen ohne Note (value NULL) tragen nichts bei.
+    let mut averages: Vec<StudentAverage> = Vec::new();
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    let mut current: Option<(i64, String, String)> = None;
+    for row in rows {
+        let (student_id, first_name, last_name, value, weight) = row.map_err(to_err)?;
+        match &current {
+            Some((id, _, _)) if *id == student_id => {}
+            _ => {
+                if let Some((id, first, last)) = current.take() {
+                    averages.push(StudentAverage {
+                        student_id: id,
+                        first_name: first,
+                        last_name: last,
+                        average: weighted_average(&pairs),
+                    });
+                    pairs.clear();
+                }
+                current = Some((student_id, first_name, last_name));
+            }
+        }
+        if let (Some(v), Some(w)) = (value, weight) {
+            pairs.push((v, w));
+        }
+    }
+    if let Some((id, first, last)) = current.take() {
+        averages.push(StudentAverage {
+            student_id: id,
+            first_name: first,
+            last_name: last,
+            average: weighted_average(&pairs),
+        });
+    }
+    Ok(averages)
+}
+
+#[tauri::command]
+pub fn list_student_averages(
+    state: State<'_, AppState>,
+    class_id: i64,
+    subject_id: i64,
+) -> Result<Vec<StudentAverage>, String> {
+    let conn = lock_conn(&state)?;
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    if !subject_exists(&conn, subject_id)? {
+        return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
+    }
+    query_student_averages(&conn, class_id, subject_id)
+}
+
+// ---------- Einzelnoten (Noten ohne Klassenarbeitsbezug) ----------
+
+/// Legt eine Einzelnote an (exam_id = NULL). Validierung wie bei den anderen
+/// add-Commands: Notenwert gemäß dem Notenschema der Klasse (Wertebereich + Schritt-Raster),
+/// Gewichtung positiv, Notentyp aus den festen Werten, gültiges ISO-Datum. Die Gewichtung
+/// liegt hier auf der Note selbst (grades.weighting), nicht auf einer Klassenarbeit.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn add_individual_grade(
+    state: State<'_, AppState>,
+    class_id: i64,
+    student_id: i64,
+    subject_id: i64,
+    value: f64,
+    weighting: Option<f64>,
+    grade_type: String,
+    date: String,
+    note: Option<String>,
+) -> Result<Grade, String> {
+    let weighting = valid_weighting(weighting)?;
+    let grade_type = valid_grade_type(&grade_type)?.to_string();
+    let date = valid_date(&date, "Datum")?;
+    let note = optional_text(note, MAX_NOTE_LEN, "Notiz")?;
+    let mut conn = lock_conn(&state)?;
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    if !student_exists(&conn, student_id)? {
+        return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
+    }
+    if !subject_exists(&conn, subject_id)? {
+        return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
+    }
+    let student_class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM students WHERE id = ?1",
+            params![student_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if student_class_id != class_id {
+        return Err("Schüler gehört nicht zu dieser Klasse.".to_string());
+    }
+    // Scheme-aware Validierung: erlaubter Wertebereich/Raster aus dem Schema der Klasse.
+    let scheme = class_scheme(&conn, class_id)?;
+    let value = valid_grade_value(&scheme, value)?;
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, note, weighting, grade_type)
+         VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+        params![subject_id, class_id, student_id, value, date, note, weighting, grade_type],
+    )
+    .map_err(db_err(DbContext::Grade))?;
+    let grade_id = tx.last_insert_rowid();
+    let grade = tx
+        .query_row(
+            &format!("SELECT {GRADE_COLUMNS} FROM grades WHERE id = ?1"),
+            params![grade_id],
+            map_grade,
+        )
+        .map_err(to_err)?;
+    tx.commit().map_err(to_err)?;
+    Ok(grade)
+}
+
+/// Alle Einzelnoten eines Schülers (exam_id IS NULL), optional auf ein Fach
+/// eingeschränkt, chronologisch absteigend (neuestes Datum zuerst).
+#[tauri::command]
+pub fn list_individual_grades(
+    state: State<'_, AppState>,
+    student_id: i64,
+    subject_id: Option<i64>,
+) -> Result<Vec<IndividualGrade>, String> {
+    let conn = lock_conn(&state)?;
+    if !student_exists(&conn, student_id)? {
+        return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, g.subject_id, s.name, g.class_id, g.student_id, g.value,
+                    g.weighting, g.grade_type, g.date, g.note
+             FROM grades g
+             JOIN subjects s ON s.id = g.subject_id
+             WHERE g.exam_id IS NULL AND g.student_id = ?1 AND (?2 IS NULL OR g.subject_id = ?2)
+             ORDER BY g.date DESC, g.id DESC",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![student_id, subject_id], map_individual_grade)
+        .map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+/// Löscht eine Einzelnote. Klassenarbeitsnoten (exam_id NOT NULL) werden abgelehnt —
+/// sie werden über die Leistung verwaltet (set_grade bzw. Löschen der Arbeit).
+#[tauri::command]
+pub fn delete_individual_grade(state: State<'_, AppState>, grade_id: i64) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    // None = keine Zeile; Some(Some(_)) = Klassenarbeitsnote; Some(None) = Einzelnote.
+    let exam_id: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT exam_id FROM grades WHERE id = ?1",
+            params![grade_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_err)?;
+    match exam_id {
+        None => return Err(format!("Keine Note mit der ID {grade_id} gefunden.")),
+        Some(Some(_)) => {
+            return Err(
+                "Das ist eine Klassenarbeitsnote und kann nicht als Einzelnote gelöscht werden."
+                    .to_string(),
+            );
+        }
+        Some(None) => {}
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "DELETE FROM grades WHERE id = ?1 AND exam_id IS NULL",
+        params![grade_id],
+    )
+    .map_err(db_err(DbContext::Grade))?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+/// Ändert eine Einzelnote nachträglich (Wert, Gewichtung, Typ, Datum, Notiz) —
+/// Klassenarbeitsnoten (exam_id NOT NULL) werden abgelehnt. Damit sind Gewichte
+/// jederzeit über den bestehenden Edit-Flow anpassbar; Endnote und Anzeigen ergeben
+/// sich rein reaktiv aus den Daten.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn update_individual_grade(
+    state: State<'_, AppState>,
+    grade_id: i64,
+    class_id: i64,
+    student_id: i64,
+    subject_id: i64,
+    value: f64,
+    weighting: Option<f64>,
+    grade_type: String,
+    date: String,
+    note: Option<String>,
+) -> Result<Grade, String> {
+    let weighting = valid_weighting(weighting)?;
+    let grade_type = valid_grade_type(&grade_type)?.to_string();
+    let date = valid_date(&date, "Datum")?;
+    let note = optional_text(note, MAX_NOTE_LEN, "Notiz")?;
+    let mut conn = lock_conn(&state)?;
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    if !student_exists(&conn, student_id)? {
+        return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
+    }
+    if !subject_exists(&conn, subject_id)? {
+        return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
+    }
+    // Scheme-aware Validierung: erlaubter Wertebereich/Raster aus dem Schema der Klasse.
+    let scheme = class_scheme(&conn, class_id)?;
+    let value = valid_grade_value(&scheme, value)?;
+    // Nur Einzelnoten (exam_id IS NULL) sind hier änderbar.
+    let exam_id: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT exam_id FROM grades WHERE id = ?1",
+            params![grade_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_err)?;
+    match exam_id {
+        None => return Err(format!("Keine Note mit der ID {grade_id} gefunden.")),
+        Some(Some(_)) => {
+            return Err(
+                "Das ist eine Klassenarbeitsnote und kann nicht als Einzelnote bearbeitet werden."
+                    .to_string(),
+            );
+        }
+        Some(None) => {}
+    }
+    let student_class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM students WHERE id = ?1",
+            params![student_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if student_class_id != class_id {
+        return Err("Schüler gehört nicht zu dieser Klasse.".to_string());
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE grades SET subject_id = ?1, class_id = ?2, student_id = ?3, value = ?4,
+                            date = ?5, note = ?6, weighting = ?7, grade_type = ?8
+         WHERE id = ?9 AND exam_id IS NULL",
+        params![subject_id, class_id, student_id, value, date, note, weighting, grade_type, grade_id],
+    )
+    .map_err(db_err(DbContext::Grade))?;
+    let grade = tx
+        .query_row(
+            &format!("SELECT {GRADE_COLUMNS} FROM grades WHERE id = ?1"),
+            params![grade_id],
+            map_grade,
+        )
+        .map_err(to_err)?;
+    tx.commit().map_err(to_err)?;
+    Ok(grade)
+}
+
+// ---------- Gewichtung: aufgelöste Prozentwirkung ----------
+
+/// Prozentuale Wirkung einer Gewichtung als Anteil in 0..=1 (read-only).
+///
+/// Mit `student_id`: relativ zum Gesamtgewicht der Noten dieses Schülers im Fach —
+/// exakt das Soll-Modell (pro Schüler und Fach). Ohne `student_id` (Kontext Leistung
+/// anlegen/bearbeiten, Klassen-/Fachbezug): relativ zum Gesamtgewicht aller Noten des
+/// Fachs in der Klasse (Summe der Leistungs-Gewichtungen + Einzelnoten-Gewichtungen).
+///
+/// `replace_weight`: beim Bearbeiten eines bestehenden Datensatzes die bisherige
+/// Gewichtung, die durch `weighting` ersetzt wird (Create-Formulare: None). Damit ist
+/// die Anzeige im Edit-Flow exakt: `weighting / (Gesamtgewicht - replace_weight + weighting)`.
+/// Liefert `None`, wenn sich kein Gesamtgewicht > 0 ergibt.
+fn weight_percent_impl(
+    conn: &Connection,
+    class_id: i64,
+    subject_id: i64,
+    weighting: f64,
+    student_id: Option<i64>,
+    replace_weight: Option<f64>,
+) -> Result<Option<f64>, String> {
+    let w = valid_weighting(Some(weighting))?;
+    let existing = match student_id {
+        Some(sid) => student_subject_weight_total(conn, class_id, subject_id, sid)?,
+        None => subject_weight_total(conn, class_id, subject_id)?,
+    };
+    let total = existing - replace_weight.unwrap_or(0.0) + w;
+    Ok(weight_share(w, total))
+}
+
+#[tauri::command]
+pub fn weight_percent(
+    state: State<'_, AppState>,
+    class_id: i64,
+    subject_id: i64,
+    weighting: f64,
+    student_id: Option<i64>,
+    replace_weight: Option<f64>,
+) -> Result<Option<f64>, String> {
+    let conn = lock_conn(&state)?;
+    if !class_exists(&conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    if !subject_exists(&conn, subject_id)? {
+        return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
+    }
+    if let Some(sid) = student_id
+        && !student_exists(&conn, sid)?
+    {
+        return Err(format!("Kein Schüler mit der ID {sid} gefunden."));
+    }
+    weight_percent_impl(&conn, class_id, subject_id, weighting, student_id, replace_weight)
+}
+
+// ---------- Aufgaben einer Leistung (Punktesystem) ----------
+
+#[tauri::command]
+pub fn list_exam_tasks(
+    state: State<'_, AppState>,
+    exam_id: i64,
+) -> Result<Vec<ExamTask>, String> {
+    let conn = lock_conn(&state)?;
+    if !exam_exists(&conn, exam_id)? {
+        return Err(format!("Keine Klassenarbeit mit der ID {exam_id} gefunden."));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, exam_id, nr, title, max_points
+             FROM exam_tasks
+             WHERE exam_id = ?1
+             ORDER BY nr, id",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![exam_id], map_exam_task)
+        .map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+#[tauri::command]
+pub fn add_exam_task(
+    state: State<'_, AppState>,
+    exam_id: i64,
+    nr: i64,
+    title: Option<String>,
+    max_points: f64,
+) -> Result<ExamTask, String> {
+    if nr < 1 {
+        return Err("Die Aufgabennummer muss mindestens 1 sein.".to_string());
+    }
+    let title = optional_text(title, MAX_TASK_TITLE_LEN, "Aufgabentitel")?;
+    let max_points = valid_task_max_points(max_points)?;
+    let mut conn = lock_conn(&state)?;
+    if !exam_exists(&conn, exam_id)? {
+        return Err(format!("Keine Klassenarbeit mit der ID {exam_id} gefunden."));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO exam_tasks (exam_id, nr, title, max_points) VALUES (?1, ?2, ?3, ?4)",
+        params![exam_id, nr, title, max_points],
+    )
+    .map_err(db_err(DbContext::ExamTask))?;
+    let task = ExamTask {
+        id: tx.last_insert_rowid(),
+        exam_id,
+        nr,
+        title,
+        max_points,
+    };
+    // Neue Aufgabe: Für alle Schüler fehlen dadurch Punkte -> berechnete Noten werden NULL.
+    recompute_all_exam_grades(&tx, exam_id)?;
+    tx.commit().map_err(to_err)?;
+    Ok(task)
+}
+
+#[tauri::command]
+pub fn update_exam_task(
+    state: State<'_, AppState>,
+    id: i64,
+    nr: i64,
+    title: Option<String>,
+    max_points: f64,
+) -> Result<ExamTask, String> {
+    if nr < 1 {
+        return Err("Die Aufgabennummer muss mindestens 1 sein.".to_string());
+    }
+    let title = optional_text(title, MAX_TASK_TITLE_LEN, "Aufgabentitel")?;
+    let max_points = valid_task_max_points(max_points)?;
+    let mut conn = lock_conn(&state)?;
+    let exam_id: i64 = conn
+        .query_row(
+            "SELECT exam_id FROM exam_tasks WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Keine Aufgabe mit der ID {id} gefunden."))?;
+    // Herabsetzen der Maximalpunktzahl unter bereits eingetragene Punkte verhindern.
+    let exceeding: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_points WHERE task_id = ?1 AND points > ?2)",
+            params![id, max_points],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if exceeding == 1 {
+        return Err(format!(
+            "Es sind bereits Punkte über der neuen Maximalpunktzahl von {max_points} eingetragen."
+        ));
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE exam_tasks SET nr = ?1, title = ?2, max_points = ?3 WHERE id = ?4",
+        params![nr, title, max_points, id],
+    )
+    .map_err(db_err(DbContext::ExamTask))?;
+    tx.commit().map_err(to_err)?;
+    Ok(ExamTask {
+        id,
+        exam_id,
+        nr,
+        title,
+        max_points,
+    })
+}
+
+#[tauri::command]
+pub fn delete_exam_task(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    let exam_id: i64 = conn
+        .query_row(
+            "SELECT exam_id FROM exam_tasks WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Keine Aufgabe mit der ID {id} gefunden."))?;
+    let tx = conn.transaction().map_err(to_err)?;
+    // task_points werden über ON DELETE CASCADE entfernt.
+    tx.execute("DELETE FROM exam_tasks WHERE id = ?1", params![id])
+        .map_err(db_err(DbContext::ExamTask))?;
+    // Wegfall einer Aufgabe ändert die Vollständigkeit der Punkte -> Noten neu berechnen.
+    recompute_all_exam_grades(&tx, exam_id)?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+// ---------- Punkte je Aufgabe ----------
+
+/// Setzt den Punktwert eines Schülers für eine Aufgabe (Upsert) oder entfernt ihn mit
+/// `points = NULL`. Validierung: 0 <= Punkte <= max_points der Aufgabe. Anschließend wird
+/// die Note der Leistung neu berechnet und als Upsert in `grades` geschrieben; bei
+/// fehlenden Punkten ergibt das keine Note (NULL).
+#[tauri::command]
+pub fn set_task_points(
+    state: State<'_, AppState>,
+    task_id: i64,
+    student_id: i64,
+    points: Option<f64>,
+) -> Result<Option<TaskPoint>, String> {
+    let mut conn = lock_conn(&state)?;
+    let (exam_id, max_points) = conn
+        .query_row(
+            "SELECT exam_id, max_points FROM exam_tasks WHERE id = ?1",
+            params![task_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)),
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Keine Aufgabe mit der ID {task_id} gefunden."))?;
+    if !student_exists(&conn, student_id)? {
+        return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
+    }
+    let exam_class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    let student_class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM students WHERE id = ?1",
+            params![student_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if student_class_id != exam_class_id {
+        return Err("Schüler gehört nicht zur Klasse dieser Klassenarbeit.".to_string());
+    }
+    let points = match points {
+        Some(p) => Some(valid_task_points(p, max_points)?),
+        None => None,
+    };
+    let tx = conn.transaction().map_err(to_err)?;
+    let result = match points {
+        Some(p) => {
+            let existing_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM task_points WHERE task_id = ?1 AND student_id = ?2",
+                    params![task_id, student_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(to_err)?;
+            let point_id = match existing_id {
+                Some(point_id) => {
+                    tx.execute(
+                        "UPDATE task_points SET points = ?1 WHERE id = ?2",
+                        params![p, point_id],
+                    )
+                    .map_err(db_err(DbContext::TaskPoint))?;
+                    point_id
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO task_points (task_id, student_id, points) VALUES (?1, ?2, ?3)",
+                        params![task_id, student_id, p],
+                    )
+                    .map_err(db_err(DbContext::TaskPoint))?;
+                    tx.last_insert_rowid()
+                }
+            };
+            Some(TaskPoint {
+                id: point_id,
+                task_id,
+                student_id,
+                points: p,
+            })
+        }
+        None => {
+            tx.execute(
+                "DELETE FROM task_points WHERE task_id = ?1 AND student_id = ?2",
+                params![task_id, student_id],
+            )
+            .map_err(db_err(DbContext::TaskPoint))?;
+            None
+        }
+    };
+    // Note der Arbeit für diesen Schüler neu berechnen und in grades upsertten
+    // (fehlende Punkte -> keine Note -> grades-Eintrag wird entfernt).
+    recompute_exam_grade(&tx, exam_id, student_id)?;
+    tx.commit().map_err(to_err)?;
+    Ok(result)
+}
+
+// ---------- Punkte-Übersicht einer Leistung ----------
+
+/// EIN Aufruf für die Punkte-Übersicht: Aufgaben der Arbeit als Spalten, Schüler der
+/// Klasse als Zeilen mit Punktwert je Aufgabe, Summe und berechneter Note. Summe und
+/// Note sind NULL, solange nicht für alle Aufgaben Punkte eingetragen sind. Die Note
+/// wird über das Notenschema der Klasse umgerechnet (Prozentanteil -> Schema-Wert);
+/// das Schema liegt der Antwort für Anzeige und Notenspiegel bei.
+#[tauri::command]
+pub fn exam_point_overview(
+    state: State<'_, AppState>,
+    exam_id: i64,
+) -> Result<ExamPointOverview, String> {
+    let conn = lock_conn(&state)?;
+    let (class_id, max_points) = conn
+        .query_row(
+            "SELECT class_id, max_points FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<f64>>(1)?)),
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Keine Klassenarbeit mit der ID {exam_id} gefunden."))?;
+    let scheme = class_scheme(&conn, class_id)?;
+    let tasks_max_sum: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(max_points), 0.0) FROM exam_tasks WHERE exam_id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, nr, title, max_points
+             FROM exam_tasks
+             WHERE exam_id = ?1
+             ORDER BY nr, id",
+        )
+        .map_err(to_err)?;
+    let tasks = stmt
+        .query_map(params![exam_id], |row| {
+            Ok(ExamPointOverviewTask {
+                id: row.get(0)?,
+                nr: row.get(1)?,
+                title: row.get(2)?,
+                max_points: row.get(3)?,
+            })
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, first_name, last_name
+             FROM students
+             WHERE class_id = ?1
+             ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE",
+        )
+        .map_err(to_err)?;
+    let students = stmt
+        .query_map(params![class_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // Punktwerte als Lookup (task_id, student_id) -> points.
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.task_id, p.student_id, p.points
+             FROM task_points p
+             JOIN exam_tasks t ON t.id = p.task_id
+             WHERE t.exam_id = ?1",
+        )
+        .map_err(to_err)?;
+    let point_rows = stmt
+        .query_map(params![exam_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(to_err)?;
+    let mut points_map: HashMap<(i64, i64), f64> = HashMap::new();
+    for row in point_rows {
+        let (task_id, student_id, points) = row.map_err(to_err)?;
+        points_map.insert((task_id, student_id), points);
+    }
+    drop(stmt);
+
+    let rows = students
+        .into_iter()
+        .map(|(student_id, first_name, last_name)| {
+            let points: Vec<Option<f64>> = tasks
+                .iter()
+                .map(|task| points_map.get(&(task.id, student_id)).copied())
+                .collect();
+            // Summe und Note nur, wenn für alle Aufgaben Punkte vorliegen.
+            let complete = !tasks.is_empty() && points.iter().all(Option::is_some);
+            let sum = if complete {
+                Some(points.iter().map(|p| p.unwrap_or(0.0)).sum::<f64>())
+            } else {
+                None
+            };
+            // Note über das Schema der Klasse: Prozentanteil -> Schema-Wert.
+            let grade = sum.and_then(|s| scheme_value_for_sum(&scheme, s, max_points, tasks_max_sum));
+            ExamPointOverviewRow {
+                student_id,
+                first_name,
+                last_name,
+                points,
+                sum,
+                grade,
+            }
+        })
+        .collect();
+
+    Ok(ExamPointOverview {
+        exam_id,
+        tasks,
+        max_points,
+        scheme: scheme_dto(&scheme),
+        rows,
+    })
+}
+
+// ---------- Score-Seite eines Schülers (read-only) ----------
+
+/// Eine Leistung (Klassenarbeit) auf der Score-Seite eines Schülers: Metadaten plus
+/// eingetragene Punkte je Aufgabe, Punktsumme, daraus berechneter Prozentwert und der
+/// Schema-Wert der Note (grades.value — dieselbe Quelle wie der gewichtete Schnitt).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudentScoreExam {
+    pub exam_id: i64,
+    pub subject_id: i64,
+    pub date: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub weighting: f64,
+    /// Gesamtpunktzahl der Arbeit (Nenner für den Prozentwert), sonst NULL.
+    pub max_points: Option<f64>,
+    /// Aufgaben der Leistung (Punktesystem); leer bei rein manueller Notenvergabe.
+    pub tasks: Vec<ExamPointOverviewTask>,
+    /// Punkte des Schülers je Aufgabe (`points[i]` gehört zu `tasks[i]`, NULL = nicht eingetragen).
+    pub points: Vec<Option<f64>>,
+    /// Punktsumme — nur wenn für ALLE Aufgaben Punkte vorliegen, sonst NULL.
+    pub sum_points: Option<f64>,
+    /// Prozentwert der Punktsumme (0..=100); NULL ohne vollständige Summe/bestimmbaren Nenner.
+    pub percent: Option<f64>,
+    /// Schema-Wert der Note (Note bzw. Notenpunkte); NULL, wenn keine Note vorliegt.
+    pub value: Option<f64>,
+    /// Prozentuale Wirkung der Gewichtung im Fach des Schülers (Anteil 0..=1), NULL wenn nicht berechenbar.
+    pub weight_percent: Option<f64>,
+}
+
+/// Eine Einzelnote des Schülers auf der Score-Seite inkl. aufgelöstem Prozentanteil
+/// (Gewichtung / Gesamtgewicht der Noten des Schülers im Fach).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudentScoreIndividualGrade {
+    #[serde(flatten)]
+    pub grade: IndividualGrade,
+    pub weight_percent: Option<f64>,
+}
+
+/// Ein Fach auf der Score-Seite: Leistungen + Einzelnoten + voraussichtliche Endnote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudentScoreSubject {
+    pub subject_id: i64,
+    pub subject_name: String,
+    pub exams: Vec<StudentScoreExam>,
+    pub individual_grades: Vec<StudentScoreIndividualGrade>,
+    /// Gewichteter Mittelwert aller Noten des Schülers im Fach (bestehende Backend-Logik
+    /// `weighted_average`, KA-Noten mit exams.weighting, Einzelnoten mit grades.weighting);
+    /// NULL, wenn der Schüler im Fach noch keine Noten hat.
+    pub average: Option<f64>,
+}
+
+/// EIN read-only Aufruf für die Score-Seite: Kopf (Schüler, Klasse, Notenschema) plus je
+/// Fach Leistungen mit Punkten/Prozent/Schema-Wert und Einzelnoten, jeweils mit Gewichtung
+/// und aufgelöstem Prozentanteil, sowie die voraussichtliche Endnote je Fach.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudentScoreOverview {
+    pub student_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub class_id: i64,
+    pub class_name: String,
+    /// Archiv-Flag der Klasse — die Score-Seite ist auch für archivierte Klassen
+    /// aufrufbar (Archiv-Bereich) und kennzeichnet das visuell.
+    pub archived: bool,
+    /// Notenschema der Klasse (Bewertungssystem für Anzeige/Farbskala der Werte).
+    pub scheme: GradingScheme,
+    pub subjects: Vec<StudentScoreSubject>,
+}
+
+/// Alle Noten eines Schülers in EINEM Fach als `(Notenwert, effektives Gewicht)`-Paare —
+/// identische Logik wie `student_notes_with_weights`, nur fach-scoped: KA-Noten mit
+/// `exams.weighting`, Einzelnoten mit `grades.weighting`, jede Noten-Zeile genau einmal.
+fn student_subject_notes_with_weights(
+    conn: &Connection,
+    class_id: i64,
+    subject_id: i64,
+    student_id: i64,
+) -> Result<Vec<(f64, f64)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.value, CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END
+             FROM grades g
+             LEFT JOIN exams e ON g.exam_id = e.id
+             WHERE g.student_id = ?1 AND g.class_id = ?2 AND g.subject_id = ?3",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![student_id, class_id, subject_id], |row| {
+            Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
+/// EIN read-only Aufruf für die Score-Seite eines Schülers (erweiterte Gesamtansicht zu
+/// `/classes/[classId]/students/[studentId]/score`). Validierung wie überall: Klasse und
+/// Schüler müssen existieren und der Schüler muss zur Klasse gehören.
+#[tauri::command]
+pub fn student_score_overview(
+    state: State<'_, AppState>,
+    class_id: i64,
+    student_id: i64,
+) -> Result<StudentScoreOverview, String> {
+    let conn = lock_conn(&state)?;
+    student_score_overview_impl(&conn, class_id, student_id)
+}
+
+fn student_score_overview_impl(
+    conn: &Connection,
+    class_id: i64,
+    student_id: i64,
+) -> Result<StudentScoreOverview, String> {
+    if !class_exists(conn, class_id)? {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    let (first_name, last_name, student_class_id) = conn
+        .query_row(
+            "SELECT first_name, last_name, class_id FROM students WHERE id = ?1",
+            params![student_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Kein Schüler mit der ID {student_id} gefunden."))?;
+    if student_class_id != class_id {
+        return Err("Schüler gehört nicht zu dieser Klasse.".to_string());
+    }
+    let (class_name, class_archived): (String, bool) = conn
+        .query_row(
+            "SELECT name, archived FROM classes WHERE id = ?1",
+            params![class_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(to_err)?;
+    let scheme = class_scheme(conn, class_id)?;
+
+    // Fächer: alle mit Leistungen in der Klasse ODER mit Einzelnoten dieses Schülers
+    // (Fach ohne Noten des Schülers wird trotzdem aufgenommen und dezent angezeigt).
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT s.id, s.name
+             FROM subjects s
+             WHERE EXISTS (SELECT 1 FROM exams e WHERE e.subject_id = s.id AND e.class_id = ?1)
+                OR EXISTS (SELECT 1 FROM grades g
+                           WHERE g.subject_id = s.id AND g.class_id = ?1
+                             AND g.student_id = ?2 AND g.exam_id IS NULL)
+             ORDER BY s.name COLLATE NOCASE, s.id",
+        )
+        .map_err(to_err)?;
+    let subject_rows = stmt
+        .query_map(params![class_id, student_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // Leistungen der Klasse (chronologisch aufsteigend), gruppiert je Fach.
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, subject_id, class_id, date, kind, title, weighting, max_points
+             FROM exams
+             WHERE class_id = ?1
+             ORDER BY date, id",
+        )
+        .map_err(to_err)?;
+    let exam_rows = stmt
+        .query_map(params![class_id], map_exam)
+        .map_err(to_err)?;
+    let mut exams_by_subject: HashMap<i64, Vec<Exam>> = HashMap::new();
+    for row in exam_rows {
+        let exam = row.map_err(to_err)?;
+        exams_by_subject.entry(exam.subject_id).or_default().push(exam);
+    }
+    drop(stmt);
+
+    // Noten des Schülers je Leistung als Lookup exam_id -> value.
+    let mut stmt = conn
+        .prepare(
+            "SELECT exam_id, value FROM grades
+             WHERE class_id = ?1 AND student_id = ?2 AND exam_id IS NOT NULL",
+        )
+        .map_err(to_err)?;
+    let grade_rows = stmt
+        .query_map(params![class_id, student_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_err)?;
+    let mut exam_grades: HashMap<i64, f64> = HashMap::new();
+    for row in grade_rows {
+        let (exam_id, value) = row.map_err(to_err)?;
+        exam_grades.insert(exam_id, value);
+    }
+    drop(stmt);
+
+    // Einzelnoten des Schülers (chronologisch absteigend), gruppiert je Fach.
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, g.subject_id, s.name, g.class_id, g.student_id, g.value,
+                    g.weighting, g.grade_type, g.date, g.note
+             FROM grades g
+             JOIN subjects s ON s.id = g.subject_id
+             WHERE g.class_id = ?1 AND g.student_id = ?2 AND g.exam_id IS NULL
+             ORDER BY g.date DESC, g.id DESC",
+        )
+        .map_err(to_err)?;
+    let individual_rows = stmt
+        .query_map(params![class_id, student_id], map_individual_grade)
+        .map_err(to_err)?;
+    let mut individual_by_subject: HashMap<i64, Vec<IndividualGrade>> = HashMap::new();
+    for row in individual_rows {
+        let grade = row.map_err(to_err)?;
+        individual_by_subject
+            .entry(grade.subject_id)
+            .or_default()
+            .push(grade);
+    }
+    drop(stmt);
+
+    // Punktwerte des Schülers als Lookup task_id -> points (alle Aufgaben der Klasse).
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.task_id, p.points
+             FROM task_points p
+             JOIN exam_tasks t ON t.id = p.task_id
+             JOIN exams e ON e.id = t.exam_id
+             WHERE e.class_id = ?1 AND p.student_id = ?2",
+        )
+        .map_err(to_err)?;
+    let point_rows = stmt
+        .query_map(params![class_id, student_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_err)?;
+    let mut points_map: HashMap<i64, f64> = HashMap::new();
+    for row in point_rows {
+        let (task_id, points) = row.map_err(to_err)?;
+        points_map.insert(task_id, points);
+    }
+    drop(stmt);
+
+    let mut subjects: Vec<StudentScoreSubject> = Vec::with_capacity(subject_rows.len());
+    for (subject_id, subject_name) in subject_rows {
+        // Gesamtgewicht der Noten des Schülers im Fach (Basis für die Prozentanteile).
+        let total_weight = student_subject_weight_total(conn, class_id, subject_id, student_id)?;
+
+        let mut exams: Vec<StudentScoreExam> = Vec::new();
+        for exam in exams_by_subject.remove(&subject_id).unwrap_or_default() {
+            let Exam {
+                id: exam_id,
+                subject_id,
+                date,
+                kind,
+                title,
+                weighting,
+                max_points,
+                ..
+            } = exam;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, nr, title, max_points FROM exam_tasks
+                     WHERE exam_id = ?1 ORDER BY nr, id",
+                )
+                .map_err(to_err)?;
+            let tasks = stmt
+                .query_map(params![exam_id], |row| {
+                    Ok(ExamPointOverviewTask {
+                        id: row.get(0)?,
+                        nr: row.get(1)?,
+                        title: row.get(2)?,
+                        max_points: row.get(3)?,
+                    })
+                })
+                .map_err(to_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(to_err)?;
+            drop(stmt);
+            let points: Vec<Option<f64>> = tasks
+                .iter()
+                .map(|task| points_map.get(&task.id).copied())
+                .collect();
+            // Summe nur, wenn für ALLE Aufgaben Punkte eingetragen sind (wie recompute_exam_grade).
+            let complete = !tasks.is_empty() && points.iter().all(Option::is_some);
+            let sum_points = if complete {
+                Some(points.iter().map(|p| p.unwrap_or(0.0)).sum::<f64>())
+            } else {
+                None
+            };
+            // Prozentwert: Nenner ist max_points, hilfsweise die Summe der Aufgaben-Maxima
+            // (gleiche Regel wie scheme_value_for_sum).
+            let tasks_max_sum: f64 = tasks.iter().map(|t| t.max_points).sum();
+            let denominator = match max_points {
+                Some(mp) if mp.is_finite() && mp > 0.0 => Some(mp),
+                _ if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 => Some(tasks_max_sum),
+                _ => None,
+            };
+            let percent = sum_points.and_then(|sum| denominator.and_then(|d| percent_from_points(sum, d)));
+            exams.push(StudentScoreExam {
+                exam_id,
+                subject_id,
+                date,
+                kind,
+                title,
+                weighting,
+                max_points,
+                tasks,
+                points,
+                sum_points,
+                percent,
+                value: exam_grades.get(&exam_id).copied(),
+                weight_percent: weight_share(weighting, total_weight),
+            });
+        }
+
+        let individual_grades: Vec<StudentScoreIndividualGrade> = individual_by_subject
+            .remove(&subject_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|grade| StudentScoreIndividualGrade {
+                weight_percent: weight_share(grade.weighting, total_weight),
+                grade,
+            })
+            .collect();
+
+        // Voraussichtliche Endnote des Fachs: bestehende Berechnung (gewichteter Mittelwert
+        // über alle Noten des Schülers im Fach), nichts Neues.
+        let pairs = student_subject_notes_with_weights(conn, class_id, subject_id, student_id)?;
+        let average = weighted_average(&pairs);
+
+        subjects.push(StudentScoreSubject {
+            subject_id,
+            subject_name,
+            exams,
+            individual_grades,
+            average,
+        });
+    }
+
+    Ok(StudentScoreOverview {
+        student_id,
+        first_name,
+        last_name,
+        class_id,
+        class_name,
+        archived: class_archived,
+        scheme: scheme_dto(&scheme),
+        subjects,
+    })
+}
+
+// ---------- Dashboard (read-only) ----------
+
+/// Anzahl der zuletzt erfassten Noten im Dashboard-Widget.
+const MAX_RECENT_GRADES: i64 = 10;
+
+/// EIN read-only Aufruf für das Dashboard. `today` ist das heutige Datum als ISO-String
+/// (JJJJ-MM-TT, lokale Zeit des Frontends) und wird wie alle Datums-Argumente validiert;
+/// die Datumsvergleiche laufen lexikografisch auf den ISO-Strings (anstehend = Datum
+/// >= today, unvollständig = Datum < today mit fehlenden Noten). Der Klassenschnitt je
+/// Klasse nutzt unverändert das Gewichtsmodell: `weighted_average` über alle Noten der
+/// Klasse (KA-Noten mit exams.weighting, Einzelnoten mit grades.weighting).
+#[tauri::command]
+pub fn dashboard_summary(
+    state: State<'_, AppState>,
+    today: String,
+) -> Result<DashboardSummary, String> {
+    let conn = lock_conn(&state)?;
+    dashboard_summary_impl(&conn, &today)
+}
+
+fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSummary, String> {
+    let today = valid_date(today, "Datum")?;
+    // Klassen mit Schülerzahl und Notenschema — nur aktive (archivierte erscheinen
+    // ausschließlich im Archiv-Bereich, nie auf dem Dashboard).
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.name, c.grading_scheme_id, COUNT(s.id)
+             FROM classes c
+             LEFT JOIN students s ON s.class_id = c.id
+             WHERE c.archived = 0
+             GROUP BY c.id
+             ORDER BY c.name COLLATE NOCASE",
+        )
+        .map_err(to_err)?;
+    let class_rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(to_err)?;
+    let mut class_counts: Vec<(i64, String, i64, i64)> = Vec::new();
+    for row in class_rows {
+        class_counts.push(row.map_err(to_err)?);
+    }
+    drop(stmt);
+
+    // Gewichteter Klassenschnitt je Klasse: alle Noten mit effektivem Gewicht einsammeln
+    // und pro Klasse aggregieren (jede Noten-Zeile genau einmal gewichtet).
+    let mut pairs_by_class: HashMap<i64, Vec<(f64, f64)>> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.class_id, g.value, CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END
+             FROM grades g
+             LEFT JOIN exams e ON g.exam_id = e.id",
+        )
+        .map_err(to_err)?;
+    let grade_rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(to_err)?;
+    for row in grade_rows {
+        let (class_id, value, weight) = row.map_err(to_err)?;
+        pairs_by_class.entry(class_id).or_default().push((value, weight));
+    }
+    drop(stmt);
+
+    let classes = class_counts
+        .into_iter()
+        .map(|(class_id, name, grading_scheme_id, student_count)| DashboardClass {
+            class_id,
+            name,
+            grading_scheme_id,
+            student_count,
+            class_average: weighted_average(pairs_by_class.get(&class_id).map_or(&[][..], |v| v)),
+        })
+        .collect();
+
+    // Anstehende Leistungen (Datum heute oder Zukunft), baldeste zuerst.
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.class_id, c.name, s.name, e.date, e.kind, e.title
+             FROM exams e
+             JOIN classes c ON c.id = e.class_id AND c.archived = 0
+             JOIN subjects s ON s.id = e.subject_id
+             WHERE e.date >= ?1
+             ORDER BY e.date, e.id",
+        )
+        .map_err(to_err)?;
+    let upcoming_exams = stmt
+        .query_map(params![today], |row| {
+            Ok(DashboardUpcomingExam {
+                exam_id: row.get(0)?,
+                class_id: row.get(1)?,
+                class_name: row.get(2)?,
+                subject_name: row.get(3)?,
+                date: row.get(4)?,
+                kind: row.get(5)?,
+                title: row.get(6)?,
+            })
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // Vergangene Leistungen; nur die mit fehlenden Noten landen im Ergebnis
+    // (entered < total). Eine Klasse ohne Schüler hat entered == total == 0.
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.class_id, c.name, s.name, e.date, e.kind, e.title,
+                    (SELECT COUNT(*) FROM grades g WHERE g.exam_id = e.id),
+                    (SELECT COUNT(*) FROM students st WHERE st.class_id = e.class_id)
+             FROM exams e
+             JOIN classes c ON c.id = e.class_id AND c.archived = 0
+             JOIN subjects s ON s.id = e.subject_id
+             WHERE e.date < ?1
+             ORDER BY e.date DESC, e.id DESC",
+        )
+        .map_err(to_err)?;
+    let incomplete_exams = stmt
+        .query_map(params![today], |row| {
+            Ok(DashboardIncompleteExam {
+                exam_id: row.get(0)?,
+                class_id: row.get(1)?,
+                class_name: row.get(2)?,
+                subject_name: row.get(3)?,
+                date: row.get(4)?,
+                kind: row.get(5)?,
+                title: row.get(6)?,
+                entered: row.get(7)?,
+                total: row.get(8)?,
+            })
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?
+        .into_iter()
+        .filter(|e| e.entered < e.total)
+        .collect();
+    drop(stmt);
+
+    // Zuletzt erfasste Noten (KA- und Einzelnoten), neueste zuerst, begrenzt auf 10.
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, g.student_id, st.first_name, st.last_name, g.class_id, c.name, s.name,
+                    g.exam_id, COALESCE(ex.kind, g.grade_type), g.value, g.date
+             FROM grades g
+             JOIN students st ON st.id = g.student_id
+             JOIN classes c ON c.id = g.class_id AND c.archived = 0
+             JOIN subjects s ON s.id = g.subject_id
+             LEFT JOIN exams ex ON g.exam_id = ex.id
+             ORDER BY g.date DESC, g.id DESC
+             LIMIT ?1",
+        )
+        .map_err(to_err)?;
+    let recent_grades = stmt
+        .query_map(params![MAX_RECENT_GRADES], |row| {
+            Ok(DashboardRecentGrade {
+                grade_id: row.get(0)?,
+                student_id: row.get(1)?,
+                first_name: row.get(2)?,
+                last_name: row.get(3)?,
+                class_id: row.get(4)?,
+                class_name: row.get(5)?,
+                subject_name: row.get(6)?,
+                exam_id: row.get(7)?,
+                kind: row.get(8)?,
+                value: row.get(9)?,
+                date: row.get(10)?,
+            })
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    Ok(DashboardSummary {
+        upcoming_exams,
+        incomplete_exams,
+        classes,
+        recent_grades,
+    })
+}
+
+// ---------- Nerd-Statistics (read-only) ----------
+
+/// Datensatz-Anzahl einer Tabelle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableRowCount {
+    pub table: String,
+    pub count: i64,
+}
+
+/// Eine Schema-Migration mit ihrem Anwendungsstand.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationInfo {
+    pub version: i64,
+    pub name: String,
+    /// true, wenn die Migration angewendet ist (version <= PRAGMA user_version).
+    pub applied: bool,
+}
+
+/// Read-only Diagnose-Informationen zur SQLite-Datenbank (Abschnitt "Nerd-Statistics"
+/// auf /config): Dateipfad und -größe, Datensatz-Anzahlen je Tabelle, Migrationsstand.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbStats {
+    pub db_path: String,
+    pub db_size_bytes: u64,
+    pub tables: Vec<TableRowCount>,
+    pub user_version: i64,
+    pub migrations: Vec<MigrationInfo>,
+}
+
+/// Tabellen, deren Datensatz-Anzahl gemeldet wird (feste Liste, kein SQL-String aus dem Frontend).
+const STATS_TABLES: &[&str] = &["classes", "students", "subjects", "exams", "grades"];
+
+/// EIN read-only Aufruf für die Nerd-Statistics: keine Schreibzugriffe auf die DB.
+#[tauri::command]
+pub fn db_stats(state: State<'_, AppState>) -> Result<DbStats, String> {
+    let conn = lock_conn(&state)?;
+    db_stats_impl(&conn, &state.db_path)
+}
+
+fn db_stats_impl(conn: &Connection, db_path: &std::path::Path) -> Result<DbStats, String> {
+    let mut tables = Vec::with_capacity(STATS_TABLES.len());
+    for table in STATS_TABLES {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .map_err(to_err)?;
+        tables.push(TableRowCount {
+            table: (*table).to_string(),
+            count,
+        });
+    }
+    let user_version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(to_err)?;
+    // rusqlite_migration wendet strikt sequenziell an: Versionen 1..=user_version sind applied.
+    let migrations = crate::migrations::migration_names()
+        .into_iter()
+        .map(|(version, name)| MigrationInfo {
+            version,
+            name: name.to_string(),
+            applied: version <= user_version,
+        })
+        .collect();
+    // Dateigröße best-effort: fehlt die Datei (z. B. im Test), wird 0 gemeldet.
+    let db_size_bytes = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    Ok(DbStats {
+        db_path: db_path.to_string_lossy().into_owned(),
+        db_size_bytes,
+        tables,
+        user_version,
+        migrations,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LoadedScheme "Noten (1-6)" wie der Seed (min 1, max 6, step 0,25).
+    fn noten_scheme() -> LoadedScheme {
+        LoadedScheme {
+            id: 1,
+            name: "Noten (1-6)".to_string(),
+            kind: SchemeKind::Grade,
+            min_value: 1.0,
+            max_value: 6.0,
+            step: 0.25,
+            rounding_mode: RoundingMode::None,
+            thresholds: (0..=20)
+                .map(|i| {
+                    let v = 6.0 - i as f64 * 0.25;
+                    (v, (i as f64 * 5.0 - 2.5).max(0.0))
+                })
+                .collect(),
+        }
+    }
+
+    /// LoadedScheme "Punkte KMK (BW, aufrunden)" wie der Seed (0-15, Schritt 1, ceil).
+    fn kmk_bw_scheme() -> LoadedScheme {
+        LoadedScheme {
+            id: 3,
+            name: "Punkte KMK (BW, aufrunden)".to_string(),
+            kind: SchemeKind::Points,
+            min_value: 0.0,
+            max_value: 15.0,
+            step: 1.0,
+            rounding_mode: RoundingMode::Ceil,
+            thresholds: vec![
+                (15.0, 95.0),
+                (14.0, 90.0),
+                (13.0, 85.0),
+                (12.0, 80.0),
+                (11.0, 75.0),
+                (10.0, 70.0),
+                (9.0, 65.0),
+                (8.0, 60.0),
+                (7.0, 55.0),
+                (6.0, 50.0),
+                (5.0, 45.0),
+                (4.0, 40.0),
+                (3.0, 33.0),
+                (2.0, 27.0),
+                (1.0, 20.0),
+                (0.0, 0.0),
+            ],
+        }
+    }
+
+    #[test]
+    fn grade_value_accepts_scheme_range_and_step_grid() {
+        let s = noten_scheme();
+        assert_eq!(valid_grade_value(&s, 1.0).unwrap(), 1.0);
+        assert_eq!(valid_grade_value(&s, 6.0).unwrap(), 6.0);
+        assert_eq!(valid_grade_value(&s, 4.5).unwrap(), 4.5);
+        assert_eq!(valid_grade_value(&s, 2.25).unwrap(), 2.25); // 0,25-Raster
+    }
+
+    #[test]
+    fn grade_value_rejects_out_of_range_and_off_grid() {
+        let s = noten_scheme();
+        assert!(valid_grade_value(&s, 0.9).is_err());
+        assert!(valid_grade_value(&s, 6.1).is_err());
+        assert!(valid_grade_value(&s, 0.0).is_err());
+        assert!(valid_grade_value(&s, 4.55).is_err()); // nicht auf dem 0,25-Raster
+        assert!(valid_grade_value(&s, f64::NAN).is_err());
+        assert!(valid_grade_value(&s, f64::INFINITY).is_err());
+        // Punkte-Schema: nur ganze Punkte 0..=15.
+        let p = kmk_bw_scheme();
+        assert_eq!(valid_grade_value(&p, 15.0).unwrap(), 15.0);
+        assert_eq!(valid_grade_value(&p, 0.0).unwrap(), 0.0);
+        assert!(valid_grade_value(&p, 7.5).is_err());
+        assert!(valid_grade_value(&p, 16.0).is_err());
+        assert!(valid_grade_value(&p, -1.0).is_err());
+    }
+
+    #[test]
+    fn weighting_must_be_finite_and_positive() {
+        assert!(valid_weighting(Some(0.0)).is_err());
+        assert!(valid_weighting(Some(-2.5)).is_err());
+        assert!(valid_weighting(Some(f64::NAN)).is_err());
+        assert!(valid_weighting(Some(f64::INFINITY)).is_err());
+        assert_eq!(valid_weighting(Some(0.5)).unwrap(), 0.5);
+        assert_eq!(valid_weighting(Some(250.0)).unwrap(), 250.0);
+        assert_eq!(valid_weighting(None).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn date_must_be_iso_calendar_date() {
+        assert!(valid_date("2024-02-29", "Datum").is_ok());
+        assert!(valid_date("1999-12-31", "Datum").is_ok());
+        assert!(valid_date("2023-02-29", "Datum").is_err());
+        assert!(valid_date("2024-13-01", "Datum").is_err());
+        assert!(valid_date("2024-00-10", "Datum").is_err());
+        assert!(valid_date("29.02.2024", "Datum").is_err());
+        assert!(valid_date("2024-2-9", "Datum").is_err());
+        assert!(valid_date("   ", "Datum").is_err());
+    }
+
+    #[test]
+    fn names_must_not_be_blank() {
+        assert!(required_text("", 10, "Name").is_err());
+        assert!(required_text("   \t ", 10, "Name").is_err());
+        assert_eq!(required_text("  10a ", 10, "Name").unwrap(), "10a");
+        assert!(required_text(&"x".repeat(11), 10, "Name").is_err());
+    }
+
+    #[test]
+    fn unique_violation_is_translated() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE classes (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO classes (name) VALUES ('10a')", [])
+            .unwrap();
+        let err = conn
+            .execute("INSERT INTO classes (name) VALUES ('10a')", [])
+            .unwrap_err();
+        assert_eq!(
+            db_err(DbContext::Class)(err),
+            "Eine Klasse mit diesem Namen existiert bereits."
+        );
+    }
+
+    #[test]
+    fn student_averages_are_weighted_and_null_without_grades() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0), (2, 1, 1, '2024-02-10', 'Test', 1.0)",
+            [],
+        )
+        .unwrap();
+        // Ada hat Noten in beiden Leistungen, Alan keine.
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 1, 2, 4.0, '2024-02-10')",
+            [],
+        )
+        .unwrap();
+
+        let averages = query_student_averages(&conn, 1, 1).unwrap();
+        assert_eq!(averages.len(), 2);
+        // Sortierung nach Nachname: Lovelace vor Turing.
+        assert_eq!(averages[0].student_id, 1);
+        assert_eq!(averages[1].student_id, 2);
+        // Gewichteter Schnitt: (2,0 * 2 + 4,0 * 1) / (2 + 1) = 8/3.
+        let ada = averages[0].average.unwrap();
+        assert!((ada - 8.0 / 3.0).abs() < 1e-9);
+        // Schüler ohne Noten im Fach erscheinen mit NULL-Schnitt.
+        assert!(averages[1].average.is_none());
+
+        // Fach ohne Leistungen/Noten: alle Schüler mit NULL.
+        conn.execute("INSERT INTO subjects (id, name) VALUES (2, 'Deutsch')", [])
+            .unwrap();
+        let empty = query_student_averages(&conn, 1, 2).unwrap();
+        assert_eq!(empty.len(), 2);
+        assert!(empty.iter().all(|a| a.average.is_none()));
+    }
+
+    #[test]
+    fn student_averages_include_individual_grades_without_double_weighting() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        // Klassenarbeit mit Gewichtung 2,0, Note 2,0 -> zählt einmal mit 2,0.
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10')",
+            [],
+        )
+        .unwrap();
+        // Einzelnote mit eigener Gewichtung 0,5, Note 5,0.
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (2, 1, 1, 1, NULL, 5.0, '2024-02-01', 0.5, 'muendlich')",
+            [],
+        )
+        .unwrap();
+
+        let averages = query_student_averages(&conn, 1, 1).unwrap();
+        assert_eq!(averages.len(), 1);
+        // (2,0 * 2,0 + 5,0 * 0,5) / (2,0 + 0,5) = 6,5 / 2,5 = 2,6 — die Klassenarbeitsnote
+        // wird NICHT doppelt gewichtet (sonst käme 2,0 doppelt oder die Gewichtung 1,0 der
+        // Spalte statt exams.weighting in die Rechnung ein).
+        let ada = averages[0].average.unwrap();
+        assert!((ada - 2.6).abs() < 1e-9);
+
+        // Nur Einzelnote (Fach ohne Klassenarbeiten): Schnitt nur aus der Einzelnote.
+        conn.execute("INSERT INTO subjects (id, name) VALUES (2, 'Deutsch')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (3, 2, 1, 1, NULL, 4.0, '2024-02-02', 2.0, 'heft')",
+            [],
+        )
+        .unwrap();
+        let averages = query_student_averages(&conn, 1, 2).unwrap();
+        assert_eq!(averages[0].average, Some(4.0));
+    }
+
+    #[test]
+    fn grade_type_must_be_one_of_the_fixed_values() {
+        assert_eq!(valid_grade_type("muendlich").unwrap(), "muendlich");
+        assert_eq!(valid_grade_type("heft").unwrap(), "heft");
+        assert_eq!(valid_grade_type("sonstige").unwrap(), "sonstige");
+        assert!(valid_grade_type("unsere").is_err());
+        assert!(valid_grade_type("").is_err());
+        assert!(valid_grade_type("Muendlich").is_err());
+    }
+
+    #[test]
+    fn foreign_key_violation_is_translated() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE classes (id INTEGER PRIMARY KEY);
+             CREATE TABLE students (
+                 id INTEGER PRIMARY KEY,
+                 class_id INTEGER NOT NULL REFERENCES classes(id)
+             );",
+        )
+        .unwrap();
+        let err = conn
+            .execute("INSERT INTO students (class_id) VALUES (99)", [])
+            .unwrap_err();
+        assert_eq!(
+            db_err(DbContext::Student)(err),
+            "Die gewählte Klasse existiert nicht."
+        );
+    }
+
+    #[test]
+    fn scheme_value_for_sum_uses_percent_table_grade_kind() {
+        let s = noten_scheme();
+        // 40-Punkte-Arbeit (max_points = 40): Prozent -> Note wie bisher linear/0,25.
+        assert_eq!(scheme_value_for_sum(&s, 40.0, Some(40.0), 40.0), Some(1.0));
+        assert_eq!(scheme_value_for_sum(&s, 0.0, Some(40.0), 40.0), Some(6.0));
+        assert_eq!(scheme_value_for_sum(&s, 20.0, Some(40.0), 40.0), Some(3.5));
+        assert_eq!(scheme_value_for_sum(&s, 36.0, Some(40.0), 40.0), Some(1.5));
+        assert_eq!(scheme_value_for_sum(&s, 39.0, Some(40.0), 40.0), Some(1.25));
+        assert_eq!(scheme_value_for_sum(&s, 30.0, Some(40.0), 40.0), Some(2.25));
+        assert_eq!(scheme_value_for_sum(&s, 15.0, Some(40.0), 40.0), Some(4.25));
+        // Clamping über 100 % hinaus.
+        assert_eq!(scheme_value_for_sum(&s, 50.0, Some(40.0), 40.0), Some(1.0));
+        // Ohne max_points fällt der Nenner auf die Summe der Aufgaben-Maxima zurück.
+        assert_eq!(scheme_value_for_sum(&s, 20.0, None, 25.0), Some(2.0)); // 80 % -> 2,0
+        // Weder max_points noch Aufgaben-Maxima -> keine Umrechnung.
+        assert_eq!(scheme_value_for_sum(&s, 20.0, None, 0.0), None);
+        assert_eq!(scheme_value_for_sum(&s, f64::NAN, Some(40.0), 40.0), None);
+    }
+
+    #[test]
+    fn scheme_value_for_sum_uses_percent_table_points_kind() {
+        // KMK-Standard (ohne Aufrunden): 26,6 % -> 1 Punkt; 95 % -> 15 Punkte.
+        let mut kmk = kmk_bw_scheme();
+        kmk.rounding_mode = RoundingMode::None;
+        assert_eq!(scheme_value_for_sum(&kmk, 26.6, Some(100.0), 100.0), Some(1.0));
+        assert_eq!(scheme_value_for_sum(&kmk, 27.0, Some(100.0), 100.0), Some(2.0));
+        assert_eq!(scheme_value_for_sum(&kmk, 95.0, Some(100.0), 100.0), Some(15.0));
+        assert_eq!(scheme_value_for_sum(&kmk, 94.9, Some(100.0), 100.0), Some(14.0));
+        assert_eq!(scheme_value_for_sum(&kmk, 0.0, Some(100.0), 100.0), Some(0.0));
+        // BW-Schema (ceil): 26,6 % -> aufgerundet 27 % -> 2 Punkte.
+        let bw = kmk_bw_scheme();
+        assert_eq!(scheme_value_for_sum(&bw, 26.6, Some(100.0), 100.0), Some(2.0));
+        assert_eq!(scheme_value_for_sum(&bw, 26.0, Some(100.0), 100.0), Some(1.0));
+    }
+
+    #[test]
+    fn scheme_input_validation_rules() {
+        let th = |v: &[(f64, f64)]| v.to_vec();
+        // Gültiges Noten-Schema.
+        assert!(valid_scheme_input(
+            "Noten (1-6)",
+            SchemeKind::Grade,
+            1.0,
+            6.0,
+            0.25,
+            &th(&[(1.0, 97.5), (6.0, 0.0)]),
+        )
+        .is_ok());
+        // Gültiges Punkte-Schema (min_percent steigt mit dem Wert).
+        assert!(valid_scheme_input(
+            "KMK",
+            SchemeKind::Points,
+            0.0,
+            15.0,
+            1.0,
+            &th(&[(0.0, 0.0), (15.0, 95.0)]),
+        )
+        .is_ok());
+        // min >= max, step <= 0, nicht teilbarer Bereich.
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 6.0, 1.0, 0.25, &th(&[(1.0, 97.5), (6.0, 0.0)])).is_err());
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.0, &th(&[(1.0, 97.5), (6.0, 0.0)])).is_err());
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.3, &th(&[(1.0, 97.5), (6.0, 0.0)])).is_err());
+        // Leere Schwellen, fehlende min/max-Zeile.
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &[]).is_err());
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(6.0, 0.0)])).is_err());
+        // Wert außerhalb der Skala / nicht auf dem Raster, Prozent außerhalb 0..100.
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(0.5, 100.0), (6.0, 0.0)])).is_err());
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(1.1, 97.5), (6.0, 0.0)])).is_err());
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(1.0, 101.0), (6.0, 0.0)])).is_err());
+        // Doppelte Werte.
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(1.0, 97.5), (1.0, 90.0), (6.0, 0.0)])).is_err());
+        // Überlappende/nicht monotone Prozentwerte (grade: höherer Wert = niedrigere Schwelle).
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(1.0, 90.0), (6.0, 95.0)])).is_err());
+        // points: umgekehrte Richtung — fallend ist falsch.
+        assert!(valid_scheme_input("x", SchemeKind::Points, 0.0, 15.0, 1.0, &th(&[(0.0, 50.0), (15.0, 10.0)])).is_err());
+        // Leerer Name.
+        assert!(valid_scheme_input("  ", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(1.0, 97.5), (6.0, 0.0)])).is_err());
+    }
+
+    #[test]
+    fn task_points_must_be_within_task_max() {
+        assert_eq!(valid_task_points(0.0, 10.0).unwrap(), 0.0);
+        assert_eq!(valid_task_points(10.0, 10.0).unwrap(), 10.0);
+        assert_eq!(valid_task_points(7.5, 10.0).unwrap(), 7.5);
+        assert!(valid_task_points(-0.5, 10.0).is_err());
+        assert!(valid_task_points(10.5, 10.0).is_err());
+        assert!(valid_task_points(f64::NAN, 10.0).is_err());
+        assert!(valid_task_points(f64::INFINITY, 10.0).is_err());
+        assert!(valid_task_max_points(0.0).is_err());
+        assert!(valid_task_max_points(-1.0).is_err());
+        assert!(valid_task_max_points(f64::INFINITY).is_err());
+        assert_eq!(valid_task_max_points(12.5).unwrap(), 12.5);
+    }
+
+    /// Baut eine In-Memory-DB mit komplettem Schema (alle Migrationen) und einem
+    /// Punktesystem: Klasse 1 (Default-Schema "Noten (1-6)"), Fach 1, drei Schüler,
+    /// Leistung 1 mit zwei Aufgaben (25 + 15 = 40 Punkte, max_points = 40).
+    fn seeded_points_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing'), (3, 1, 'Grace', 'Hopper')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exam_tasks (id, exam_id, nr, title, max_points)
+             VALUES (1, 1, 1, 'A', 25.0), (2, 1, 2, 'B', 15.0)",
+            [],
+        )
+        .unwrap();
+        // Ada: vollständig, Summe 40 -> Note 1,0. Alan: vollständig, Summe 15 -> Note 4,25.
+        // Grace: unvollständig (nur Aufgabe 1) -> keine Note.
+        conn.execute(
+            "INSERT INTO task_points (task_id, student_id, points)
+             VALUES (1, 1, 25.0), (2, 1, 15.0), (1, 2, 10.0), (2, 2, 5.0), (1, 3, 20.0)",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn grade_value(conn: &Connection, exam_id: i64, student_id: i64) -> Option<f64> {
+        conn.query_row(
+            "SELECT value FROM grades WHERE exam_id = ?1 AND student_id = ?2",
+            params![exam_id, student_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn recompute_exam_grade_upserts_grade_and_removes_it_on_missing_points() {
+        let conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        // Fehlende Punkte ergeben keine Note (NULL).
+        assert_eq!(grade_value(&conn, 1, 3), None);
+
+        // grades bleibt Quelle für den Schüler-Schnitt: exam_id ist gesetzt.
+        let (exam_id, date): (Option<i64>, String) = conn
+            .query_row(
+                "SELECT exam_id, date FROM grades WHERE student_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(exam_id, Some(1));
+        assert_eq!(date, "2024-01-10");
+        let averages = query_student_averages(&conn, 1, 1).unwrap();
+        let ada = averages.iter().find(|a| a.student_id == 1).unwrap();
+        let alan = averages.iter().find(|a| a.student_id == 2).unwrap();
+        let grace = averages.iter().find(|a| a.student_id == 3).unwrap();
+        assert_eq!(ada.average, Some(1.0));
+        assert_eq!(alan.average, Some(4.25));
+        assert_eq!(grace.average, None);
+
+        // Punkt entfernen -> Note wird NULL, grades-Eintrag wird entfernt.
+        conn.execute("DELETE FROM task_points WHERE task_id = 2 AND student_id = 1", [])
+            .unwrap();
+        recompute_exam_grade(&conn, 1, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 1), None);
+
+        // Punkt erneut setzen -> Upsert schreibt die Note erneut.
+        conn.execute(
+            "INSERT INTO task_points (task_id, student_id, points) VALUES (2, 1, 15.0)",
+            [],
+        )
+        .unwrap();
+        recompute_exam_grade(&conn, 1, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+    }
+
+    #[test]
+    fn recompute_leaves_grades_alone_without_tasks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        // Leistung OHNE Aufgaben (und ohne max_points): keine Summe bildbar.
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            [],
+        )
+        .unwrap();
+        // Manuell vergebene Note.
+        conn.execute(
+            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 3.0, '2024-01-10')",
+            [],
+        )
+        .unwrap();
+
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Ohne Aufgaben wird die manuelle Note nicht überschrieben oder entfernt.
+        assert_eq!(grade_value(&conn, 1, 1), Some(3.0));
+    }
+
+    fn scalar_i64(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Erweitert die Seed-DB um eine Einzelnote (exam_id NULL, Schüler 1) und eine zweite
+    /// Leistung (id 2) mit eigener Aufgabe, Punkten und Note (Schüler 2) — zum Prüfen,
+    /// dass delete_exam nur die gewählte Leistung samt Abhängigkeiten entfernt.
+    fn add_exam2_and_individual_grade(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (1, 1, 1, NULL, 2.5, '2024-03-01', 0.5, 'heft')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
+             VALUES (2, 1, 1, '2024-02-01', 'Test', 1.0, 10.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exam_tasks (id, exam_id, nr, title, max_points) VALUES (3, 2, 1, 'A', 10.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_points (task_id, student_id, points) VALUES (3, 2, 10.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 2, 2, 3.0, '2024-02-01')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn delete_exam_removes_exam_with_grades_tasks_and_points_atomically() {
+        let mut conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        add_exam2_and_individual_grade(&conn);
+        // Ausgang: Leistung 1 hat 2 Aufgaben, 5 Punkte, 2 Noten (Ada, Alan); plus Einzelnote.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 1"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 1"), 2);
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                "SELECT COUNT(*) FROM task_points WHERE task_id IN (SELECT id FROM exam_tasks WHERE exam_id = 1)"
+            ),
+            5
+        );
+
+        delete_exam_tx(&mut conn, 1).unwrap();
+
+        // Leistung 1 samt aller Abhängigkeiten ist weg — keine Waisen in grades/exam_tasks/task_points.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE id = 1"), 0);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 1"), 0);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 1"), 0);
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                "SELECT COUNT(*) FROM task_points p WHERE NOT EXISTS (SELECT 1 FROM exam_tasks t WHERE t.id = p.task_id)"
+            ),
+            0
+        );
+        // Einzelnote (exam_id NULL) und die andere Leistung samt Daten sind unberührt.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id IS NULL"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE id = 2"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 2"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 2"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM task_points WHERE task_id = 3"), 1);
+        // Abgeleitete Berechnungen rechnen ohne die gelöschte Leistung:
+        // Ada hat nur noch die Einzelnote (2,5 mit Gewichtung 0,5).
+        let averages = query_student_averages(&conn, 1, 1).unwrap();
+        let ada = averages.iter().find(|a| a.student_id == 1).unwrap();
+        assert_eq!(ada.average, Some(2.5));
+        let alan = averages.iter().find(|a| a.student_id == 2).unwrap();
+        assert_eq!(alan.average, Some(3.0));
+    }
+
+    #[test]
+    fn delete_exam_cleans_children_even_without_foreign_keys_pragma() {
+        // Ohne PRAGMA foreign_keys greifen ON DELETE CASCADE nicht — die expliziten
+        // DELETEs in delete_exam_tx müssen trotzdem alle Abhängigkeiten entfernen.
+        let mut conn = seeded_points_conn();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        add_exam2_and_individual_grade(&conn);
+
+        delete_exam_tx(&mut conn, 1).unwrap();
+
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE id = 1"), 0);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 1"), 0);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 1"), 0);
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                "SELECT COUNT(*) FROM task_points p WHERE NOT EXISTS (SELECT 1 FROM exam_tasks t WHERE t.id = p.task_id)"
+            ),
+            0
+        );
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id IS NULL"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 2"), 1);
+    }
+
+    #[test]
+    fn delete_exam_rejects_unknown_id_and_changes_nothing() {
+        let mut conn = seeded_points_conn();
+        let err = delete_exam_tx(&mut conn, 999).unwrap_err();
+        assert!(
+            err.contains("Keine Klassenarbeit mit der ID 999"),
+            "unerwartete Meldung: {err}"
+        );
+        // Nichts wurde gelöscht.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM task_points"), 5);
+    }
+
+    #[test]
+    fn recompute_uses_task_max_sum_as_denominator_without_max_points() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        // Leistung mit Aufgabe (25 P), aber OHNE max_points: Nenner = Aufgaben-Summe 25.
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exam_tasks (id, exam_id, nr, title, max_points) VALUES (1, 1, 1, 'A', 25.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_points (task_id, student_id, points) VALUES (1, 1, 20.0)",
+            [],
+        )
+        .unwrap();
+
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // 20/25 = 80 % -> Note 2,0 (Schema "Noten (1-6)").
+        assert_eq!(grade_value(&conn, 1, 1), Some(2.0));
+    }
+
+    #[test]
+    fn recompute_uses_class_scheme_points_kind() {
+        // Klasse mit KMK-Schema (BW, aufrunden): 100-Punkte-Arbeit, 26,6 % -> 2 Punkte.
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute(
+            "INSERT INTO classes (id, name, grading_scheme_id) VALUES (1, 'K1', 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0, 100.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exam_tasks (id, exam_id, nr, title, max_points) VALUES (1, 1, 1, 'A', 100.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_points (task_id, student_id, points) VALUES (1, 1, 26.6)",
+            [],
+        )
+        .unwrap();
+
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // BW-ceil: 26,6 % -> 27 % -> 2 Notenpunkte.
+        assert_eq!(grade_value(&conn, 1, 1), Some(2.0));
+
+        // Dasselbe Schema ohne Aufrunden (KMK-Standard, id 2): 26,6 % -> 1 Punkt.
+        conn.execute("UPDATE classes SET grading_scheme_id = 2 WHERE id = 1", [])
+            .unwrap();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+    }
+
+    #[test]
+    fn class_scheme_impact_counts_out_of_range_grades() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            [],
+        )
+        .unwrap();
+        // Drei Noten im alten Schema (1-6, 0,25-Raster): 2,0 und 5,5 und 7,0 (7,0 per Hand eingetragen).
+        conn.execute(
+            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.0, '2024-01-10'), (1, 1, 1, 1, 5.5, '2024-01-11'),
+                    (1, 1, 1, NULL, 7.0, '2024-01-12')",
+            [],
+        )
+        .unwrap();
+        // Wechsel zu KMK-Punkte (0-15, ganze Schritte): 2,0 und 7,0 liegen auf dem Raster,
+        // 5,5 nicht -> out_of_range = 1.
+        let impact = class_scheme_impact_impl(&conn, 1, 2).unwrap();
+        assert_eq!(impact.total_grades, 3);
+        assert_eq!(impact.out_of_range, 1);
+        // Schema mit kleinerem Bereich (1-6, Schritt 1): 7,0 liegt außerhalb des Bereichs,
+        // 5,5 nicht auf dem Raster -> out_of_range = 2.
+        conn.execute(
+            "INSERT INTO grading_schemes (id, name, kind, min_value, max_value, step, rounding_mode)
+             VALUES (9, 'Test 1-6 glatt', 'grade', 1.0, 6.0, 1.0, 'none')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grading_scheme_thresholds (scheme_id, value, min_percent)
+             VALUES (9, 1.0, 90.0), (9, 6.0, 0.0)",
+            [],
+        )
+        .unwrap();
+        let impact = class_scheme_impact_impl(&conn, 1, 9).unwrap();
+        assert_eq!(impact.total_grades, 3);
+        assert_eq!(impact.out_of_range, 2);
+    }
+
+    #[test]
+    fn bulk_add_students_is_all_or_nothing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::migrations::BASELINE_SQL).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+
+        let students = vec![
+            NewStudent { first_name: "Tim".into(), last_name: "Cook".into() },
+            NewStudent { first_name: "Sundar".into(), last_name: "Pijay".into() },
+            NewStudent { first_name: "Apple".into(), last_name: "von Nerd".into() },
+        ];
+        let created = add_students_bulk_impl(&mut conn, 1, students).unwrap();
+        assert_eq!(created.len(), 3);
+        assert_eq!(created[2].last_name, "von Nerd");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM students WHERE class_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+
+        // Ein ungültiger Eintrag (leer) -> Fehler, und KEINER der neuen Schüler landet in der DB.
+        let mixed = vec![
+            NewStudent { first_name: "Ada".into(), last_name: "Lovelace".into() },
+            NewStudent { first_name: "   ".into(), last_name: "X".into() },
+        ];
+        assert!(add_students_bulk_impl(&mut conn, 1, mixed).is_err());
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM students WHERE class_id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+
+        // Leere Liste und unbekannte Klasse werden abgelehnt.
+        assert!(add_students_bulk_impl(&mut conn, 1, vec![]).is_err());
+        assert!(
+            add_students_bulk_impl(
+                &mut conn,
+                99,
+                vec![NewStudent { first_name: "A".into(), last_name: "B".into() }],
+            )
+            .is_err()
+        );
+    }
+
+    /// Hilfs-DB: Klasse 1, Fach 1, Schüler 1 (Ada). Zwei Klassenarbeiten mit
+    /// Gewichtung 2 (Noten 2,0 und 4,0) und zwei Einzelnoten mit Gewichtung 1
+    /// (Noten 3,0 und 5,0) — das manuelle Verifikationsbeispiel.
+    fn seeded_weighting_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0), (2, 1, 1, '2024-02-10', 'Test', 2.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 1, 2, 4.0, '2024-02-10')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (3, 1, 1, 1, NULL, 3.0, '2024-03-01', 1.0, 'muendlich'),
+                    (4, 1, 1, 1, NULL, 5.0, '2024-03-02', 1.0, 'heft')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn endnote_scenario_two_exams_weight_2_two_individual_weight_1() {
+        // Manuelles Verifikationsbeispiel:
+        // 2 KA-Noten (2,0 und 4,0) mit Gewicht 2, 2 Einzelnoten (3,0 und 5,0) mit Gewicht 1.
+        // Endnote = (2*2 + 4*2 + 3*1 + 5*1) / (2+2+1+1) = 20/6 ≈ 3,333 (Anzeige: 3,3).
+        let conn = seeded_weighting_conn();
+        let averages = query_student_averages(&conn, 1, 1).unwrap();
+        assert_eq!(averages.len(), 1);
+        let avg = averages[0].average.unwrap();
+        assert!((avg - 20.0 / 6.0).abs() < 1e-12, "Endnote {avg} != 20/6");
+
+        // Gleiche Endnote über die Klassen-Übersicht (Backend-Berechnung).
+        let overview = class_overview_impl(&conn, 1).unwrap();
+        let row_avg = overview.rows[0].average.unwrap();
+        assert!((row_avg - 20.0 / 6.0).abs() < 1e-12);
+        // Klassenschnitt über alle Noten inkl. Einzelnoten: ebenfalls 20/6.
+        let class_avg = overview.class_average.unwrap();
+        assert!((class_avg - 20.0 / 6.0).abs() < 1e-12);
+
+        // Prozentwirkung der BESTENDEHENDEN Noten (replace_weight = bisherige Gewichtung):
+        // KA mit Gewicht 2 -> 2/6 = 33 %, Einzelnote mit Gewicht 1 -> 1/6 = 17 %.
+        let ka_share = weight_percent_impl(&conn, 1, 1, 2.0, Some(1), Some(2.0))
+            .unwrap()
+            .unwrap();
+        assert!((ka_share - 2.0 / 6.0).abs() < 1e-12);
+        let ind_share = weight_percent_impl(&conn, 1, 1, 1.0, Some(1), Some(1.0))
+            .unwrap()
+            .unwrap();
+        assert!((ind_share - 1.0 / 6.0).abs() < 1e-12);
+        // Potenzielle NEUE Einzelnote mit Gewicht 1: 1 / (6 + 1) = 1/7.
+        let new_share = weight_percent_impl(&conn, 1, 1, 1.0, Some(1), None)
+            .unwrap()
+            .unwrap();
+        assert!((new_share - 1.0 / 7.0).abs() < 1e-12);
+        // Klassenweite Prozentwirkung je Leistungsspalte (Fach gesamt: 2+2+1+1 = 6).
+        for col in &overview.columns {
+            let p = col.weight_percent.unwrap();
+            assert!((p - 2.0 / 6.0).abs() < 1e-12);
+        }
+
+        // Gewicht nachträglich ändern: KA 1 von 2 auf 1 ->
+        // Endnote = (2*1 + 4*2 + 3*1 + 5*1) / (1+2+1+1) = 18/5 = 3,6 (Anzeige: 3,6).
+        conn.execute("UPDATE exams SET weighting = 1.0 WHERE id = 1", [])
+            .unwrap();
+        let averages = query_student_averages(&conn, 1, 1).unwrap();
+        let avg = averages[0].average.unwrap();
+        assert!((avg - 3.6).abs() < 1e-12, "Endnote nach Änderung {avg} != 3,6");
+        // Neue Prozentwirkung der KA 1 nach Änderung (bisherige Gewichtung 1 ersetzt sich selbst):
+        // Gesamtgewicht des Schülers im Fach ist jetzt 1+2+1+1 = 5 -> 1/5 = 20 %.
+        let ka1_share = weight_percent_impl(&conn, 1, 1, 1.0, Some(1), Some(1.0))
+            .unwrap()
+            .unwrap();
+        assert!((ka1_share - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn weight_percent_without_student_uses_class_wide_subject_total() {
+        let conn = seeded_weighting_conn();
+        // Ohne Schülerbezug: Gesamtgewicht des Fachs in der Klasse = 2+2 (KA) + 1+1 (Einzel) = 6.
+        // Eine neue Leistung mit Gewicht 3 -> 3 / (6 + 3) = 1/3.
+        let share = weight_percent_impl(&conn, 1, 1, 3.0, None, None)
+            .unwrap()
+            .unwrap();
+        assert!((share - 1.0 / 3.0).abs() < 1e-12);
+        // Bestehende KA mit Gewicht 2 ersetzt sich selbst: 2/6.
+        let existing = weight_percent_impl(&conn, 1, 1, 2.0, None, Some(2.0))
+            .unwrap()
+            .unwrap();
+        assert!((existing - 2.0 / 6.0).abs() < 1e-12);
+        // Ungültige Gewichtung wird abgelehnt.
+        assert!(weight_percent_impl(&conn, 1, 1, 0.0, None, None).is_err());
+        assert!(weight_percent_impl(&conn, 1, 1, -1.0, Some(1), None).is_err());
+    }
+
+    #[test]
+    fn subject_weight_total_sums_exam_and_individual_weights() {
+        let conn = seeded_weighting_conn();
+        // 2 KA mit Gewicht 2 + 2 Einzelnoten mit Gewicht 1 = 6.
+        assert_eq!(subject_weight_total(&conn, 1, 1).unwrap(), 6.0);
+        // Fach ohne Noten: 0.
+        conn.execute("INSERT INTO subjects (id, name) VALUES (2, 'Deutsch')", [])
+            .unwrap();
+        assert_eq!(subject_weight_total(&conn, 1, 2).unwrap(), 0.0);
+        // Schüler ohne Noten im Fach: 0 -> weight_share liefert None (Division durch 0 abgefangen).
+        assert_eq!(student_subject_weight_total(&conn, 1, 2, 1).unwrap(), 0.0);
+        assert_eq!(
+            weight_percent_impl(&conn, 1, 2, 1.0, Some(1), None).unwrap(),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn student_notes_with_weights_weights_each_grade_exactly_once() {
+        let conn = seeded_weighting_conn();
+        let mut pairs = student_notes_with_weights(&conn, 1, 1).unwrap();
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        // KA-Noten mit exams.weighting (2), Einzelnoten mit grades.weighting (1) —
+        // die grades.weighting-Spalte der KA-Zeilen (Default 1) darf NICHT zusätzlich zählen.
+        assert_eq!(
+            pairs,
+            vec![(2.0, 2.0), (3.0, 1.0), (4.0, 2.0), (5.0, 1.0)]
+        );
+    }
+
+    #[test]
+    fn class_overview_row_average_null_without_grades() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0)",
+            [],
+        )
+        .unwrap();
+        // Nur Ada hat eine Note (2,0); Alan keine.
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10')",
+            [],
+        )
+        .unwrap();
+        let overview = class_overview_impl(&conn, 1).unwrap();
+        assert_eq!(overview.rows.len(), 2);
+        let ada = overview.rows.iter().find(|r| r.student_id == 1).unwrap();
+        let alan = overview.rows.iter().find(|r| r.student_id == 2).unwrap();
+        assert_eq!(ada.average, Some(2.0));
+        assert_eq!(alan.average, None);
+        assert_eq!(overview.class_average, Some(2.0));
+        // Spalte: Prozentwirkung 2 / 2 = 100 % (einzige Note im Fach).
+        assert_eq!(overview.columns[0].weight_percent, Some(1.0));
+    }
+
+    /// Hilfs-DB fürs Dashboard: Klassen 1 '10a' (Ada, Alan) und 2 '10b' (Grace),
+    /// Fächer 1 'Mathe' und 2 'Deutsch'. Leistungen: 1 (10a/Mathe, 2024-01-10, vergangen,
+    /// vollständig 2/2), 2 (10a/Mathe, 2024-06-10 = today, anstehend), 3 (10b/Deutsch,
+    /// 2024-06-20, zukünftig, anstehend), 4 (10a/Deutsch, 2024-01-05, vergangen, 0/2 ->
+    /// unvollständig). Noten: KA 1: Ada 2,0 (Gew. 2), Alan 4,0 (Gew. 2); KA 2: Ada 3,0
+    /// (Gew. 1); Einzelnote: Grace 5,0 heft (Gew. 1) am 2024-06-01 in Deutsch.
+    fn seeded_dashboard_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute(
+            "INSERT INTO classes (id, name) VALUES (1, '10a'), (2, '10b')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subjects (id, name) VALUES (1, 'Mathe'), (2, 'Deutsch')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing'), (3, 2, 'Grace', 'Hopper')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, title, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', NULL, 2.0),
+                    (2, 1, 1, '2024-06-10', 'Test', 'Bruchterme', 1.0),
+                    (3, 2, 2, '2024-06-20', 'Klausur', NULL, 1.0),
+                    (4, 2, 1, '2024-01-05', 'Test', NULL, 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 2, 1, 4.0, '2024-01-10'),
+                    (3, 1, 1, 1, 2, 3.0, '2024-06-10')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (4, 2, 2, 3, NULL, 5.0, '2024-06-01', 1.0, 'heft')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn dashboard_summary_splits_upcoming_and_incomplete_by_today() {
+        let conn = seeded_dashboard_conn();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+
+        // Anstehend (>= today), baldeste zuerst: KA 2 (heute), KA 3 (Zukunft).
+        let upcoming: Vec<i64> = summary.upcoming_exams.iter().map(|e| e.exam_id).collect();
+        assert_eq!(upcoming, vec![2, 3]);
+        let ka2 = &summary.upcoming_exams[0];
+        assert_eq!(ka2.date, "2024-06-10");
+        assert_eq!(ka2.class_name, "10a");
+        assert_eq!(ka2.subject_name, "Mathe");
+        assert_eq!(ka2.kind, "Test");
+        assert_eq!(ka2.title.as_deref(), Some("Bruchterme"));
+
+        // Unvollständig (Vergangenheit, entered < total): nur KA 4 (0 von 2).
+        // KA 1 ist vollständig (2/2) und taucht nicht auf.
+        assert_eq!(summary.incomplete_exams.len(), 1);
+        let inc = &summary.incomplete_exams[0];
+        assert_eq!(inc.exam_id, 4);
+        assert_eq!(inc.entered, 0);
+        assert_eq!(inc.total, 2);
+        assert_eq!(inc.class_name, "10a");
+        assert_eq!(inc.subject_name, "Deutsch");
+    }
+
+    #[test]
+    fn dashboard_summary_class_counts_and_weighted_averages() {
+        let conn = seeded_dashboard_conn();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+
+        // Klassen sortiert nach Name: 10a, 10b.
+        assert_eq!(summary.classes.len(), 2);
+        let a = &summary.classes[0];
+        assert_eq!(a.class_id, 1);
+        assert_eq!(a.name, "10a");
+        assert_eq!(a.student_count, 2);
+        // Gewichteter Schnitt 10a: (2,0*2 + 4,0*2 + 3,0*1) / (2+2+1) = 15/5 = 3,0.
+        assert_eq!(a.class_average, Some(3.0));
+        let b = &summary.classes[1];
+        assert_eq!(b.class_id, 2);
+        assert_eq!(b.student_count, 1);
+        // 10b: nur die Einzelnote 5,0 mit Gewicht 1.
+        assert_eq!(b.class_average, Some(5.0));
+    }
+
+    #[test]
+    fn dashboard_summary_recent_grades_chronological_desc() {
+        let conn = seeded_dashboard_conn();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+
+        // Neueste zuerst (Datum DESC, dann ID DESC): KA2-Note (2024-06-10), Einzelnote
+        // Grace (2024-06-01), dann die beiden KA1-Noten (2024-01-10, ID DESC: Alan vor Ada).
+        let ids: Vec<i64> = summary.recent_grades.iter().map(|g| g.grade_id).collect();
+        assert_eq!(ids, vec![3, 4, 2, 1]);
+        let first = &summary.recent_grades[0];
+        assert_eq!(first.exam_id, Some(2));
+        assert_eq!(first.kind, "Test");
+        assert_eq!(first.first_name, "Ada");
+        assert_eq!(first.class_name, "10a");
+        assert_eq!(first.subject_name, "Mathe");
+        assert_eq!(first.value, 3.0);
+        // Einzelnote: exam_id NULL, kind = Notentyp.
+        let individual = &summary.recent_grades[1];
+        assert_eq!(individual.exam_id, None);
+        assert_eq!(individual.kind, "heft");
+        assert_eq!(individual.value, 5.0);
+    }
+
+    #[test]
+    fn dashboard_summary_limits_recent_grades_to_ten() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", []).unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", []).unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        // 12 Einzelnoten, aufsteigende Daten.
+        for i in 1..=12 {
+            conn.execute(
+                "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+                 VALUES (1, 1, 1, NULL, 3.0, ?1, 1.0, 'sonstige')",
+                params![format!("2024-01-{i:02}")]
+            )
+            .unwrap();
+        }
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        assert_eq!(summary.recent_grades.len(), 10);
+        // Neuestes zuerst: 2024-01-12 bis 2024-01-03.
+        assert_eq!(summary.recent_grades[0].date, "2024-01-12");
+        assert_eq!(summary.recent_grades[9].date, "2024-01-03");
+    }
+
+    #[test]
+    fn dashboard_summary_on_empty_db_returns_empty_widgets() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        assert!(summary.upcoming_exams.is_empty());
+        assert!(summary.incomplete_exams.is_empty());
+        assert!(summary.classes.is_empty());
+        assert!(summary.recent_grades.is_empty());
+    }
+
+    #[test]
+    fn dashboard_summary_rejects_invalid_today() {
+        let conn = seeded_dashboard_conn();
+        assert!(dashboard_summary_impl(&conn, "10.06.2024").is_err());
+        assert!(dashboard_summary_impl(&conn, "2024-13-01").is_err());
+        assert!(dashboard_summary_impl(&conn, "").is_err());
+    }
+
+    #[test]
+    fn dashboard_summary_past_exam_without_students_is_not_incomplete() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        // Klasse ohne Schüler mit einer vergangenen Leistung.
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", []).unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", []).unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            [],
+        )
+        .unwrap();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        // entered == total == 0 -> nicht unvollständig; Klasse erscheint mit Schnitt NULL.
+        assert!(summary.incomplete_exams.is_empty());
+        assert_eq!(summary.classes.len(), 1);
+        assert_eq!(summary.classes[0].student_count, 0);
+        assert_eq!(summary.classes[0].class_average, None);
+    }
+
+    #[test]
+    fn db_stats_counts_rows_and_reports_migration_state() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1, 2.5, '2024-01-10')",
+            [],
+        )
+        .unwrap();
+
+        // Pfad existiert nicht -> Größe 0 (best-effort).
+        let stats = db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
+        assert_eq!(stats.db_path, "/nonexistent/classmate.db");
+        assert_eq!(stats.db_size_bytes, 0);
+        assert_eq!(stats.user_version, 7);
+        let counts: std::collections::HashMap<&str, i64> = stats
+            .tables
+            .iter()
+            .map(|t| (t.table.as_str(), t.count))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("classes", 1),
+                ("students", 1),
+                ("subjects", 1),
+                ("exams", 1),
+                ("grades", 1)
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(stats.migrations.len(), 7);
+        assert!(stats.migrations.iter().all(|m| m.applied));
+        assert_eq!(stats.migrations[0].name, "0001_baseline");
+        assert_eq!(stats.migrations[6].version, 7);
+        assert_eq!(stats.migrations[6].name, "0007_archived_classes");
+    }
+
+    #[test]
+    fn db_stats_marks_unapplied_migrations_and_reads_file_size() {
+        // DB nur bis Version 2 migriert -> Migrationen 3..=7 als nicht angewendet.
+        let mut conn = Connection::open_in_memory().unwrap();
+        rusqlite_migration::Migrations::from_slice(&crate::migrations::MIGRATIONS[..2])
+            .to_latest(&mut conn)
+            .unwrap();
+        // Temporäre Datei als DB-Pfad, damit die Größe gelesen werden kann.
+        let dir = std::env::temp_dir().join(format!("classmate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("classmate.db");
+        std::fs::write(&file, vec![0u8; 4096]).unwrap();
+
+        let stats = db_stats_impl(&conn, &file).unwrap();
+        assert_eq!(stats.user_version, 2);
+        assert_eq!(stats.db_size_bytes, 4096);
+        assert_eq!(stats.tables.len(), 5);
+        assert!(stats.tables.iter().all(|t| t.count == 0));
+        let applied: Vec<i64> = stats
+            .migrations
+            .iter()
+            .filter(|m| m.applied)
+            .map(|m| m.version)
+            .collect();
+        assert_eq!(applied, vec![1, 2]);
+        assert_eq!(stats.migrations.len(), 7);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In-Memory-DB mit zwei Klassen (Noten- und Punkte-Schema), Leistungen mit und ohne
+    /// Punktesystem, Einzelnoten und Schülern mit/ohne Noten — Fixture für die Score-Seite.
+    fn seeded_score_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        // Klasse 1: Default-Schema "Noten (1-6)" (id 1); Klasse 2: Punkte KMK (id 2).
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO classes (id, name, grading_scheme_id) VALUES (2, '11b', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO subjects (id, name) VALUES (1, 'Mathe'), (2, 'Deutsch'), (3, 'Englisch')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing'), (5, 2, 'Edsger', 'Dijkstra')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, title, weighting, max_points)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 'Geometrie', 2.0, 40.0),
+                    (2, 1, 1, '2024-02-10', 'Test', NULL, 1.0, NULL),
+                    (3, 2, 1, '2024-03-01', 'Klausur', NULL, 1.0, NULL),
+                    (4, 3, 1, '2024-04-01', 'Vokabeltest', NULL, 1.0, NULL),
+                    (5, 1, 2, '2024-01-15', 'Klausur', NULL, 1.0, 20.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exam_tasks (id, exam_id, nr, title, max_points)
+             VALUES (1, 1, 1, 'A', 25.0), (2, 1, 2, 'B', 15.0), (3, 5, 1, 'A', 20.0)",
+            [],
+        )
+        .unwrap();
+        // Ada: beide Aufgaben von KA 1 vollständig (Summe 40/40); Dijkstra: 17/20 in Klasse 2.
+        conn.execute(
+            "INSERT INTO task_points (task_id, student_id, points)
+             VALUES (1, 1, 25.0), (2, 1, 15.0), (3, 5, 17.0)",
+            [],
+        )
+        .unwrap();
+        // Noten: KA 1 -> 1,0 (Ada, wie recompute aus 100 % berechnet), KA 2 -> 4,0 (manuell),
+        // Einzelnote Mathe 3,0 (Gewicht 1), KA 5 -> 13 Punkte (85 % im Punkte-Schema).
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, note, weighting, grade_type)
+             VALUES (1, 1, 1, 1, 1, 1.0, '2024-01-10', NULL, 1.0, 'muendlich'),
+                    (2, 1, 1, 1, 2, 4.0, '2024-02-10', NULL, 1.0, 'muendlich'),
+                    (3, 1, 1, 1, NULL, 3.0, '2024-01-20', 'Vortrag', 1.0, 'muendlich'),
+                    (4, 1, 2, 5, 5, 13.0, '2024-01-15', NULL, 1.0, 'muendlich')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn student_score_overview_bundles_exams_points_individual_grades_and_averages() {
+        let conn = seeded_score_conn();
+        let overview = student_score_overview_impl(&conn, 1, 1).unwrap();
+
+        assert_eq!(overview.student_id, 1);
+        assert_eq!(overview.first_name, "Ada");
+        assert_eq!(overview.class_id, 1);
+        assert_eq!(overview.class_name, "10a");
+        assert_eq!(overview.scheme.kind, SchemeKind::Grade);
+        // Fächer alphabetisch: Deutsch, Englisch, Mathe (alle mit Leistungen in der Klasse).
+        let names: Vec<&str> = overview.subjects.iter().map(|s| s.subject_name.as_str()).collect();
+        assert_eq!(names, vec!["Deutsch", "Englisch", "Mathe"]);
+
+        let mathe = overview.subjects.iter().find(|s| s.subject_id == 1).unwrap();
+        // Zwei Leistungen, chronologisch aufsteigend.
+        assert_eq!(mathe.exams.len(), 2);
+        let ka1 = &mathe.exams[0];
+        assert_eq!(ka1.exam_id, 1);
+        assert_eq!(ka1.kind, "Klausur");
+        assert_eq!(ka1.title.as_deref(), Some("Geometrie"));
+        assert_eq!(ka1.tasks.len(), 2);
+        assert_eq!(ka1.points, vec![Some(25.0), Some(15.0)]);
+        assert_eq!(ka1.sum_points, Some(40.0));
+        assert_eq!(ka1.percent, Some(100.0));
+        assert_eq!(ka1.value, Some(1.0));
+        // Gesamtgewicht im Fach = 2 (KA1) + 1 (KA2) + 1 (Einzelnote) = 4.
+        assert_eq!(ka1.weight_percent, Some(0.5));
+        let ka2 = &mathe.exams[1];
+        assert_eq!(ka2.tasks.len(), 0);
+        assert_eq!(ka2.sum_points, None);
+        assert_eq!(ka2.percent, None);
+        assert_eq!(ka2.value, Some(4.0));
+        assert_eq!(ka2.weight_percent, Some(0.25));
+        // Einzelnote mit Typ, Gewichtung, Notiz und Prozentanteil.
+        assert_eq!(mathe.individual_grades.len(), 1);
+        let ig = &mathe.individual_grades[0];
+        assert_eq!(ig.grade.value, 3.0);
+        assert_eq!(ig.grade.grade_type, "muendlich");
+        assert_eq!(ig.grade.note.as_deref(), Some("Vortrag"));
+        assert_eq!(ig.weight_percent, Some(0.25));
+        // Endnote Mathe: (1,0*2 + 4,0*1 + 3,0*1) / 4 = 2,25 (bestehende weighted_average-Logik).
+        assert_eq!(mathe.average, Some(2.25));
+        // Abgleich mit der Fach-Schnitt-Query (list_student_averages, gleiche Backend-Logik):
+        // Die Score-Seite muss exakt dieselbe Endnote je Fach liefern.
+        let avgs = query_student_averages(&conn, 1, 1).unwrap();
+        let ada = avgs.iter().find(|a| a.student_id == 1).unwrap();
+        assert_eq!(ada.average, mathe.average);
+
+        // Fach ohne Noten des Schülers: Leistung gelistet, aber value/average NULL.
+        let deutsch = overview.subjects.iter().find(|s| s.subject_id == 2).unwrap();
+        assert_eq!(deutsch.exams.len(), 1);
+        assert_eq!(deutsch.exams[0].value, None);
+        assert_eq!(deutsch.average, None);
+        // Kein Gesamtgewicht -> Prozentanteil nicht berechenbar.
+        assert_eq!(deutsch.exams[0].weight_percent, None);
+        let englisch = overview.subjects.iter().find(|s| s.subject_id == 3).unwrap();
+        assert_eq!(englisch.average, None);
+    }
+
+    #[test]
+    fn student_score_overview_points_scheme_passes_percent_and_value_through() {
+        let conn = seeded_score_conn();
+        let overview = student_score_overview_impl(&conn, 2, 5).unwrap();
+        assert_eq!(overview.scheme.kind, SchemeKind::Points);
+        assert_eq!(overview.subjects.len(), 1);
+        let mathe = &overview.subjects[0];
+        let ka = &mathe.exams[0];
+        assert_eq!(ka.sum_points, Some(17.0));
+        assert_eq!(ka.percent, Some(85.0)); // 17/20 * 100
+        assert_eq!(ka.value, Some(13.0)); // 85 % -> 13 Punkte (KMK)
+        assert_eq!(ka.weight_percent, Some(1.0));
+        assert_eq!(mathe.average, Some(13.0));
+    }
+
+    #[test]
+    fn student_score_overview_student_without_grades_gets_null_averages() {
+        let conn = seeded_score_conn();
+        let overview = student_score_overview_impl(&conn, 1, 2).unwrap();
+        assert_eq!(overview.subjects.len(), 3);
+        assert!(overview.subjects.iter().all(|s| s.average.is_none()));
+        assert!(overview
+            .subjects
+            .iter()
+            .all(|s| s.exams.iter().all(|e| e.value.is_none())));
+        assert!(overview
+            .subjects
+            .iter()
+            .all(|s| s.individual_grades.is_empty()));
+    }
+
+    #[test]
+    fn student_score_overview_validates_class_student_and_membership() {
+        let conn = seeded_score_conn();
+        // Unbekannte Klasse/Schüler.
+        assert!(student_score_overview_impl(&conn, 99, 1)
+            .unwrap_err()
+            .contains("Keine Klasse mit der ID 99"));
+        assert!(student_score_overview_impl(&conn, 1, 99)
+            .unwrap_err()
+            .contains("Kein Schüler mit der ID 99"));
+        // Schüler gehört nicht zur Klasse.
+        assert_eq!(
+            student_score_overview_impl(&conn, 2, 1).unwrap_err(),
+            "Schüler gehört nicht zu dieser Klasse."
+        );
+    }
+
+    /// In-Memory-DB mit Klasse 1 "10a" (2 Schüler, 1 Leistung mit Aufgabe/Punkten, 1 KA-Note,
+    /// 1 Einzelnote) und Klasse 2 "9b" (leer, dient als Namens-Kollision für promote).
+    fn seeded_archive_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO classes (id, name) VALUES (1, '10a'), (2, '9b')", [])
+            .unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
+             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exam_tasks (id, exam_id, nr, title, max_points) VALUES (1, 1, 1, 'A', 40.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_points (id, task_id, student_id, points) VALUES (1, 1, 1, 30.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (2, 1, 1, 2, NULL, 3.0, '2024-02-01', 1.0, 'muendlich')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn promote_class_copies_students_as_new_rows_archives_source_and_keeps_grades() {
+        let mut conn = seeded_archive_conn();
+
+        let new = promote_class_impl(&mut conn, 1, "11a").unwrap();
+        assert_eq!(new.name, "11a");
+        assert!(!new.archived);
+        assert_eq!(new.grading_scheme_id, 1);
+
+        // Quellklasse ist archiviert, Name und ID unverändert.
+        let (src_archived, src_name): (bool, String) = conn
+            .query_row("SELECT archived, name FROM classes WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(src_archived);
+        assert_eq!(src_name, "10a");
+
+        // Schüler wurden als NEUE Datensätze kopiert: neue IDs (nicht 1/2), gleiche Namen,
+        // class_id = neue Klasse.
+        let mut stmt = conn
+            .prepare("SELECT id, class_id, first_name, last_name FROM students WHERE class_id = ?1 ORDER BY last_name")
+            .unwrap();
+        let new_students: Vec<(i64, i64, String, String)> = stmt
+            .query_map([new.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(new_students.len(), 2);
+        assert_eq!(new_students[0].2, "Ada");
+        assert_eq!(new_students[1].2, "Alan");
+        assert!(new_students.iter().all(|(id, cid, ..)| *cid == new.id && *id > 2));
+        // Alte Schüler-Datensätze bleiben an der Archiv-Klasse (keine ID-Wiederverwendung).
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM students WHERE class_id = 1"), 2);
+
+        // Neue Klasse startet OHNE Bewertungen: keine Leistungen, Noten, Aufgaben, Punkte.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 999") , 0); // sanity
+        let new_id = new.id;
+        assert_eq!(
+            scalar_i64(&conn, &format!("SELECT COUNT(*) FROM exams WHERE class_id = {new_id}")),
+            0
+        );
+        assert_eq!(
+            scalar_i64(&conn, &format!("SELECT COUNT(*) FROM grades WHERE class_id = {new_id}")),
+            0
+        );
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                &format!(
+                    "SELECT COUNT(*) FROM task_points p
+                     JOIN exam_tasks t ON t.id = p.task_id
+                     JOIN exams e ON e.id = t.exam_id
+                     WHERE e.class_id = {new_id}"
+                )
+            ),
+            0
+        );
+
+        // Archiv-Klasse behält ALLE Daten: 1 Leistung, 1 Aufgabe, 1 Punktwert, 2 Noten.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 1"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 1"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM task_points WHERE task_id = 1"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE class_id = 1"), 2);
+
+        // Klassen-Übersicht der neuen Klasse: alle Schüler, keine Spalten, keine Schnitte.
+        let new_overview = class_overview_impl(&conn, new_id).unwrap();
+        assert_eq!(new_overview.rows.len(), 2);
+        assert!(new_overview.columns.is_empty());
+        assert!(new_overview.class_average.is_none());
+        assert!(new_overview
+            .rows
+            .iter()
+            .all(|r| r.average.is_none() && r.values.is_empty() && r.individual_grades.is_empty()));
+        // Archiv-Klasse weiterhin voll einsehbar (Raster mit Leistung und Noten).
+        let old_overview = class_overview_impl(&conn, 1).unwrap();
+        assert_eq!(old_overview.columns.len(), 1);
+        assert_eq!(old_overview.rows.len(), 2);
+        assert!(old_overview.class_average.is_some());
+
+        // list_classes: Default nur aktive, include_archived liefert beide mit Flag.
+        let active = list_classes_impl(&conn, false).unwrap();
+        let mut active_names: Vec<&str> = active.iter().map(|c| c.name.as_str()).collect();
+        active_names.sort_unstable();
+        assert_eq!(active_names, vec!["11a", "9b"]);
+        assert!(active.iter().all(|c| !c.archived));
+        let all = list_classes_impl(&conn, true).unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().find(|c| c.id == 1).unwrap().archived);
+
+        // list_exams: Default ohne archivierte Klassen, mit include_archived alle.
+        assert!(list_exams_impl(&conn, None, None, false).unwrap().is_empty());
+        let all_exams = list_exams_impl(&conn, None, None, true).unwrap();
+        assert_eq!(all_exams.len(), 1);
+        assert_eq!(all_exams[0].class_id, 1);
+    }
+
+    #[test]
+    fn promote_class_rejects_invalid_input_and_leaves_nothing_behind() {
+        let mut conn = seeded_archive_conn();
+        // Unbekannte Quellklasse.
+        assert!(promote_class_impl(&mut conn, 99, "11a")
+            .unwrap_err()
+            .contains("Keine Klasse mit der ID 99"));
+        // Derselbe Name wie die Quellklasse -> Klartext-Hinweis.
+        let err = promote_class_impl(&mut conn, 1, "10a").unwrap_err();
+        assert!(err.contains("unterscheiden"), "unerwarteter Fehler: {err}");
+        // Name bereits vergeben (aktive Klasse 9b).
+        assert!(promote_class_impl(&mut conn, 1, "9b")
+            .unwrap_err()
+            .contains("existiert bereits"));
+        // Leerer Name.
+        assert!(promote_class_impl(&mut conn, 1, "   ").is_err());
+        // Bereits archivierte Quellklasse.
+        set_class_archived_impl(&mut conn, 1, true).unwrap();
+        assert!(promote_class_impl(&mut conn, 1, "11a")
+            .unwrap_err()
+            .contains("bereits archiviert"));
+        // Nach all den Fehlern: keine neue Klasse angelegt, Daten unverändert.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM classes"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM students"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 1);
+    }
+
+    #[test]
+    fn set_class_archived_toggles_flag_and_keeps_data_intact() {
+        let mut conn = seeded_archive_conn();
+        let archived = set_class_archived_impl(&mut conn, 1, true).unwrap();
+        assert!(archived.archived);
+        assert_eq!(archived.name, "10a");
+        assert_eq!(archived.id, 1);
+        // Reines Archivieren lässt alle Daten stehen.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM students WHERE class_id = 1"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 1"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE class_id = 1"), 2);
+        // Liste blendet die archivierte Klasse im Default aus.
+        let names: Vec<String> = list_classes_impl(&conn, false)
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(names, vec!["9b".to_string()]);
+        // Wiederherstellen setzt archived zurück auf 0.
+        let restored = set_class_archived_impl(&mut conn, 1, false).unwrap();
+        assert!(!restored.archived);
+        let names: Vec<String> = list_classes_impl(&conn, false)
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(names.len(), 2);
+        // Unbekannte Klasse -> Fehler.
+        assert!(set_class_archived_impl(&mut conn, 99, true)
+            .unwrap_err()
+            .contains("Keine Klasse mit der ID 99"));
+    }
+
+    #[test]
+    fn dashboard_summary_excludes_archived_classes_everywhere() {
+        let mut conn = seeded_archive_conn();
+        // Klasse 2 "9b": 2 Schüler, eine vergangene unvollständige Leistung (1 von 2 Noten)
+        // und eine zukünftige Leistung; dazu eine erfasste Note (recent).
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (3, 2, 'Grace', 'Hopper'), (4, 2, 'Edsger', 'Dijkstra')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+             VALUES (2, 1, 2, '2024-01-05', 'Test', 1.0), (3, 1, 2, '2024-12-02', 'Klausur', 1.0),
+                    (4, 1, 1, '2024-12-01', 'Klausur', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+             VALUES (3, 1, 2, 3, 2, 3.0, '2024-01-05')",
+            [],
+        )
+        .unwrap();
+        // Klasse 1 archivieren.
+        set_class_archived_impl(&mut conn, 1, true).unwrap();
+
+        let summary = dashboard_summary_impl(&conn, "2024-06-01").unwrap();
+        // Klassenliste: nur die aktive 9b.
+        assert_eq!(summary.classes.len(), 1);
+        assert_eq!(summary.classes[0].name, "9b");
+        assert_eq!(summary.classes[0].student_count, 2);
+        // Anstehend: nur die zukünftige Leistung der aktiven Klasse (nicht die von 10a).
+        assert_eq!(summary.upcoming_exams.len(), 1);
+        assert_eq!(summary.upcoming_exams[0].class_name, "9b");
+        // Unvollständig: Test der 9b (1 von 2 erfasst).
+        assert_eq!(summary.incomplete_exams.len(), 1);
+        assert_eq!(summary.incomplete_exams[0].entered, 1);
+        assert_eq!(summary.incomplete_exams[0].total, 2);
+        // Zuletzt erfasst: nur die Note der aktiven Klasse.
+        assert_eq!(summary.recent_grades.len(), 1);
+        assert_eq!(summary.recent_grades[0].class_name, "9b");
+    }
+
+    #[test]
+    fn student_score_overview_reports_archived_flag_and_keeps_grades_visible() {
+        let mut conn = seeded_archive_conn();
+        let overview = student_score_overview_impl(&conn, 1, 1).unwrap();
+        assert!(!overview.archived);
+        set_class_archived_impl(&mut conn, 1, true).unwrap();
+        let overview = student_score_overview_impl(&conn, 1, 1).unwrap();
+        assert!(overview.archived);
+        // Score-Seite der archivierten Klasse zeigt alle Noten weiter an.
+        let mathe = overview.subjects.iter().find(|s| s.subject_id == 1).unwrap();
+        assert_eq!(mathe.exams.len(), 1);
+        assert_eq!(mathe.exams[0].value, Some(2.0));
+        assert_eq!(mathe.exams[0].points, vec![Some(30.0)]);
+    }
+}
