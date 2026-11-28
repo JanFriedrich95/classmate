@@ -1,5 +1,10 @@
 name: Build
 
+# contents: write ist nötig, damit tauri-action bei Tag-Push den Draft-Release
+# anlegen und die Bundles über GITHUB_TOKEN als Assets hochladen darf
+permissions:
+  contents: write
+
 on:
   push:
     branches:
@@ -9,19 +14,71 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os:
-          - ubuntu-22.04
-          - windows-latest
-
+  build-windows:
+    runs-on: windows-latest
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v4
 
-      # Version wird aus dem packageManager-Feld in package.json gelesen
+      # Version (aktuell pnpm@11.29.0) wird aus dem packageManager-Feld in package.json gelesen
+      - name: pnpm einrichten
+        uses: pnpm/action-setup@v4
+
+      - name: Node.js 22 mit pnpm-Cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Rust-Toolchain (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo-Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Abhängigkeiten installieren
+        run: pnpm install --frozen-lockfile
+
+      # Bei Tag-Push legt tauri-action den Draft-Release selbst an und hängt
+      # die Bundles über GITHUB_TOKEN als Assets an (kein separates Release-Tool)
+      - name: Tauri-Build + Draft-Release (Tag-Push)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: ClassMate ${{ github.ref_name }}
+          releaseDraft: true
+          args: --bundles msi,nsis
+
+      - name: Tauri-Build (Push auf main / manuell)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --bundles msi,nsis
+
+      - name: Upload Artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: classmate-windows
+          path: |
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+  build-linux-appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      # Version (aktuell pnpm@11.29.0) wird aus dem packageManager-Feld in package.json gelesen
       - name: pnpm einrichten
         uses: pnpm/action-setup@v4
 
@@ -40,27 +97,121 @@ jobs:
           workspaces: src-tauri
 
       - name: Linux-Abhängigkeiten installieren
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libsecret-1-dev libgtk-3-dev
 
       - name: Abhängigkeiten installieren
         run: pnpm install --frozen-lockfile
 
-      - name: Tauri-Build
+      - name: Tauri-Build + Draft-Release (Tag-Push)
+        if: startsWith(github.ref, 'refs/tags/')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: ClassMate ${{ github.ref_name }}
+          releaseDraft: true
+          args: --bundles appimage
+
+      - name: Tauri-Build (Push auf main / manuell)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --bundles appimage
 
       - name: Upload Artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v4
         with:
-          name: classmate-${{ runner.os }}
+          name: classmate-linux-appimage
           path: |
-            src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/rpm/*.rpm
             src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+
+  build-fedora:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      # Fedora-Paketnamen (nicht deb); curl ist nötig, damit dtolnay/rust-toolchain
+      # bei Bedarf rustup selbst per sh.rustup.rs installieren kann
+      - name: Systempakete installieren (dnf)
+        run: |
+          dnf install -y \
+            webkit2gtk4.1-devel \
+            gtk3-devel \
+            librsvg2-devel \
+            openssl-devel \
+            libappindicator-gtk3-devel \
+            patchelf \
+            rpm-build \
+            git \
+            ca-certificates \
+            curl \
+            nodejs \
+            npm
+          dnf clean all
+
+      # Node.js kommt aus dem Fedora-Repository und bringt corepack mit
+      # (Node < 25); die pnpm-Version (pnpm@11.29.0) steuert das packageManager-Feld
+      # in package.json. Falls corepack im Image fehlt (Node >= 25), Fallback:
+      # pnpm standalone per npm mit derselben Version aus package.json.
+      - name: pnpm einrichten
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: 0
+        run: |
+          if command -v corepack >/dev/null 2>&1; then
+            corepack enable
+          else
+            npm install --global "pnpm@$(node -p "require('./package.json').packageManager.split('@')[1]")"
+          fi
+          pnpm --version
+
+      - name: Rust-Toolchain (stable via rustup)
+        uses: dtolnay/rust-toolchain@stable
+
+      # rust-cache läuft auch im Container (JS-Action, cargo ist zu diesem Zeitpunkt
+      # installiert). Falls Swatinem/rust-cache im Container Probleme macht,
+      # stattdessen rustup mit shared CARGO_HOME, z. B. actions/cache@v4 auf
+      # /root/.cargo und /root/.rustup.
+      - name: Cargo-Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Abhängigkeiten installieren
+        run: pnpm install --frozen-lockfile
+
+      - name: Tauri-Build + Draft-Release (Tag-Push)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: ClassMate ${{ github.ref_name }}
+          releaseDraft: true
+          args: --bundles rpm
+
+      - name: Tauri-Build (Push auf main / manuell)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --bundles rpm
+
+      - name: Upload Artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: classmate-fedora-rpm
+          path: |
+            src-tauri/target/release/bundle/rpm/*.rpm
           if-no-files-found: error
