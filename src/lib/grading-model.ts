@@ -66,6 +66,21 @@ export function schemeValueForSum(
   maxPoints: number | null,
   tasksMaxSum: number,
 ): number | null {
+  return schemeValueForSumThresholds(scheme, scheme.thresholds, sumPoints, maxPoints, tasksMaxSum);
+}
+
+/**
+ * Wie `schemeValueForSum`, aber mit expliziter Schwellentabelle — gespiegelt zu
+ * `scheme_value_for_sum_thresholds` im Backend: für Leistungen mit pro-Leistungs-Overrides
+ * (`effectiveThresholds`); ohne Override ist die Tabelle identisch zu `scheme.thresholds`.
+ */
+export function schemeValueForSumThresholds(
+  scheme: Pick<GradingScheme, "kind" | "rounding_mode" | "min_value" | "max_value">,
+  thresholds: { value: number; min_percent: number }[],
+  sumPoints: number,
+  maxPoints: number | null,
+  tasksMaxSum: number,
+): number | null {
   const denominator =
     maxPoints !== null && Number.isFinite(maxPoints) && maxPoints > 0
       ? maxPoints
@@ -80,9 +95,62 @@ export function schemeValueForSum(
     scheme.rounding_mode,
     scheme.min_value,
     scheme.max_value,
-    scheme.thresholds,
+    thresholds,
     percent,
   );
+}
+
+// ---------- Effektive Benotungsschwellen (pro-Leistungs-Overrides, Migration 0008) ----------
+
+/**
+ * Schema-Defaults der Benotungsschwellen eines 'grade'-Schemas als Prozentgrenzen:
+ * `[min_percent der besten Note (min_value), min_percent der schlechtesten Note (max_value)]`,
+ * also („1 ab X %“, „6 bis Y %“). Gespiegelt zu `scheme_grade_boundaries` in grading.rs.
+ */
+export function schemeGradeBoundaries(
+  scheme: Pick<GradingScheme, "min_value" | "max_value" | "thresholds">,
+): [number, number] {
+  const find = (target: number) =>
+    scheme.thresholds.find((t) => Math.abs(t.value - target) <= 1e-9)?.min_percent;
+  return [find(scheme.min_value) ?? 100, find(scheme.max_value) ?? 0];
+}
+
+/**
+ * Effektive Benotungsschwellen aus Schema + Overrides: `[grade1From, grade6Upto]`.
+ * null (oder nicht-endlich) fällt auf den Schema-Default zurück — gespiegelt zu
+ * `effective_grade_thresholds` in grading.rs.
+ */
+export function effectiveGradeThresholds(
+  scheme: Pick<GradingScheme, "min_value" | "max_value" | "thresholds">,
+  grade1From: number | null,
+  grade6Upto: number | null,
+): [number, number] {
+  const [d1, d6] = schemeGradeBoundaries(scheme);
+  return [
+    grade1From !== null && Number.isFinite(grade1From) ? grade1From : d1,
+    grade6Upto !== null && Number.isFinite(grade6Upto) ? grade6Upto : d6,
+  ];
+}
+
+/**
+ * Effektive Schwellentabelle aus Schema + Overrides: Die Schema-Tabelle wird linear auf die
+ * effektiven Grenzen reskaliert (beste Note auf grade1From, schlechteste auf grade6Upto).
+ * Ohne Override ist das Ergebnis exakt die Schema-Tabelle — gespiegelt zu
+ * `effective_thresholds` in grading.rs.
+ */
+export function effectiveThresholds(
+  scheme: Pick<GradingScheme, "min_value" | "max_value" | "thresholds">,
+  grade1From: number | null,
+  grade6Upto: number | null,
+): { value: number; min_percent: number }[] {
+  const [g1, g6] = effectiveGradeThresholds(scheme, grade1From, grade6Upto);
+  const [d1, d6] = schemeGradeBoundaries(scheme);
+  if (Math.abs(g1 - d1) <= 1e-12 && Math.abs(g6 - d6) <= 1e-12) return scheme.thresholds;
+  const span = d1 - d6;
+  return scheme.thresholds.map((t) => {
+    const rel = Math.abs(span) <= 1e-12 ? 1 : (t.min_percent - d6) / span;
+    return { value: t.value, min_percent: g6 + (g1 - g6) * rel };
+  });
 }
 
 /** Richtungslogik: ist `a` besser als `b`? grade: kleiner ist besser; points: größer ist besser. */
@@ -106,14 +174,16 @@ export function formatNumDe(n: number, maxDecimals = 4): string {
 }
 
 /**
- * Anzeige eines Schema-Werts: Noten (grade) mit einer Nachkommastelle, Notenpunkte
+ * Anzeige eines Schema-Werts: Noten (grade) mit mindestens einer, höchstens zwei
+ * Nachkommastellen — Viertelnoten bleiben exakt (2,25 statt gerundet „2,3“, 2,75 statt
+ * „2,8“), ganze und halbe Noten behalten eine Nachkommastelle (1,0 / 1,5). Notenpunkte
  * (points) als ganze Zahl bzw. mit bis zu zwei Nachkommastellen (für Schnitte).
  * „–“ wenn keine vorliegt.
  */
 export function formatSchemeValue(kind: SchemeKind, value: number | null): string {
   if (value === null) return "–";
   if (kind === "points") return formatNumDe(value, 2);
-  return value.toFixed(1).replace(".", ",");
+  return value.toFixed(2).replace(".", ",").replace(/0$/, "");
 }
 
 /** Wertebereich/Schritt eines Schemas als Text für Labels und Fehlermeldungen. */

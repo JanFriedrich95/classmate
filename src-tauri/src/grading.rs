@@ -93,14 +93,39 @@ impl SchemeKind {
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
             (Some(x), Some(y)) => {
-                let ord = x
-                    .partial_cmp(&y)
-                    .unwrap_or(Ordering::Equal);
+                let ord = x.partial_cmp(&y).unwrap_or(Ordering::Equal);
                 match self {
                     Self::Grade => ord,
                     Self::Points => ord.reverse(),
                 }
             }
+        }
+    }
+}
+
+/// Erfassungsmodus einer Leistung (exams.input_mode, Migration 0008):
+/// 'points' = berechnete Leistung (Note aus Aufgabenpunkten über das Schema der Klasse),
+/// 'direct' = einfache Leistung (Note wird direkt im Raster erfasst, keine Punkte/Aufgaben).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputMode {
+    Direct,
+    Points,
+}
+
+impl InputMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "direct" => Some(Self::Direct),
+            "points" => Some(Self::Points),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Points => "points",
         }
     }
 }
@@ -216,6 +241,87 @@ pub fn value_from_percent(
         SchemeKind::Grade => max_value,
         SchemeKind::Points => min_value,
     }))
+}
+
+// ---------- Effektive Benotungsschwellen (pro-Leistungs-Overrides, Migration 0008) ----------
+
+/// Schema-Defaults der Benotungsschwellen eines 'grade'-Schemas als Prozentgrenzen:
+/// `(min_percent der besten Note [min_value], min_percent der schlechtesten Note [max_value])`,
+/// also („1 ab X %“, „6 bis Y %“). Fehlt die jeweilige Zeile (fachlich durch die
+/// Schema-Validierung ausgeschlossen), greifen die konservativen Fallbacks (100, 0).
+pub fn scheme_grade_boundaries(
+    min_value: f64,
+    max_value: f64,
+    thresholds: &[(f64, f64)],
+) -> (f64, f64) {
+    let find = |target: f64| {
+        thresholds
+            .iter()
+            .find(|(v, _)| (v - target).abs() <= 1e-9)
+            .map(|(_, p)| *p)
+    };
+    (
+        find(min_value).unwrap_or(100.0),
+        find(max_value).unwrap_or(0.0),
+    )
+}
+
+/// Effektive Benotungsschwellen (Prozent) aus Schema + optionalen pro-Leistungs-Overrides:
+/// Liefert `(grade1_from, grade6_upto)` — „1 ab X %“ und „6 bis Y %“. Ein `None`-Override
+/// (oder ein nicht-endlicher Wert) fällt auf den Schema-Default zurück, damit NULL exakt
+/// „Schema-Default der Klasse“ bedeutet.
+pub fn effective_grade_thresholds(
+    min_value: f64,
+    max_value: f64,
+    thresholds: &[(f64, f64)],
+    grade1_from: Option<f64>,
+    grade6_upto: Option<f64>,
+) -> (f64, f64) {
+    let (default1, default6) = scheme_grade_boundaries(min_value, max_value, thresholds);
+    (
+        grade1_from.filter(|v| v.is_finite()).unwrap_or(default1),
+        grade6_upto.filter(|v| v.is_finite()).unwrap_or(default6),
+    )
+}
+
+/// Effektive Schwellentabelle aus Schema + Overrides: Die Schema-Tabelle wird linear auf
+/// die effektiven Grenzen reskaliert — `max_value` (schlechteste Note) liegt auf `grade6_upto`,
+/// `min_value` (beste Note) auf `grade1_from`, die Zwischenstufen behalten ihre relative
+/// Position. Ohne Override (effektive Grenzen = Schema-Defaults) ist das Ergebnis exakt
+/// die unveränderte Schema-Tabelle, d. h. der Default-Flow bleibt bit-identisch.
+///
+/// Semantik der 'grade'-Schwellen bleibt die exklusive Regel aus `value_from_percent`
+/// (p > min_percent): „1 ab X %“ heißt Note 1 für p > X (exakt an der Grenze die
+/// nächstschlechtere Note — wie die bisherige Halbschritt-Regel), und „6 bis Y %“ verankert
+/// die 6 an der Grenze Y (die 6 greift bis zur reskalierten Schwelle der nächstbesseren
+/// Note, analog zum Schema-Default).
+pub fn effective_thresholds(
+    min_value: f64,
+    max_value: f64,
+    thresholds: &[(f64, f64)],
+    grade1_from: Option<f64>,
+    grade6_upto: Option<f64>,
+) -> Vec<(f64, f64)> {
+    let (g1, g6) =
+        effective_grade_thresholds(min_value, max_value, thresholds, grade1_from, grade6_upto);
+    let (d1, d6) = scheme_grade_boundaries(min_value, max_value, thresholds);
+    // Ohne effektives Override (g1/g6 == Schema-Defaults) exakt die Originaltabelle zurückgeben —
+    // bit-identisch, damit der Default-Flow garantiert unverändert bleibt.
+    if (g1 - d1).abs() <= 1e-12 && (g6 - d6).abs() <= 1e-12 {
+        return thresholds.to_vec();
+    }
+    let span = d1 - d6;
+    thresholds
+        .iter()
+        .map(|(v, p)| {
+            let t = if span.abs() <= 1e-12 {
+                1.0
+            } else {
+                (p - d6) / span
+            };
+            (*v, g6 + (g1 - g6) * t)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -339,7 +445,8 @@ mod tests {
     #[test]
     fn kmk_points_lookup_is_inclusive_at_thresholds() {
         let t = kmk_thresholds();
-        let f = |p: f64| value_from_percent(SchemeKind::Points, RoundingMode::None, 0.0, 15.0, &t, p);
+        let f =
+            |p: f64| value_from_percent(SchemeKind::Points, RoundingMode::None, 0.0, 15.0, &t, p);
         assert_eq!(f(100.0), Some(15.0));
         assert_eq!(f(95.0), Some(15.0)); // Grenze inklusive
         assert_eq!(f(94.9), Some(14.0));
@@ -355,7 +462,14 @@ mod tests {
         assert_eq!(f(250.0), Some(15.0));
         assert_eq!(f(-5.0), Some(0.0));
         assert_eq!(
-            value_from_percent(SchemeKind::Points, RoundingMode::None, 0.0, 15.0, &t, f64::NAN),
+            value_from_percent(
+                SchemeKind::Points,
+                RoundingMode::None,
+                0.0,
+                15.0,
+                &t,
+                f64::NAN
+            ),
             None
         );
     }
@@ -363,7 +477,8 @@ mod tests {
     #[test]
     fn bw_rounding_mode_ceil_changes_lower_thresholds() {
         let t = kmk_thresholds();
-        let f = |p: f64| value_from_percent(SchemeKind::Points, RoundingMode::Ceil, 0.0, 15.0, &t, p);
+        let f =
+            |p: f64| value_from_percent(SchemeKind::Points, RoundingMode::Ceil, 0.0, 15.0, &t, p);
         // BW-Grenzfall: 26,6 % wird auf 27 % aufgerundet -> 2 Punkte (statt 1 ohne Aufrunden).
         assert_eq!(f(26.6), Some(2.0));
         assert_eq!(f(26.0), Some(1.0)); // exakt 26 bleibt 1 Punkt
@@ -394,11 +509,7 @@ mod tests {
         let mut sum = 0.0;
         while sum <= 40.0 + 1e-9 {
             let p = sum / 40.0 * 100.0;
-            assert_eq!(
-                f(p),
-                legacy_grade(sum),
-                "Abweichung bei sum={sum} (p={p})"
-            );
+            assert_eq!(f(p), legacy_grade(sum), "Abweichung bei sum={sum} (p={p})");
             sum += 0.25;
         }
     }
@@ -456,5 +567,155 @@ mod tests {
         assert_eq!(round_percent(RoundingMode::Ceil, 26.6), 27.0);
         assert_eq!(round_percent(RoundingMode::Ceil, 26.0), 26.0);
         assert!(round_percent(RoundingMode::Ceil, f64::NAN).is_nan());
+    }
+
+    // ---------- Effektive Benotungsschwellen (Overrides, Migration 0008) ----------
+
+    #[test]
+    fn scheme_grade_boundaries_reads_min_max_rows() {
+        let t = noten_thresholds();
+        // Seed "Noten (1-6)": beste Note 1,0 ab 97,5 %, schlechteste 6,0 ab 0 %.
+        assert_eq!(scheme_grade_boundaries(1.0, 6.0, &t), (97.5, 0.0));
+        // KMK in 'grade'-Lesart (beste Note = max_value 15 ab 95 %, schlechteste 0 ab 0 %).
+        assert_eq!(
+            scheme_grade_boundaries(15.0, 0.0, &kmk_thresholds()),
+            (95.0, 0.0)
+        );
+        // Fehlende Zeilen -> konservative Fallbacks.
+        assert_eq!(scheme_grade_boundaries(1.0, 6.0, &[]), (100.0, 0.0));
+        assert_eq!(
+            scheme_grade_boundaries(1.0, 6.0, &[(3.0, 50.0)]),
+            (100.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn effective_grade_thresholds_falls_back_to_scheme_defaults() {
+        let t = noten_thresholds();
+        // Ohne Override exakt die Schema-Defaults.
+        assert_eq!(
+            effective_grade_thresholds(1.0, 6.0, &t, None, None),
+            (97.5, 0.0)
+        );
+        // Nur eine Seite überfahren.
+        assert_eq!(
+            effective_grade_thresholds(1.0, 6.0, &t, Some(90.0), None),
+            (90.0, 0.0)
+        );
+        assert_eq!(
+            effective_grade_thresholds(1.0, 6.0, &t, None, Some(10.0)),
+            (97.5, 10.0)
+        );
+        // Beide Seiten; nicht-endliche Overrides werden ignoriert.
+        assert_eq!(
+            effective_grade_thresholds(1.0, 6.0, &t, Some(90.0), Some(10.0)),
+            (90.0, 10.0)
+        );
+        assert_eq!(
+            effective_grade_thresholds(1.0, 6.0, &t, Some(f64::NAN), Some(f64::INFINITY)),
+            (97.5, 0.0)
+        );
+    }
+
+    #[test]
+    fn effective_thresholds_without_override_is_identity() {
+        let t = noten_thresholds();
+        let eff = effective_thresholds(1.0, 6.0, &t, None, None);
+        assert_eq!(eff.len(), t.len());
+        for ((v, p), (ev, ep)) in t.iter().zip(eff.iter()) {
+            assert_eq!(v, ev);
+            assert!((p - ep).abs() < 1e-12, "Abweichung bei v={v}: {p} vs {ep}");
+        }
+        // KMK-Tabelle ebenso identisch (dort sind Overrides fachlich nicht vorgesehen).
+        let kmk = kmk_thresholds();
+        let eff_kmk = effective_thresholds(0.0, 15.0, &kmk, None, None);
+        for ((v, p), (ev, ep)) in kmk.iter().zip(eff_kmk.iter()) {
+            assert!((p - ep).abs() < 1e-12);
+            assert_eq!(v, ev);
+        }
+    }
+
+    #[test]
+    fn effective_thresholds_rescales_linearly_between_overrides() {
+        let t = noten_thresholds();
+        // "1 ab 90 %", "6 bis 10 %": Endpunkte landen exakt auf den Overrides.
+        let eff = effective_thresholds(1.0, 6.0, &t, Some(90.0), Some(10.0));
+        let p_of = |target: f64| {
+            eff.iter()
+                .find(|(v, _)| (v - target).abs() <= 1e-9)
+                .unwrap()
+                .1
+        };
+        assert!((p_of(1.0) - 90.0).abs() < 1e-12);
+        assert!((p_of(6.0) - 10.0).abs() < 1e-12);
+        // Lineare Reskalierung: 3,5 (Schema 47,5 %) -> 10 + 80 * 47,5/97,5.
+        let expected_35 = 10.0 + 80.0 * 47.5 / 97.5;
+        assert!((p_of(3.5) - expected_35).abs() < 1e-9);
+        // Monotonie bleibt erhalten: t baut die Werte absteigend (6,0 -> 1,0) auf, die
+        // Schwellen müssen dabei monoton steigen (bessere Note = höhere Schwelle).
+        let mut prev = f64::NEG_INFINITY;
+        for (v, p) in &eff {
+            assert!(*p >= prev - 1e-12, "Monotonie verletzt bei v={v}");
+            prev = *p;
+        }
+        // Auch eine andere Skala reskaliert analog (hier KMK in 'grade'-Lesart:
+        // beste Note = 15 -> g1, schlechteste = 0 -> g6).
+        let kmk = kmk_thresholds();
+        let eff_kmk = effective_thresholds(15.0, 0.0, &kmk, Some(90.0), Some(5.0));
+        let p15 = eff_kmk.iter().find(|(v, _)| *v == 15.0).unwrap().1;
+        let p0 = eff_kmk.iter().find(|(v, _)| *v == 0.0).unwrap().1;
+        assert!((p15 - 90.0).abs() < 1e-12);
+        assert!((p0 - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn value_from_percent_with_overrides_changes_grade_boundaries() {
+        let t = noten_thresholds();
+        // Default: 90 % -> 1,5 (p > 87,5); 97,5 % -> 1,25 (Halbschritt an der Grenze).
+        let f_def =
+            |p: f64| value_from_percent(SchemeKind::Grade, RoundingMode::None, 1.0, 6.0, &t, p);
+        assert_eq!(f_def(90.0), Some(1.5));
+        assert_eq!(f_def(97.5), Some(1.25));
+        // Override "1 ab 90 %": effektive Tabelle -> 90 % reicht für die 1 (p > 90 strikt,
+        // 90,0 exakt -> nächstschlechtere 1,25 wie bisher an Halbschritten).
+        let eff = effective_thresholds(1.0, 6.0, &t, Some(90.0), None);
+        let f_ov =
+            |p: f64| value_from_percent(SchemeKind::Grade, RoundingMode::None, 1.0, 6.0, &eff, p);
+        assert_eq!(f_ov(90.5), Some(1.0));
+        assert_eq!(f_ov(90.0), Some(1.25)); // exakt 90 % -> 1,25 (Grenze exklusiv)
+        assert_eq!(f_ov(89.9), Some(1.25));
+        // Override "6 bis 50 %": 90 % landet nicht mehr bei 1,5, sondern schlechter.
+        let eff2 = effective_thresholds(1.0, 6.0, &t, None, Some(50.0));
+        let f_ov2 =
+            |p: f64| value_from_percent(SchemeKind::Grade, RoundingMode::None, 1.0, 6.0, &eff2, p);
+        assert_eq!(f_ov2(90.0), Some(2.0)); // reskalierte Schwelle 2,0 bei ~87,7 %
+        assert_eq!(f_ov2(40.0), Some(6.0)); // unterhalb der reskalierten 5,75-Schwelle
+        assert_eq!(f_ov2(0.0), Some(6.0));
+        // Defaults unverändert, wenn Overrides den Schema-Defaults entsprechen.
+        let eff_same = effective_thresholds(1.0, 6.0, &t, Some(97.5), Some(0.0));
+        for p in [0.0, 2.5, 37.5, 50.0, 87.5, 90.0, 97.5, 100.0] {
+            assert_eq!(
+                value_from_percent(
+                    SchemeKind::Grade,
+                    RoundingMode::None,
+                    1.0,
+                    6.0,
+                    &eff_same,
+                    p
+                ),
+                f_def(p),
+                "Abweichung bei p={p}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_mode_parse_and_as_str() {
+        assert_eq!(InputMode::parse("direct"), Some(InputMode::Direct));
+        assert_eq!(InputMode::parse("points"), Some(InputMode::Points));
+        assert_eq!(InputMode::parse("POINTS"), None);
+        assert_eq!(InputMode::parse(""), None);
+        assert_eq!(InputMode::Direct.as_str(), "direct");
+        assert_eq!(InputMode::Points.as_str(), "points");
     }
 }
