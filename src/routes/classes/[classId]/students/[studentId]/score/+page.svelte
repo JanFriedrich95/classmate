@@ -5,8 +5,8 @@
     studentScoreOverview,
     type StudentScoreExam,
     type StudentScoreOverview,
-    type StudentScoreSubject,
   } from "$lib/ipc";
+  import { effectiveClassColor } from "$lib/class-colors";
   import { formatNumDe, formatSchemeValue, schemeScaleLabel } from "$lib/grading-model.js";
   import { scoreColorClass } from "$lib/score-color.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
@@ -14,6 +14,8 @@
   import { cn } from "$lib/utils.js";
   import * as Card from "$lib/components/ui/card/index.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
+  import { Switch } from "$lib/components/ui/switch/index.js";
+  import { Label } from "$lib/components/ui/label/index.js";
   import {
     Table,
     TableBody,
@@ -22,7 +24,11 @@
     TableHeader,
     TableRow,
   } from "$lib/components/ui/table/index.js";
+  import ScoreExportButton from "$lib/components/score-export-button.svelte";
+  import ScorePrintHeader from "$lib/components/score-print-header.svelte";
+  import { stichtagDe, type ScoreExportStatus } from "$lib/score-export.js";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
+  import StickyNoteIcon from "@lucide/svelte/icons/sticky-note";
 
   const classId = $derived(Number(page.params.classId));
   const studentId = $derived(Number(page.params.studentId));
@@ -30,6 +36,15 @@
   let data = $state<StudentScoreOverview | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
+
+  /** Inline-Status des PDF-Exports (Erfolg mit Pfad / Fehler), siehe ScoreExportButton. */
+  let exportStatus = $state<ScoreExportStatus | null>(null);
+
+  /** Toggle „Kommentare anzeigen“ (Default AUS, nur pro Seitenaufruf — keine Persistenz). */
+  let showComments = $state(false);
+
+  /** Stichtag = Datum der Anzeige, lokal als TT.MM.JJJJ (für Druck-Kopfzeile/Export). */
+  const stichtag = stichtagDe();
 
   async function load(cId: number, sId: number) {
     loading = true;
@@ -44,17 +59,21 @@
   }
 
   // EIN read-only Aufruf bündelt alle Daten der Score-Seite (Leistungen mit Punkten UND
-  // Einzelnoten je Fach, Endnoten im Backend berechnet).
+  // Einzelnoten der Klasse, Endnote im Backend berechnet — Migration 0010: fach-los, eine
+  // Klasse = ein Fach).
   $effect(() => {
     void load(classId, studentId);
   });
 
   const scheme = $derived(data?.scheme ?? null);
 
-  /** Mindestens eine Note irgendwo erfasst? (steuert den Leer-Hinweis für den ganzen Schüler) */
-  const hasAnyGrades = $derived(
-    (data?.subjects ?? []).some((s) => s.average !== null),
+  /** Effektive Klassenfarbe (Override ?? Fachfarbe) — einzige Auflösungsstelle via Utility. */
+  const classColor = $derived(
+    data ? effectiveClassColor(data.class_color, data.subject_color) : "#6b7280",
   );
+
+  /** Mindestens eine Note erfasst? (steuert den Leer-Hinweis für den ganzen Schüler) */
+  const hasAnyGrades = $derived(data?.average !== null);
 
   /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
   function formatDate(iso: string): string {
@@ -119,10 +138,8 @@
     sonstige: "Sonstige",
   };
 
-  /** Fach hat weder Noten in Leistungen noch Einzelnoten (average null ⟺ keine Noten im Fach). */
-  function subjectHasNoGrades(subject: StudentScoreSubject): boolean {
-    return subject.average === null;
-  }
+  /** Noch keine Noten in der Klasse des Schülers (average null ⟺ keine Noten). */
+  const hasNoGrades = $derived(data?.average === null);
 </script>
 
 <svelte:head>
@@ -133,7 +150,7 @@
 
 <div class="flex flex-col gap-5">
   <a
-    href={`/classes?class=${classId}`}
+    href={`/classes/${classId}`}
     class="inline-flex w-fit items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline print:hidden"
   >
     <ArrowLeftIcon class="size-4" />
@@ -143,6 +160,17 @@
   {#if error}
     <p role="alert" class="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
       {error}
+    </p>
+  {/if}
+
+  {#if exportStatus}
+    <p
+      role={exportStatus.kind === "error" ? "alert" : "status"}
+      class="break-all rounded-md border px-3 py-2 text-sm {exportStatus.kind === "error"
+        ? 'border-destructive/50 bg-destructive/10 text-destructive'
+        : 'border-primary/30 bg-primary/5 text-foreground'}"
+    >
+      {exportStatus.text}
     </p>
   {/if}
 
@@ -158,6 +186,10 @@
     </div>
   {:else if data}
     <article class="flex flex-col gap-6">
+      <!-- Druck-only Kopf-/Fußzeile je Seite (auf dem Bildschirm ausgeblendet). -->
+      <ScorePrintHeader
+        text={`Score · ${data.last_name}, ${data.first_name} · Klasse ${data.class_name} · Stichtag: ${stichtag}`}
+      />
       <!-- Kopf: Schüler, Klasse, Notenschema — fach-los vorangestellt. -->
       <header class="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -165,8 +197,9 @@
           <h1 class="text-3xl font-semibold tracking-tight">
             {data.last_name}, {data.first_name}
           </h1>
-          <p class="mt-1 text-sm text-muted-foreground">
-            Klasse {data.class_name}
+          <p class="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground">
+            <span class="size-2.5 shrink-0 rounded-full" style:background-color={classColor} aria-hidden="true"></span>
+            Klasse {data.class_name} — {data.subject_name}
             {#if data.archived}
               <span
                 class="ml-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
@@ -180,39 +213,53 @@
             {/if}
           </p>
         </div>
+        <div class="flex items-center gap-2 print:hidden">
+          <Switch id="show-comments" bind:checked={showComments} size="sm" />
+          <Label for="show-comments" class="text-sm font-normal text-muted-foreground">
+            Kommentare anzeigen
+          </Label>
+          <ScoreExportButton
+            variant="student"
+            id={studentId}
+            stem={`${data.last_name}-${data.class_name}`}
+            showComments={showComments}
+            bind:status={exportStatus}
+          />
+        </div>
       </header>
 
-      <!-- Gesamtübersicht: je Fach die voraussichtliche Endnote als Kachel. -->
+      <!-- Schüler-Kommentar (students.comment) als eigener Abschnitt — nur bei aktivem Toggle. -->
+      {#if showComments && data.student_comment}
+        <section aria-labelledby="score-schueler-kommentar" class="rounded-md border bg-background p-3">
+          <h2 id="score-schueler-kommentar" class="text-sm font-semibold">Kommentar</h2>
+          <p class="mt-1 text-sm whitespace-pre-wrap">{data.student_comment}</p>
+        </section>
+      {/if}
+
+      <!-- Gesamtübersicht: voraussichtliche Endnote der Klasse als Kachel (eine Klasse = ein
+           Fach, Migration 0010 — keine Fach-Kacheln mehr). -->
       <section aria-labelledby="score-gesamtuebersicht">
         <h2 id="score-gesamtuebersicht" class="text-sm font-semibold">
           Gesamtübersicht
-          <span class="font-normal text-muted-foreground">— voraussichtliche Endnote je Fach</span>
+          <span class="font-normal text-muted-foreground">— voraussichtliche Endnote</span>
         </h2>
-        {#if data.subjects.length > 0}
-          <div class="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
-            {#each data.subjects as subject (subject.subject_id)}
-              <Card.Root size="sm" class="break-inside-avoid">
-                <Card.Content class="gap-1">
-                  <p class="truncate text-sm font-medium">{subject.subject_name}</p>
-                  <p
-                    class={cn(
-                      "-mx-1 w-fit rounded-md px-1 text-4xl font-semibold leading-tight tabular-nums",
-                      subject.average === null && "text-muted-foreground",
-                      gradeColorClass(subject.average),
-                    )}
-                  >
-                    {formatGrade(subject.average)}
-                  </p>
-                  <p class="text-xs text-muted-foreground">Voraussichtliche Endnote</p>
-                </Card.Content>
-              </Card.Root>
-            {/each}
-          </div>
-        {:else}
-          <p class="mt-2 text-sm text-muted-foreground">
-            Keine Fächer mit Leistungen oder Einzelnoten in dieser Klasse.
-          </p>
-        {/if}
+        <div class="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
+          <Card.Root size="sm" class="break-inside-avoid">
+            <Card.Content class="gap-1">
+              <p class="truncate text-sm font-medium">{data.subject_name}</p>
+              <p
+                class={cn(
+                  "-mx-1 w-fit rounded-md px-1 text-4xl font-semibold leading-tight tabular-nums",
+                  data.average === null && "text-muted-foreground",
+                  gradeColorClass(data.average),
+                )}
+              >
+                {formatGrade(data.average)}
+              </p>
+              <p class="text-xs text-muted-foreground">Voraussichtliche Endnote</p>
+            </Card.Content>
+          </Card.Root>
+        </div>
       </section>
 
       {#if !hasAnyGrades}
@@ -221,26 +268,26 @@
         </p>
       {/if}
 
-      <!-- Je Fach ein Abschnitt: Leistungen, Einzelnoten, voraussichtliche Endnote. -->
-      {#each data.subjects as subject (subject.subject_id)}
-        <section
-          aria-labelledby={`score-fach-${subject.subject_id}`}
-          class="overflow-hidden rounded-md border bg-background"
-        >
+      <!-- Abschnitt mit Leistungen, Einzelnoten und voraussichtlicher Endnote der Klasse
+           (eine Klasse = ein Fach, Migration 0010 — keine Fach-Sektionen mehr). -->
+      <section
+        aria-labelledby="score-fach"
+        class="overflow-hidden rounded-md border bg-background"
+      >
           <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
-            <h2 id={`score-fach-${subject.subject_id}`} class="text-sm font-semibold">
-              {subject.subject_name}
+            <h2 id="score-fach" class="text-sm font-semibold">
+              {data.subject_name}
             </h2>
             <p class="flex items-baseline gap-2">
               <span class="text-xs text-muted-foreground">Voraussichtliche Endnote</span>
               <span
                 class={cn(
                   "rounded-md px-2 py-0.5 text-2xl font-semibold tabular-nums",
-                  subject.average === null && "text-muted-foreground",
-                  gradeColorClass(subject.average),
+                  data.average === null && "text-muted-foreground",
+                  gradeColorClass(data.average),
                 )}
               >
-                {formatGrade(subject.average)}
+                {formatGrade(data.average)}
               </span>
             </p>
           </div>
@@ -250,7 +297,7 @@
               <h3 class="text-xs font-medium tracking-wide text-muted-foreground uppercase">
                 Leistungen
               </h3>
-              {#if subject.exams.length > 0}
+              {#if data.exams.length > 0}
                 <div class="overflow-x-auto rounded-md border">
                   <Table>
                     <TableHeader>
@@ -260,17 +307,28 @@
                         <TableHead class="h-8 px-2 text-right text-xs">Punkte</TableHead>
                         <TableHead class="h-8 px-2 text-right text-xs">Prozent</TableHead>
                         <TableHead class="h-8 px-2 text-right text-xs">Note</TableHead>
+                        {#if showComments}
+                          <TableHead class="h-8 px-2 text-right text-xs">Kommentar</TableHead>
+                        {/if}
                         <TableHead class="h-8 px-2 text-right text-xs">Gewichtung</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {#each subject.exams as exam (exam.exam_id)}
+                      {#each data.exams as exam (exam.exam_id)}
                         <TableRow>
                           <TableCell class="px-2 py-1 text-sm whitespace-nowrap tabular-nums">
                             {formatDate(exam.date)}
                           </TableCell>
                           <TableCell class="px-2 py-1 text-sm whitespace-nowrap">
                             {exam.kind}{exam.title ? ` — ${exam.title}` : ""}
+                            {#if exam.input_mode === "direct"}
+                              <span
+                                class="ml-1 rounded-sm border px-1 text-[10px] text-muted-foreground"
+                                title="Einfache Leistung: Note direkt im Notenraster der Klasse erfasst"
+                              >
+                                direkt
+                              </span>
+                            {/if}
                           </TableCell>
                           <TableCell
                             class="px-2 py-1 text-right text-sm tabular-nums"
@@ -299,6 +357,19 @@
                           >
                             {formatGrade(exam.value)}
                           </TableCell>
+                          {#if showComments}
+                            <TableCell
+                              class="max-w-48 truncate px-2 py-1 text-right text-xs text-muted-foreground"
+                              title={exam.note ?? undefined}
+                            >
+                              {#if exam.note}
+                                <span class="inline-flex items-center gap-1">
+                                  <StickyNoteIcon class="size-3 shrink-0 fill-current" />
+                                  {exam.note}
+                                </span>
+                              {/if}
+                            </TableCell>
+                          {/if}
                           <TableCell class="px-2 py-1 text-right text-sm whitespace-nowrap tabular-nums">
                             {formatWeightingWithPercent(exam.weighting, exam.weight_percent)}
                           </TableCell>
@@ -308,7 +379,7 @@
                   </Table>
                 </div>
               {:else}
-                <p class="text-sm text-muted-foreground">Keine Leistungen in diesem Fach angelegt.</p>
+                <p class="text-sm text-muted-foreground">Keine Leistungen in dieser Klasse angelegt.</p>
               {/if}
             </div>
 
@@ -316,30 +387,42 @@
               <h3 class="text-xs font-medium tracking-wide text-muted-foreground uppercase">
                 Einzelnoten
               </h3>
-              {#if subject.individual_grades.length > 0}
+              {#if data.individual_grades.length > 0}
                 <div class="overflow-x-auto rounded-md border">
                   <Table>
                     <TableHeader>
                       <TableRow class="hover:bg-transparent">
                         <TableHead class="h-8 px-2 text-xs">Datum</TableHead>
                         <TableHead class="h-8 px-2 text-xs">Typ</TableHead>
-                        <TableHead class="h-8 px-2 text-xs">Notiz</TableHead>
+                        {#if showComments}
+                          <TableHead class="h-8 px-2 text-xs">Kommentar</TableHead>
+                        {/if}
                         <TableHead class="h-8 px-2 text-right text-xs">Note</TableHead>
                         <TableHead class="h-8 px-2 text-right text-xs">Gewichtung</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {#each subject.individual_grades as grade (grade.id)}
-                        <TableRow title={grade.note ?? undefined}>
+                      {#each data.individual_grades as grade (grade.id)}
+                        <TableRow title={showComments ? grade.note ?? undefined : undefined}>
                           <TableCell class="px-2 py-1 text-sm whitespace-nowrap tabular-nums">
                             {formatDate(grade.date)}
                           </TableCell>
                           <TableCell class="px-2 py-1 text-sm whitespace-nowrap">
                             {gradeTypeLabels[grade.grade_type] ?? grade.grade_type}
                           </TableCell>
-                          <TableCell class="max-w-48 truncate px-2 py-1 text-sm text-muted-foreground">
-                            {grade.note ?? ""}
-                          </TableCell>
+                          {#if showComments}
+                            <TableCell
+                              class="max-w-48 truncate px-2 py-1 text-sm text-muted-foreground"
+                              title={grade.note ?? undefined}
+                            >
+                              {#if grade.note}
+                                <span class="inline-flex items-center gap-1">
+                                  <StickyNoteIcon class="size-3 shrink-0 fill-current" />
+                                  {grade.note}
+                                </span>
+                              {/if}
+                            </TableCell>
+                          {/if}
                           <TableCell
                             class={cn(
                               "px-2 py-1 text-right text-sm font-medium tabular-nums",
@@ -357,18 +440,17 @@
                   </Table>
                 </div>
               {:else}
-                <p class="text-sm text-muted-foreground">Keine Einzelnoten in diesem Fach.</p>
+                <p class="text-sm text-muted-foreground">Keine Einzelnoten in dieser Klasse.</p>
               {/if}
             </div>
 
-            {#if subjectHasNoGrades(subject)}
+            {#if hasNoGrades}
               <p class="text-xs text-muted-foreground">
-                In diesem Fach sind für {data.first_name} noch keine Noten erfasst.
+                In der Klasse {data.class_name} sind für {data.first_name} noch keine Noten erfasst.
               </p>
             {/if}
           </div>
-        </section>
-      {/each}
+      </section>
     </article>
   {/if}
 </div>
