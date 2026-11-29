@@ -2,6 +2,8 @@
   import { page } from "$app/state";
   import AccentSection from "$lib/components/config/accent-section.svelte";
   import AboutSection from "$lib/components/config/about-section.svelte";
+  import BackupExportSection from "$lib/components/config/backup-export-section.svelte";
+  import DangerZoneSection from "$lib/components/config/danger-zone-section.svelte";
   import GradeColorsSection from "$lib/components/config/grade-colors-section.svelte";
   import GradingSchemesSection from "$lib/components/config/grading-schemes-section.svelte";
   import NerdStatsSection from "$lib/components/config/nerd-stats-section.svelte";
@@ -74,6 +76,8 @@
   <section id="daten" aria-label="Daten" class="flex scroll-mt-24 flex-col gap-4">
     <h2 class="text-base font-semibold tracking-tight">Daten</h2>
     <NerdStatsSection />
+    <BackupExportSection />
+    <DangerZoneSection />
   </section>
 
   <section id="ueber" aria-label="Über" class="flex scroll-mt-24 flex-col gap-4">

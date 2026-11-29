@@ -32,6 +32,16 @@
     }
   }
 
+  // Gleicher read-Zugriff wie der Danger-Zone-Bereich: nach Löschungen (Event
+  // „classmate:db-changed“ aus der Danger-Zone-Sektion) frische Zahlen laden.
+  $effect(() => {
+    const handler = () => {
+      if (open && !loading) void load();
+    };
+    window.addEventListener("classmate:db-changed", handler);
+    return () => window.removeEventListener("classmate:db-changed", handler);
+  });
+
   async function openDbFolder() {
     if (!stats) return;
     try {
