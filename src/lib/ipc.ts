@@ -10,10 +10,17 @@ export interface Class {
   grading_scheme_id: number;
   /** Archiv-Flag (Migration 0007): archivierte Klassen erscheinen nur im Archiv-Bereich. */
   archived: boolean;
+  /** Fach der Klasse (Migration 0010: eine Klasse = ein Fach, NOT NULL + FK). */
+  subject_id: number;
+  /** Individuelle Farbübersteuerung der Klasse (CSS-Hexcode); null = Fachfarbe des Fachs (Default). */
+  color: string | null;
 }
 
 /** Richtung eines Notenschemas: 'grade' (Noten, kleiner ist besser) oder 'points' (Punkte, größer ist besser). */
 export type SchemeKind = "grade" | "points";
+
+/** Erfassungsmodus einer Leistung (Migration 0008): 'points' = berechnet aus Punkten, 'direct' = Note direkt im Raster. */
+export type InputMode = "direct" | "points";
 
 /** Rundung des Prozentwerts vor der Schwellenabfrage: 'none' oder 'ceil' (BW: aufrunden). */
 export type RoundingMode = "none" | "ceil";
@@ -59,11 +66,15 @@ export interface Student {
   class_id: number;
   first_name: string;
   last_name: string;
+  /** Allgemeiner Schüler-Kommentar (students.comment, Migration 0009); null = keiner. */
+  comment: string | null;
 }
 
 export interface Subject {
   id: number;
   name: string;
+  /** Fachfarbe als CSS-Hexcode #RRGGBB (Migration 0010, NOT NULL). */
+  color: string;
 }
 
 export interface Exam {
@@ -76,6 +87,12 @@ export interface Exam {
   weighting: number;
   /** Gesamtpunktzahl der Arbeit (Nenner für den Prozentwert im Punktesystem), sonst null. */
   max_points: number | null;
+  /** Erfassungsmodus (Migration 0008): 'points' = berechnet aus Punkten, 'direct' = Note direkt im Raster. */
+  input_mode: InputMode;
+  /** Pro-Leistungs-Schwelle „1 ab X %“ (Prozent), nur bei 'points' + 'grade'-Schema; null = Schema-Default. */
+  grade1_from: number | null;
+  /** Pro-Leistungs-Schwelle „6 bis Y %“ (Prozent), Semantik wie grade1_from; null = Schema-Default. */
+  grade6_upto: number | null;
 }
 
 /** Eine Aufgabe einer Leistung (Punktesystem). */
@@ -118,6 +135,11 @@ export interface ExamPointOverview {
   exam_id: number;
   tasks: ExamPointOverviewTask[];
   max_points: number | null;
+  /** Erfassungsmodus (Migration 0008): 'points' = Punkte-Raster, 'direct' = Noteneingabe im Klassenraster. */
+  input_mode: InputMode;
+  /** Gespeicherte Schwellen-Overrides (null = Schema-Defaults), nur bei 'points' + 'grade'-Schema relevant. */
+  grade1_from: number | null;
+  grade6_upto: number | null;
   /** Notenschema der Klasse dieser Leistung (inkl. Schwellen für Anzeige/Notenspiegel). */
   scheme: GradingScheme;
   rows: ExamPointOverviewRow[];
@@ -178,18 +200,27 @@ export interface ClassOverviewColumn {
   subject_name: string;
   kind: string;
   date: string;
+  /** Erfassungsmodus: 'direct'-Spalten sind im Raster direkt editierbar, 'points'-Spalten read-only. */
+  input_mode: InputMode;
   /** Gewichtung der Leistung für gewichtete Schnitte. */
   weighting: number;
   /** Prozentuale Wirkung der Gewichtung im Fach der Klasse (Anteil 0..=1), null wenn nicht berechenbar. */
   weight_percent: number | null;
 }
 
-/** Eine Zeile der Klassen-Übersicht; `values[i]` gehört zu `columns[i]`, null = keine Note. `individual_grades` sind die Einzelnoten des Schülers (keine Raster-Spalten, fließen aber gewichtet in den Schnitt ein). `average` ist der gewichtete Schnitt über alle Noten des Schülers in der Klasse (Backend), null = keine Noten. */
+/** Eine Raster-Zelle der Klassen-Übersicht: erfasste Note inkl. Kommentar zu dieser Note (`note`, grades.note; null = keiner). */
+export interface ClassOverviewCell {
+  value: number;
+  note: string | null;
+}
+
+/** Eine Zeile der Klassen-Übersicht; `values[i]` gehört zu `columns[i]`, null = keine Note. `individual_grades` sind die Einzelnoten des Schülers (keine Raster-Spalten, fließen aber gewichtet in den Schnitt ein). `average` ist der gewichtete Schnitt über alle Noten des Schülers in der Klasse (Backend), null = keine Noten. `comment` ist der allgemeine Schüler-Kommentar (null = keiner). */
 export interface ClassOverviewRow {
   student_id: number;
   first_name: string;
   last_name: string;
-  values: (number | null)[];
+  comment: string | null;
+  values: (ClassOverviewCell | null)[];
   individual_grades: IndividualGrade[];
   average: number | null;
 }
@@ -203,15 +234,20 @@ export interface ClassOverview {
   class_average: number | null;
 }
 
-/** Argumente für add_exam/update_exam (Command-Argumente sind camelCase). */
+/** Argumente für add_exam/update_exam (Command-Argumente sind camelCase). Das Fach ergibt sich aus der Klasse (Migration 0010) und wird nicht mehr übergeben. */
 export interface NewExam {
-  subjectId: number;
   classId: number;
   date: string;
   kind: string;
   title?: string | null;
   weighting?: number | null;
   maxPoints?: number | null;
+  /** Erfassungsmodus (Default 'points'); bei 'direct' werden maxPoints/Overrides im Backend auf null gesetzt. */
+  inputMode?: InputMode;
+  /** Pro-Leistungs-Schwelle „1 ab X %“ (nur 'points' + 'grade'-Schema; null = Schema-Default). */
+  grade1From?: number | null;
+  /** Pro-Leistungs-Schwelle „6 bis Y %“ (nur 'points' + 'grade'-Schema; null = Schema-Default). */
+  grade6Upto?: number | null;
 }
 
 /** Normalisiert einen abgefangenen invoke-Fehler zu einer anzeigbaren Meldung. */
@@ -261,19 +297,47 @@ export function classSchemeImpact(classId: number, newSchemeId: number): Promise
 
 /**
  * Klassenliste. Standardmäßig nur aktive Klassen (`archived = false`); mit
- * `includeArchived = true` zusätzlich die archivierten (Archiv-Bereich auf /classes).
+ * `includeArchived = true` zusätzlich die archivierten (Archiv-Bereich auf /classes/archive).
  */
 export function listClasses(includeArchived = false): Promise<Class[]> {
   return call<Class[]>("list_classes", { includeArchived });
 }
 
-/** Legt eine Klasse an; ohne `gradingSchemeId` verwendet das Backend das Default-Schema (Noten 1-6). */
-export function addClass(name: string, gradingSchemeId?: number | null): Promise<Class> {
-  return call<Class>("add_class", { name, gradingSchemeId: gradingSchemeId ?? null });
+/**
+ * Legt eine Klasse an. `subjectId` ist PFLICHT (Migration 0010: eine Klasse = ein Fach);
+ * ohne `gradingSchemeId` verwendet das Backend das Default-Schema (Noten 1-6).
+ * `color` ist optional: null = Fachfarbe des Fachs, sonst Hex-Farbcode #RRGGBB als Override.
+ */
+export function addClass(
+  name: string,
+  subjectId: number,
+  gradingSchemeId?: number | null,
+  color?: string | null,
+): Promise<Class> {
+  return call<Class>("add_class", {
+    name,
+    subjectId,
+    gradingSchemeId: gradingSchemeId ?? null,
+    color: color ?? null,
+  });
 }
 
-export function updateClass(id: number, name: string, gradingSchemeId: number): Promise<Class> {
-  return call<Class>("update_class", { id, name, gradingSchemeId });
+/** Ändert Name, Fach und Notenschema einer Klasse (Fach ist Pflicht; Farbe siehe updateClassColor). */
+export function updateClass(
+  id: number,
+  name: string,
+  subjectId: number,
+  gradingSchemeId: number,
+): Promise<Class> {
+  return call<Class>("update_class", { id, name, subjectId, gradingSchemeId });
+}
+
+/**
+ * Setzt die individuelle Farbübersteuerung einer Klasse. `color = null` setzt zurück auf
+ * die Fachfarbe des zugeordneten Fachs (Default). Hex-Validierung (#RRGGBB) im Backend.
+ */
+export function updateClassColor(classId: number, color: string | null): Promise<Class> {
+  return call<Class>("update_class_color", { classId, color: color ?? null });
 }
 
 export function deleteClass(id: number): Promise<void> {
@@ -329,6 +393,14 @@ export function updateStudent(
   return call<Student>("update_student", { id, classId, firstName, lastName });
 }
 
+/**
+ * Setzt oder löscht den allgemeinen Schüler-Kommentar (students.comment, Migration 0009).
+ * `comment = null` bzw. Leerstring löscht den Kommentar; max. 2000 Zeichen (Backend-Validierung).
+ */
+export function updateStudentComment(studentId: number, comment: string | null): Promise<Student> {
+  return call<Student>("update_student_comment", { studentId, comment: comment ?? null });
+}
+
 export function deleteStudent(id: number): Promise<void> {
   return call<void>("delete_student", { id });
 }
@@ -345,12 +417,14 @@ export function listSubjects(): Promise<Subject[]> {
   return call<Subject[]>("list_subjects");
 }
 
-export function addSubject(name: string): Promise<Subject> {
-  return call<Subject>("add_subject", { name });
+/** Legt ein Fach an; `color` ist Pflicht (Hex-Farbcode #RRGGBB, UI: feste Palette). */
+export function addSubject(name: string, color: string): Promise<Subject> {
+  return call<Subject>("add_subject", { name, color });
 }
 
-export function updateSubject(id: number, name: string): Promise<Subject> {
-  return call<Subject>("update_subject", { id, name });
+/** Ändert Name und Farbe eines Fachs; die neue Farbe wirkt sofort auf alle Klassen ohne Override. */
+export function updateSubject(id: number, name: string, color: string): Promise<Subject> {
+  return call<Subject>("update_subject", { id, name, color });
 }
 
 export function deleteSubject(id: number): Promise<void> {
@@ -378,26 +452,30 @@ export function listExams(
 
 export function addExam(exam: NewExam): Promise<Exam> {
   return call<Exam>("add_exam", {
-    subjectId: exam.subjectId,
     classId: exam.classId,
     date: exam.date,
     kind: exam.kind,
     title: exam.title ?? null,
     weighting: exam.weighting ?? null,
     maxPoints: exam.maxPoints ?? null,
+    inputMode: exam.inputMode ?? "points",
+    grade1From: exam.grade1From ?? null,
+    grade6Upto: exam.grade6Upto ?? null,
   });
 }
 
 export function updateExam(id: number, exam: NewExam): Promise<Exam> {
   return call<Exam>("update_exam", {
     id,
-    subjectId: exam.subjectId,
     classId: exam.classId,
     date: exam.date,
     kind: exam.kind,
     title: exam.title ?? null,
     weighting: exam.weighting ?? null,
     maxPoints: exam.maxPoints ?? null,
+    inputMode: exam.inputMode ?? "points",
+    grade1From: exam.grade1From ?? null,
+    grade6Upto: exam.grade6Upto ?? null,
   });
 }
 
@@ -416,21 +494,44 @@ export function listExamOverview(examId: number): Promise<ExamOverviewRow[]> {
   return call<ExamOverviewRow[]>("list_exam_overview", { examId });
 }
 
-export function listStudentAverages(classId: number, subjectId: number): Promise<StudentAverage[]> {
-  return call<StudentAverage[]>("list_student_averages", { classId, subjectId });
+/** Gewichtete Schnitte aller Schüler einer Klasse (Fach ergibt sich aus der Klasse, Migration 0010). */
+export function listStudentAverages(classId: number): Promise<StudentAverage[]> {
+  return call<StudentAverage[]>("list_student_averages", { classId });
 }
 
-export function setGrade(examId: number, studentId: number, value: number): Promise<void> {
-  return call<void>("set_grade", { examId, studentId, value });
+/**
+ * Setzt die Note einer Leistung direkt (Upsert in grades; Validierung gegen die Skala des
+ * Klassenschemas im Backend). Erfassungsweg für Leistungen mit input_mode 'direct'
+ * (einfache Leistung) — im Notenraster der Klassen-Übersicht per onBlur.
+ * `note` ist optional und zweistufig: wird es weggelassen (oder null übergeben), bleibt der
+ * bestehende Noten-Kommentar (grades.note) UNVERÄNDERT — der onBlur-Upsert wische ihn nicht;
+ * ein String setzt den Kommentar (Leerstring löscht ihn).
+ */
+export function setGrade(
+  examId: number,
+  studentId: number,
+  value: number,
+  note?: string | null,
+): Promise<Grade> {
+  return call<Grade>("set_grade", { examId, studentId, value, note: note ?? null });
+}
+
+/**
+ * Setzt oder löscht den Kommentar (grades.note) zu einer BESTEHENDEN Note einer Leistung —
+ * Erfassungsweg für den Noten-Kommentar im Raster (unabhängig vom input_mode, also auch für
+ * 'points'-Leistungen). `note = null` bzw. Leerstring löscht den Kommentar. Wert/Datum der
+ * Note bleiben unverändert; Fehler, wenn noch keine Note existiert.
+ */
+export function setGradeNote(examId: number, studentId: number, note: string | null): Promise<Grade> {
+  return call<Grade>("set_grade_note", { examId, studentId, note: note ?? null });
 }
 
 // ---------- Einzelnoten (Noten ohne Klassenarbeitsbezug) ----------
 
-/** Argumente für add_individual_grade (Command-Argumente sind camelCase). */
+/** Argumente für add_individual_grade (Command-Argumente sind camelCase). Das Fach ergibt sich aus der Klasse (Migration 0010). */
 export interface NewIndividualGrade {
   classId: number;
   studentId: number;
-  subjectId: number;
   value: number;
   weighting?: number | null;
   gradeType: GradeType;
@@ -442,7 +543,6 @@ export function addIndividualGrade(grade: NewIndividualGrade): Promise<Grade> {
   return call<Grade>("add_individual_grade", {
     classId: grade.classId,
     studentId: grade.studentId,
-    subjectId: grade.subjectId,
     value: grade.value,
     weighting: grade.weighting ?? null,
     gradeType: grade.gradeType,
@@ -451,15 +551,9 @@ export function addIndividualGrade(grade: NewIndividualGrade): Promise<Grade> {
   });
 }
 
-/** Alle Einzelnoten eines Schülers, optional auf ein Fach eingeschränkt, chronologisch absteigend. */
-export function listIndividualGrades(
-  studentId: number,
-  subjectId?: number | null,
-): Promise<IndividualGrade[]> {
-  return call<IndividualGrade[]>("list_individual_grades", {
-    studentId,
-    subjectId: subjectId ?? null,
-  });
+/** Alle Einzelnoten eines Schülers (des Fachs seiner Klasse), chronologisch absteigend. */
+export function listIndividualGrades(studentId: number): Promise<IndividualGrade[]> {
+  return call<IndividualGrade[]>("list_individual_grades", { studentId });
 }
 
 export function deleteIndividualGrade(gradeId: number): Promise<void> {
@@ -477,7 +571,6 @@ export function updateIndividualGrade(grade: UpdateIndividualGrade): Promise<Gra
     gradeId: grade.gradeId,
     classId: grade.classId,
     studentId: grade.studentId,
-    subjectId: grade.subjectId,
     value: grade.value,
     weighting: grade.weighting ?? null,
     gradeType: grade.gradeType,
@@ -489,22 +582,21 @@ export function updateIndividualGrade(grade: UpdateIndividualGrade): Promise<Gra
 // ---------- Gewichtung: aufgelöste Prozentwirkung ----------
 
 /**
- * Prozentuale Wirkung einer Gewichtung (Anteil 0..=1, null wenn nicht berechenbar).
- * `studentId`: relativ zum Gesamtgewicht der Noten dieses Schülers im Fach;
- * ohne: relativ zum Gesamtgewicht aller Noten des Fachs in der Klasse.
+ * Prozentuale Wirkung einer Gewichtung in der Klasse (Anteil 0..=1, null wenn nicht
+ * berechenbar; Migration 0010: fach-los, da eine Klasse genau ein Fach hat).
+ * `studentId`: relativ zum Gesamtgewicht der Noten dieses Schülers in der Klasse;
+ * ohne: relativ zum Gesamtgewicht aller Noten der Klasse.
  * `replaceWeight`: bisherige Gewichtung des bearbeiteten Datensatzes (Edit-Flow),
  * sonst null (Create-Flow — die Gewichtung käme neu hinzu).
  */
 export function weightPercent(
   classId: number,
-  subjectId: number,
   weighting: number,
   studentId?: number | null,
   replaceWeight?: number | null,
 ): Promise<number | null> {
   return call<number | null>("weight_percent", {
     classId,
-    subjectId,
     weighting,
     studentId: studentId ?? null,
     replaceWeight: replaceWeight ?? null,
@@ -561,11 +653,12 @@ export function examPointOverview(examId: number): Promise<ExamPointOverview> {
  */
 export interface StudentScoreExam {
   exam_id: number;
-  subject_id: number;
   date: string;
   kind: string;
   title: string | null;
   weighting: number;
+  /** Erfassungsmodus: 'direct' = Note direkt erfasst (keine Punkte), 'points' = berechnet. */
+  input_mode: InputMode;
   /** Gesamtpunktzahl der Arbeit (Nenner), sonst null. */
   max_points: number | null;
   /** Aufgaben der Leistung (Punktesystem); leer bei rein manueller Notenvergabe. */
@@ -578,6 +671,8 @@ export interface StudentScoreExam {
   percent: number | null;
   /** Schema-Wert der Note (Note bzw. Notenpunkte); null, wenn keine Note vorliegt. */
   value: number | null;
+  /** Kommentar zu dieser Note (grades.note); null, wenn keiner vorliegt bzw. keine Note existiert. */
+  note: string | null;
   /** Prozentuale Wirkung der Gewichtung im Fach des Schülers (Anteil 0..=1), null wenn nicht berechenbar. */
   weight_percent: number | null;
 }
@@ -587,38 +682,167 @@ export interface StudentScoreIndividualGrade extends IndividualGrade {
   weight_percent: number | null;
 }
 
-/** Ein Fach auf der Score-Seite: Leistungen + Einzelnoten + voraussichtliche Endnote. */
-export interface StudentScoreSubject {
-  subject_id: number;
-  subject_name: string;
-  exams: StudentScoreExam[];
-  individual_grades: StudentScoreIndividualGrade[];
-  /** Gewichteter Mittelwert aller Noten des Schülers im Fach (Backend `weighted_average`); null ohne Noten. */
-  average: number | null;
-}
-
-/** EIN read-only Aufruf für die Score-Seite: Kopf (Schüler, Klasse, Notenschema) plus je Fach Leistungen und Einzelnoten. */
+/**
+ * EIN read-only Aufruf für die Score-Seite eines Schülers: Kopf (Schüler, Klasse, Fach
+ * inkl. Farben, Notenschema) plus Leistungen und Einzelnoten der Klasse (Migration 0010:
+ * eine Klasse = ein Fach, keine Fach-Sektionen mehr) sowie die voraussichtliche Endnote.
+ */
 export interface StudentScoreOverview {
   student_id: number;
   first_name: string;
   last_name: string;
+  /** Allgemeiner Schüler-Kommentar (students.comment, Migration 0009); null = keiner. */
+  student_comment: string | null;
   class_id: number;
   class_name: string;
   /** Archiv-Flag der Klasse — die Score-Seite ist auch für archivierte Klassen aufrufbar. */
   archived: boolean;
   /** Notenschema der Klasse (Bewertungssystem für Anzeige/Farbskala der Werte). */
   scheme: GradingScheme;
-  subjects: StudentScoreSubject[];
+  /** Fach der Klasse (classes.subject_id) inkl. Fachfarbe; class_color ist die individuelle
+   * Übersteuerung der Klasse (null = Fachfarbe, Default). */
+  subject_id: number;
+  subject_name: string;
+  subject_color: string;
+  class_color: string | null;
+  /** Leistungen der Klasse (chronologisch aufsteigend). */
+  exams: StudentScoreExam[];
+  /** Einzelnoten des Schülers (chronologisch absteigend). */
+  individual_grades: StudentScoreIndividualGrade[];
+  /** Gewichteter Mittelwert aller Noten des Schülers in der Klasse; null ohne Noten. */
+  average: number | null;
 }
 
 /**
- * Lädt die Score-Seite eines Schülers in EINEM read-only Aufruf: je Fach Leistungen mit
- * Punkten/Prozent/Schema-Wert und Einzelnoten (jeweils mit Gewichtung und aufgelöstem
- * Prozentanteil) sowie die voraussichtliche Endnote je Fach (gewichteter Mittelwert,
- * bestehende Backend-Berechnung).
+ * Lädt die Score-Seite eines Schülers in EINEM read-only Aufruf: Leistungen der Klasse
+ * mit Punkten/Prozent/Schema-Wert und Einzelnoten (jeweils mit Gewichtung und aufgelöstem
+ * Prozentanteil) sowie die voraussichtliche Endnote (gewichteter Mittelwert, bestehende
+ * Backend-Berechnung).
  */
 export function studentScoreOverview(classId: number, studentId: number): Promise<StudentScoreOverview> {
   return call<StudentScoreOverview>("student_score_overview", { classId, studentId });
+}
+
+// ---------- Score-Seite einer Klasse (read-only) ----------
+
+/**
+ * Eine Zelle der Klassen-Score-Matrix: Note des Schülers in einer Leistung inkl.
+ * Kommentar (`note`, grades.note). Bei 'points'-Leistungen zusätzlich Punktsumme und
+ * Prozentwert (null, solange nicht für alle Aufgaben Punkte vorliegen).
+ */
+export interface ClassScoreCell {
+  /** Schema-Wert der Note; null, wenn keine Note vergeben wurde. */
+  value: number | null;
+  note: string | null;
+  sum_points: number | null;
+  percent: number | null;
+}
+
+/** Eine Leistungs-Spalte der Klassen-Score-Matrix (Kopfzeile: Datum, Art, Gewichtung). */
+export interface ClassScoreExamColumn {
+  exam_id: number;
+  date: string;
+  kind: string;
+  title: string | null;
+  weighting: number;
+  input_mode: InputMode;
+  max_points: number | null;
+  /** Nenner für die Punkte-Anzeige: max_points, hilfsweise Summe der Aufgaben-Maxima. */
+  points_denominator: number | null;
+  /** Prozentuale Wirkung der Gewichtung im Fach der Klasse (Anteil 0..=1), null wenn nicht berechenbar. */
+  weight_percent: number | null;
+}
+
+/** Eine Einzelnote in der Detailsektion der Klassen-Score-Seite (inkl. Schülername). */
+export interface ClassScoreIndividualGrade extends IndividualGrade {
+  first_name: string;
+  last_name: string;
+  /** Prozentuale Wirkung der Gewichtung in der Klasse (Anteil 0..=1), null wenn nicht berechenbar. */
+  weight_percent: number | null;
+}
+
+/** Ein Schüler der Klassen-Score-Seite mit voraussichtlicher Endnote. */
+export interface ClassScoreStudent {
+  student_id: number;
+  first_name: string;
+  last_name: string;
+  /** Allgemeiner Schüler-Kommentar (students.comment); null = keiner. */
+  comment: string | null;
+  /** Gewichteter Schnitt über ALLE Noten des Schülers in der Klasse (identisch zur
+   * Klassen-Übersicht und Schüler-Score-Seite); null ohne Noten. */
+  overall_average: number | null;
+}
+
+/**
+ * EIN read-only Aufruf für die Score-Seite einer Klasse (`/classes/[classId]/score`):
+ * Kopf (Klasse, Fach inkl. Farben, Notenschema), Schüler mit Endnote, Notenmatrix
+ * Schüler x Leistung und Einzelnoten — fach-los (Migration 0010: eine Klasse = ein Fach).
+ */
+export interface ClassScoreOverview {
+  class_id: number;
+  class_name: string;
+  /** Archiv-Flag der Klasse — die Seite ist auch für archivierte Klassen aufrufbar. */
+  archived: boolean;
+  /** Notenschema der Klasse (Bewertungssystem für Anzeige/Farbskala der Werte). */
+  scheme: GradingScheme;
+  /** Fach der Klasse inkl. Fachfarbe; class_color = individuelle Übersteuerung (null = Fachfarbe). */
+  subject_id: number;
+  subject_name: string;
+  subject_color: string;
+  class_color: string | null;
+  /** Schüler der Klasse, sortiert nach Nachname aufsteigend (fest). */
+  students: ClassScoreStudent[];
+  /** Leistungen der Klasse (chronologisch aufsteigend). */
+  columns: ClassScoreExamColumn[];
+  /** `matrix[i][j]` = Zelle des Schülers `students[i]` in Leistung `columns[j]`; null = keine Note. */
+  matrix: (ClassScoreCell | null)[][];
+  /** Einzelnoten der Klasse (chronologisch absteigend). */
+  individual_grades: ClassScoreIndividualGrade[];
+}
+
+/**
+ * Lädt die Score-Seite einer Klasse in EINEM read-only Aufruf: Schüler mit
+ * voraussichtlicher Endnote (bestehende Backend-Berechnung) sowie die Notenmatrix
+ * Schüler x Leistung inkl. Einzelnoten — ohne Fach-Sektionen (eine Klasse = ein Fach).
+ */
+export function classScoreOverview(classId: number): Promise<ClassScoreOverview> {
+  return call<ClassScoreOverview>("class_score_overview", { classId });
+}
+
+// ---------- Score-Export (HTML-Datei, Plan B des PDF-Exports) ----------
+
+/** Ergebnis von export_score_html: der tatsächlich geschriebene Pfad (ggf. um `.html` ergänzt). */
+export interface ScoreHtmlExportResult {
+  path: string;
+}
+
+/** Export-Variante: "class" = Klassen-Score (id = Klassen-ID), "student" = Schüler-Score (id = Schüler-ID). */
+export type ScoreExportVariant = "class" | "student";
+
+/**
+ * Exportiert eine Score-Seite als eigenständige HTML-Datei (Inline-CSS, UTF-8, Print-Look)
+ * an `targetPath`. Daten kommen aus denselben read-only Commands der Score-Seiten
+ * (`class_score_overview` / `student_score_overview`), keine neuen Queries.
+ * `showComments` / `colorGrades` / `stichtag` spiegeln den Zustand der exportierten Ansicht
+ * (Kommentar-Toggle, Farb-Einstellung, Stichtag als ISO JJJJ-MM-TT wie auf der Seite).
+ * Das Frontend öffnet die Datei danach über tauri-plugin-opener im Standard-Browser.
+ */
+export function exportScoreHtml(
+  targetPath: string,
+  variant: ScoreExportVariant,
+  id: number,
+  showComments: boolean,
+  colorGrades: boolean,
+  stichtag: string,
+): Promise<ScoreHtmlExportResult> {
+  return call<ScoreHtmlExportResult>("export_score_html", {
+    targetPath,
+    variant,
+    id,
+    showComments,
+    colorGrades,
+    stichtag,
+  });
 }
 
 // ---------- Dashboard (read-only) ----------
@@ -649,12 +873,16 @@ export interface DashboardIncompleteExam {
   total: number;
 }
 
-/** Eine Klasse des Dashboards: Schülerzahl und gewichteter Klassenschnitt. */
+/** Eine Klasse des Dashboards: Fach inkl. Farben, Schülerzahl und gewichteter Klassenschnitt. */
 export interface DashboardClass {
   class_id: number;
   name: string;
   /** Notenschema der Klasse (Bewertungssystem für die Anzeige des Schnitts). */
   grading_scheme_id: number;
+  /** Fach der Klasse (classes.subject_id, Migration 0010). */
+  subject_id: number;
+  /** Individuelle Farbübersteuerung der Klasse (null = Fachfarbe des Fachs). */
+  color: string | null;
   student_count: number;
   /** Gewichteter Klassenschnitt (KA + Einzelnoten), null wenn keine Noten vorliegen. */
   class_average: number | null;
@@ -721,6 +949,104 @@ export interface DbStats {
 /** EIN read-only Aufruf für die Nerd-Statistics: Pfad/Größe der DB, Zeilen je Tabelle, Migrationsstand. */
 export function dbStats(): Promise<DbStats> {
   return call<DbStats>("db_stats");
+}
+
+// ---------- Backup & Export / Danger Zone (Config-Bereich „Daten“) ----------
+
+/** Ergebnis von create_backup: der absolute Pfad der erstellten Backup-Datei. */
+export interface BackupResult {
+  path: string;
+}
+
+/**
+ * Ergebnis von restore_backup. `safety_backup_path` ist das zwingend vor dem Restore
+ * automatisch angelegte Sicherheits-Backup der Live-DB im App-Data-Verzeichnis;
+ * `backup_user_version`/`user_version` zeigen, ob Migrationen nachgezogen wurden
+ * (ältere Backup-DB: backup_user_version < user_version).
+ */
+export interface RestoreResult {
+  source_path: string;
+  safety_backup_path: string;
+  backup_user_version: number;
+  user_version: number;
+}
+
+/** Ergebnis von export_csv: Zielverzeichnis und die geschriebenen Dateien (eine je Tabelle). */
+export interface CsvExportResult {
+  dir: string;
+  files: string[];
+}
+
+/** Einheit, die in der Danger Zone gezielt gelöscht werden kann. */
+export type DeletionKind = "class" | "subject" | "grading_scheme";
+
+/**
+ * Vorschau/Zusammenfassung einer gezielten Löschung (Zahlen aus der DB) — wird vor dem
+ * Bestätigungsdialog ans UI geliefert und nach erfolgreichem Löschen als Ergebnis zurückgegeben.
+ * `confirm_text` ist der Text, den der Nutzer zur Bestätigung tippen muss (Name der Einheit).
+ */
+export interface DeletionPreview {
+  kind: DeletionKind;
+  id: number;
+  label: string;
+  confirm_text: string;
+  students: number;
+  exams: number;
+  grades: number;
+  exam_tasks: number;
+  task_points: number;
+  /** Nur bei grading_scheme: Anzahl der Klassen, die das Schema verwenden. */
+  in_use_classes: number;
+  /** true, wenn die Löschung blockiert ist (z. B. Notenschema in Benutzung). */
+  blocked: boolean;
+  block_reason: string | null;
+}
+
+/**
+ * Sichert die Live-DB per SQLite-Backup-API an `targetPath` (vom Nutzer per Datei-Dialog
+ * gewählt; Default-Name mit Zeitstempel, z. B. classmate-backup-2026-11-29.sqlite).
+ */
+export function createBackup(targetPath: string): Promise<BackupResult> {
+  return call<BackupResult>("create_backup", { targetPath });
+}
+
+/**
+ * Stellt die DB aus `sourcePath` wieder her. Validiert die Datei als ClassMate-DB, legt
+ * zwingend ein Sicherheits-Backup der aktuellen DB im App-Data-Dir an (Pfad im Ergebnis),
+ * ersetzt die aktive DB, zieht fehlende Migrationen nach. Das Frontend lädt danach die App neu.
+ */
+export function restoreBackup(sourcePath: string): Promise<RestoreResult> {
+  return call<RestoreResult>("restore_backup", { sourcePath });
+}
+
+/**
+ * Exportiert eine CSV-Datei je Tabelle (UTF-8 mit BOM, `;`-Trennzeichen für de-DE Excel)
+ * in `targetDir`. Read-only.
+ */
+export function exportCsv(targetDir: string): Promise<CsvExportResult> {
+  return call<CsvExportResult>("export_csv", { targetDir });
+}
+
+/**
+ * Danger Zone: löscht ALLE Daten und spielt alle Migrationen von null ab (frisches Schema).
+ * Das Frontend lädt danach die App neu.
+ */
+export function resetDatabase(): Promise<void> {
+  return call<void>("reset_database");
+}
+
+/** Vorschau einer gezielten Löschung: betroffene Zahlen + Blockade-Status (für den Bestätigungsdialog). */
+export function deletionPreview(kind: DeletionKind, id: number): Promise<DeletionPreview> {
+  return call<DeletionPreview>("deletion_preview", { kind, id });
+}
+
+/**
+ * Gezielte Löschung einer Einheit (transaktional, alles oder nichts; Kaskaden über die
+ * FKs/explizite Child-DELETEs). Liefert die tatsächlich betroffenen Zahlen zurück.
+ * Vorher muss ein Backup angelegt worden sein (UI-Flow: Datei-Dialog → createBackup).
+ */
+export function deleteEntity(kind: DeletionKind, id: number): Promise<DeletionPreview> {
+  return call<DeletionPreview>("delete_entity", { kind, id });
 }
 
 // ---------- App-Info (read-only) ----------

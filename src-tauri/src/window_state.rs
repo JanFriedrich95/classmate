@@ -13,7 +13,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
 
@@ -137,7 +137,10 @@ pub fn restore(window: &WebviewWindow, conn: &Connection) {
     if !rect_fits_in_monitors(geom.x, geom.y, geom.width, geom.height, &monitors) {
         log::info!(
             "Gespeicherte Fenstergeometrie ({}x{} bei {},{}) passt nicht in die aktuellen Screens — Default aus tauri.conf.json wird verwendet.",
-            geom.width, geom.height, geom.x, geom.y
+            geom.width,
+            geom.height,
+            geom.x,
+            geom.y
         );
         return;
     }
@@ -152,17 +155,41 @@ pub fn restore(window: &WebviewWindow, conn: &Connection) {
     }
 }
 
-/// Throttle-Zustand für das Persistieren während Resize/Move (Zeitpunkt des letzten
-/// erfolgreichen DB-Schreibzugriffs). Wird als eigener State verwaltet.
-pub struct PersistThrottle(pub Mutex<Option<Instant>>);
+/// Throttle-/Cache-Zustand für das Persistieren. Wird als eigener State verwaltet.
+pub struct PersistThrottle(pub Mutex<PersistState>);
+
+/// Letzter DB-Schreibzeitpunkt (Throttle) und zuletzt gemeldete Geometrie (Cache für
+/// das Flushen beim Schließen — siehe `register_persistence`).
+#[derive(Default)]
+pub struct PersistState {
+    pub last_write: Option<Instant>,
+    pub last_geom: Option<WindowGeometry>,
+}
 
 /// Registriert den Window-Event-Handler: persistiert die aktuelle Geometrie gedrosselt
-/// bei Resize/Move und endgültig beim Schließen (`CloseRequested`).
+/// bei Resize/Move und flusht beim Schließen (`CloseRequested`) die zuletzt gecachte
+/// Geometrie in die DB.
+///
+/// Wichtig: Im `CloseRequested`-Arm dürfen KEINE Window-Getter (`is_maximized`,
+/// `outer_position`, `outer_size`) aufgerufen werden. Auf Windows dispatcht tao
+/// Window-Events inline aus `wnd_proc` heraus; die Getter laufen als synchrone
+/// Request/Reply über `tauri-runtime-wry` zurück in den Event-Loop und locken dabei
+/// u. a. taos nicht-reentrantes `window_state`-Mutex — hält der Aufrufer es gerade,
+/// deadlockt der Main-Thread mitten im Schließen, das Fenster wird nie zerstört und
+/// der Prozess erreicht nie `ExitRequested`/`process::exit` (Windows: Fenster lässt
+/// sich nicht schließen). Daher wird beim Schließen nur der Cache geschrieben.
 pub fn register_persistence(window: &WebviewWindow) {
+    // Ausgangsgeometrie einmalig cachen (hier im setup, nicht im Event-Handler).
+    if let Some(geom) = current_geometry(window) {
+        let throttle = window.app_handle().state::<PersistThrottle>();
+        if let Ok(mut state) = throttle.0.lock() {
+            state.last_geom = Some(geom);
+        }
+    }
     let w = window.clone();
     window.on_window_event(move |event| match event {
-        WindowEvent::Resized(_) | WindowEvent::Moved(_) => persist(&w, false),
-        WindowEvent::CloseRequested { .. } => persist(&w, true),
+        WindowEvent::Resized(_) | WindowEvent::Moved(_) => persist(&w),
+        WindowEvent::CloseRequested { .. } => flush_cached(&w),
         _ => {}
     });
 }
@@ -181,9 +208,10 @@ fn current_geometry(window: &WebviewWindow) -> Option<WindowGeometry> {
     })
 }
 
-/// Schreibt die aktuelle Geometrie in die DB. `force = true` umgeht den Throttle
-/// (z. B. beim Schließen, damit der letzte Stand sicher gespeichert ist).
-fn persist(window: &WebviewWindow, force: bool) {
+/// Schreibt die aktuelle Geometrie in die DB, sofern der Throttle es zulässt. Der
+/// Cache (`last_geom`) wird immer aktualisiert, auch wenn der Schreibzugriff
+/// gedrosselt wird.
+fn persist(window: &WebviewWindow) {
     let Some(geom) = current_geometry(window) else {
         return;
     };
@@ -193,16 +221,43 @@ fn persist(window: &WebviewWindow, force: bool) {
         return;
     };
     let throttle = app.state::<PersistThrottle>();
-    let mut last = match throttle.0.lock() {
+    let mut st = match throttle.0.lock() {
         Ok(l) => l,
         Err(_) => return,
     };
+    st.last_geom = Some(geom);
     let now = Instant::now();
-    if !force && last.is_some_and(|l| now.duration_since(l) < PERSIST_THROTTLE) {
+    if st
+        .last_write
+        .is_some_and(|l| now.duration_since(l) < PERSIST_THROTTLE)
+    {
         return;
     }
     match save(&conn, &geom) {
-        Ok(()) => *last = Some(now),
+        Ok(()) => st.last_write = Some(now),
+        Err(e) => log::warn!("Fenstergeometrie konnte nicht gespeichert werden: {e}"),
+    }
+}
+
+/// Flusht die zuletzt gecachte Geometrie in die DB (ungedrosselt) — ohne das Fenster
+/// abzufragen. Aufruf nur aus `CloseRequested`: Dort ist die Geometrie seit dem
+/// letzten Resize/Move nicht mehr änderbar, der Cache also exakt.
+fn flush_cached(window: &WebviewWindow) {
+    let app = window.app_handle();
+    let state = app.state::<AppState>();
+    let Ok(conn) = state.db.lock() else {
+        return;
+    };
+    let throttle = app.state::<PersistThrottle>();
+    let mut st = match throttle.0.lock() {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    let Some(geom) = st.last_geom else {
+        return;
+    };
+    match save(&conn, &geom) {
+        Ok(()) => st.last_write = Some(Instant::now()),
         Err(e) => log::warn!("Fenstergeometrie konnte nicht gespeichert werden: {e}"),
     }
 }
@@ -215,7 +270,12 @@ mod tests {
     use crate::migrations::migrations;
 
     fn monitor(x: i32, y: i32, width: u32, height: u32) -> MonitorRect {
-        MonitorRect { x, y, width, height }
+        MonitorRect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     #[test]
@@ -264,7 +324,10 @@ mod tests {
         save(&conn, &geom).unwrap();
         assert_eq!(load(&conn).unwrap(), Some(geom));
         // UPSERT: erneutes Speichern überschreibt
-        let geom2 = WindowGeometry { maximized: true, ..geom };
+        let geom2 = WindowGeometry {
+            maximized: true,
+            ..geom
+        };
         save(&conn, &geom2).unwrap();
         assert_eq!(load(&conn).unwrap(), Some(geom2));
     }

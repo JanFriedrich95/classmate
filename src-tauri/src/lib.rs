@@ -11,13 +11,17 @@ use tauri::Manager;
 
 use commands::{
     add_class, add_exam, add_exam_task, add_grading_scheme, add_individual_grade, add_student,
-    add_students_bulk, add_subject, class_overview, class_scheme_impact, dashboard_summary,
-    db_stats, delete_class, delete_exam, delete_exam_task, delete_grading_scheme,
-    delete_individual_grade, delete_student, delete_subject, exam_point_overview, list_classes,
+    add_students_bulk, add_subject, class_overview, class_scheme_impact, class_score_overview,
+    create_backup, dashboard_summary, db_stats, delete_class, delete_entity, delete_exam,
+    delete_exam_task, delete_grading_scheme, delete_individual_grade, delete_student,
+    delete_subject, deletion_preview, exam_point_overview, export_csv, export_score_html,
+    list_classes,
     list_exam_overview, list_exam_tasks, list_exams, list_grading_schemes, list_individual_grades,
-    list_student_averages, list_students, list_subjects, promote_class, set_class_archived,
-    set_grade, set_task_points, student_score_overview, update_class, update_exam, update_exam_task,
-    update_grading_scheme, update_individual_grade, update_student, update_subject, weight_percent,
+    list_student_averages, list_students, list_subjects, promote_class, reset_database,
+    restore_backup, set_class_archived, set_grade, set_grade_note, set_task_points,
+    student_score_overview, update_class, update_class_color, update_exam, update_exam_task,
+    update_grading_scheme, update_individual_grade, update_student, update_student_comment,
+    update_subject, weight_percent,
 };
 use state::AppState;
 
@@ -27,10 +31,14 @@ const DB_FILE_NAME: &str = "classmate.db";
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        // Datei-Dialoge (Backup speichern/öffnen, CSV-Zielverzeichnis) — Permissions
+        // über "dialog:default" in capabilities/default.json (enthält allow-open/allow-save).
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             list_classes,
             add_class,
             update_class,
+            update_class_color,
             delete_class,
             set_class_archived,
             promote_class,
@@ -38,8 +46,10 @@ pub fn run() {
             add_student,
             add_students_bulk,
             update_student,
+            update_student_comment,
             delete_student,
             class_overview,
+            class_score_overview,
             list_subjects,
             add_subject,
             update_subject,
@@ -49,6 +59,7 @@ pub fn run() {
             update_exam,
             delete_exam,
             set_grade,
+            set_grade_note,
             list_exam_overview,
             list_student_averages,
             add_individual_grade,
@@ -70,17 +81,62 @@ pub fn run() {
             update_grading_scheme,
             delete_grading_scheme,
             class_scheme_impact,
+            create_backup,
+            restore_backup,
+            export_csv,
+            export_score_html,
+            reset_database,
+            deletion_preview,
+            delete_entity,
         ])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&app_data_dir)?;
             let db_path = app_data_dir.join(DB_FILE_NAME);
             let mut conn = Connection::open(&db_path)?;
+            // rusqlite aktiviert PRAGMA foreign_keys automatisch — für Migrationen
+            // muss es AUS sein (Table-Rebuild in 0010, sonst ON DELETE CASCADE).
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
             migrations::migrations().to_latest(&mut conn)?;
             let user_version: i64 =
                 conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
             log::info!("Schema-Migrationen angewendet, PRAGMA user_version = {user_version}");
+            // Migration 0010 (Fach auf Klassenebene): Klassen, deren Leistungen vor der
+            // Migration MEHREREN Fächern zugeordnet waren, übernehmen das häufigste Fach —
+            // Warnung ins Log, damit im Log prüfbar ist, ob eine Klasse geteilt werden muss.
+            if user_version >= 10 {
+                let mut stmt = conn.prepare(
+                    "SELECT c.id, c.name, COUNT(DISTINCT e.subject_id) AS n,
+                            (SELECT GROUP_CONCAT(DISTINCT e2.subject_id)
+                             FROM exams e2 WHERE e2.class_id = c.id) AS faecher
+                     FROM classes c
+                     JOIN exams e ON e.class_id = c.id
+                     GROUP BY c.id
+                     HAVING n > 1",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id, name, n, faecher) = row?;
+                    log::warn!(
+                        "Migration 0010: Klasse „{name}“ (ID {id}) hatte Leistungen in {n} Fächern \
+                         (subject_id: {faecher}) und übernimmt das häufigste Fach — bitte prüfen, ob \
+                         die Klasse geteilt werden muss."
+                    );
+                }
+            }
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            // PersistThrottle zuerst managen: register_persistence liest den State
+            // bereits beim Registrieren (Cache der Ausgangsgeometrie).
+            app.manage(window_state::PersistThrottle(Mutex::new(
+                window_state::PersistState::default(),
+            )));
             // Fenstergeometrie wiederherstellen (nur wenn sie in die aktuellen Screens
             // passt) und Persistenz beim Schließen registrieren. Config-Fenster existieren
             // zu diesem Zeitpunkt bereits (Tauri erstellt sie vor dem setup-Hook).
@@ -88,7 +144,6 @@ pub fn run() {
                 window_state::restore(&window, &conn);
                 window_state::register_persistence(&window);
             }
-            app.manage(window_state::PersistThrottle(Mutex::new(None)));
             app.manage(AppState {
                 db: Mutex::new(conn),
                 db_path,
