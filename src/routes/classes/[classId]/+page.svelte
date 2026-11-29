@@ -1,0 +1,1842 @@
+<script lang="ts">
+  import { goto } from "$app/navigation";
+  import { page } from "$app/state";
+  import {
+    addIndividualGrade,
+    addStudent,
+    addStudentsBulk,
+    classOverview,
+    deleteIndividualGrade,
+    deleteStudent,
+    errorMessage,
+    listGradingSchemes,
+    listIndividualGrades,
+    listStudents,
+    setGrade,
+    setGradeNote,
+    updateIndividualGrade,
+    updateStudent,
+    updateStudentComment,
+    weightPercent,
+    type ClassOverview,
+    type ClassOverviewCell,
+    type ClassOverviewColumn,
+    type ClassOverviewRow,
+    type GradeType,
+    type GradingScheme,
+    type IndividualGrade,
+    type Student,
+  } from "$lib/ipc";
+  import { classesState } from "$lib/classes-state.svelte.js";
+  import {
+    compareBestFirst,
+    formatNumDe,
+    formatSchemeValue,
+    parseSchemeValueInput,
+    schemeScaleLabel,
+    schemeValueError,
+  } from "$lib/grading-model.js";
+  import { scoreColorClass } from "$lib/score-color.js";
+  import { appSettings } from "$lib/app-settings.svelte.js";
+  import { formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import WeightingInfo from "$lib/components/weighting-info.svelte";
+  import { cn } from "$lib/utils.js";
+  import { Button } from "$lib/components/ui/button/index.js";
+  import { Input } from "$lib/components/ui/input/index.js";
+  import { Textarea } from "$lib/components/ui/textarea/index.js";
+  import { Label } from "$lib/components/ui/label/index.js";
+  import { Switch } from "$lib/components/ui/switch/index.js";
+  import * as Card from "$lib/components/ui/card/index.js";
+  import * as Dialog from "$lib/components/ui/dialog/index.js";
+  import * as Select from "$lib/components/ui/select/index.js";
+  import * as Popover from "$lib/components/ui/popover/index.js";
+  import * as Tooltip from "$lib/components/ui/tooltip/index.js";
+  import {
+    Table,
+    TableBody,
+    TableCell,
+    TableHead,
+    TableHeader,
+    TableRow,
+  } from "$lib/components/ui/table/index.js";
+  import PlusIcon from "@lucide/svelte/icons/plus";
+  import ListPlusIcon from "@lucide/svelte/icons/list-plus";
+  import Trash2Icon from "@lucide/svelte/icons/trash-2";
+  import PencilIcon from "@lucide/svelte/icons/pencil";
+  import CheckIcon from "@lucide/svelte/icons/check";
+  import XIcon from "@lucide/svelte/icons/x";
+  import ArrowUpIcon from "@lucide/svelte/icons/arrow-up";
+  import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
+  import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
+  import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
+  import ClipboardListIcon from "@lucide/svelte/icons/clipboard-list";
+  import NotebookPenIcon from "@lucide/svelte/icons/notebook-pen";
+  import MessageSquareIcon from "@lucide/svelte/icons/message-square";
+  import StickyNoteIcon from "@lucide/svelte/icons/sticky-note";
+
+  type View = "students" | "overview";
+
+  const viewTabs: { id: View; label: string }[] = [
+    { id: "students", label: "Schüler" },
+    { id: "overview", label: "Übersicht" },
+  ];
+
+  /** Ziel eines Schüler-Kommentars — Schülerliste (Student) und Raster-Zeile (ClassOverviewRow) teilen diese Struktur. */
+  interface CommentTarget {
+    id: number;
+    first_name: string;
+    last_name: string;
+    comment: string | null;
+  }
+
+  let students = $state<Student[]>([]);
+  let schemes = $state<GradingScheme[]>([]);
+  let overview = $state<ClassOverview | null>(null);
+
+  /** Klassen-ID aus der Route /classes/[classId]; null bei ungültiger ID. */
+  const selectedClassId = $derived(Number(page.params.classId) || null);
+  let view = $state<View>("students");
+
+  let error = $state<string | null>(null);
+  // Pro Bereich ein eigener Fehler-State, damit die Meldung inline am betroffenen Formular steht.
+  let studentError = $state<string | null>(null);
+  // Noteneingabe direkt im Raster (input_mode 'direct', Migration 0008): Eingabepuffer je
+  // Zelle, Schlüssel `${student_id}:${exam_id}`; leer = keine Note. Speichern per onBlur.
+  let gradeDrafts = $state<Record<string, string>>({});
+  let cellError = $state<string | null>(null);
+
+  // ---------- Kommentare (Migration 0009) ----------
+
+  // Schüler-Kommentar: Popover je Schüler (Schlüssel student_id), Entwurf + Offen-Zustand.
+  let commentOpen = $state<Record<number, boolean>>({});
+  let commentDrafts = $state<Record<number, string>>({});
+  let commentSaving = $state<number | null>(null);
+  let commentError = $state<string | null>(null);
+  // Noten-Kommentar im Raster: Popover je Zelle (Schlüssel `${student_id}:${exam_id}`).
+  let noteOpen = $state<Record<string, boolean>>({});
+  let noteDrafts = $state<Record<string, string>>({});
+  let noteSaving = $state<string | null>(null);
+  let noteError = $state<string | null>(null);
+  // Fehler der Lösch-Dialoge (Klasse/Schüler).
+  let dialogError = $state<string | null>(null);
+
+  let newStudentFirstName = $state("");
+  let newStudentLastName = $state("");
+
+  // Element-Ref des Vorname-Felds (bind:ref auf der Input-Komponente, die intern
+  // bind:this am nativen <input> nutzt): Nach dem Anlegen Fokus zurücksetzen.
+  let firstNameInput = $state<HTMLInputElement | null>(null);
+
+  // Inline-Umbenennen eines Schülers.
+  let editingStudentId = $state<number | null>(null);
+  let editFirstName = $state("");
+  let editLastName = $state("");
+
+  // Lösch-Kandidat für den Bestätigungsdialog.
+  let studentToDelete = $state<Student | null>(null);
+
+  // Bulk-Import über Modal ("Liste einfügen").
+  let bulkOpen = $state(false);
+  let bulkText = $state("");
+  let bulkSeparator = $state("newline");
+  let bulkError = $state<string | null>(null);
+  let bulkImporting = $state(false);
+
+  // ---------- Einzelnoten-Dialog (pro Schüler) ----------
+
+  // Schülerzeile, für die der Dialog geöffnet ist; null = Dialog zu.
+  let gradesStudent = $state<ClassOverviewRow | null>(null);
+  let gradesOpen = $state(false);
+  let individualGrades = $state<IndividualGrade[]>([]);
+  let gradesListError = $state<string | null>(null);
+
+  // Erfassungsformular (Fach ergibt sich aus der Klasse, Migration 0010).
+  let formValue = $state("");
+  let formWeighting = $state<number | null>(1);
+  let formGradeType = $state<GradeType>("muendlich");
+  let formDate = $state(todayIso());
+  let formNote = $state("");
+  let formError = $state<string | null>(null);
+  let formSaving = $state(false);
+  // ID der Einzelnote, die gerade gelöscht wird (deaktiviert deren Icon).
+  let deletingGradeId = $state<number | null>(null);
+  // Edit-Flow: ID der Einzelnote, die gerade im Formular bearbeitet wird (null = neu anlegen).
+  let editingGradeId = $state<number | null>(null);
+  // Bisherige Gewichtung der bearbeiteten Einzelnote (replaceWeight für die Prozentanzeige).
+  let editingGradeWeight = $state<number | null>(null);
+  // Live aufgelöste Prozentwirkung der Gewichtung im Formular (debounced via Backend).
+  let gradePercent = $state<number | null>(null);
+  // Prozentwirkung je Zeile der Einzelnoten-Liste, Schlüssel grade.id.
+  let gradePercents = $state<Record<number, number | null>>({});
+  let percentTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const gradeTypeOptions: { value: GradeType; label: string }[] = [
+    { value: "muendlich", label: "Mündlich" },
+    { value: "heft", label: "Heft" },
+    { value: "sonstige", label: "Sonstige" },
+  ];
+
+  function gradeTypeLabel(type: GradeType): string {
+    return gradeTypeOptions.find((o) => o.value === type)?.label ?? type;
+  }
+
+  /** Heutiges Datum als ISO-String (JJJJ-MM-TT) in lokaler Zeit. */
+  function todayIso(): string {
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+
+  /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
+  function formatDate(iso: string): string {
+    const [year, month, day] = iso.split("-");
+    return `${day}.${month}.${year}`;
+  }
+
+  /**
+   * Parst die Noten-Eingabe (deutsches Komma erlaubt) — gespiegelt zu valid_grade_value
+   * im Backend: gültige Zahl auf der Skala des Notenschemas der Klasse (Wertebereich +
+   * Schritt-Raster, z. B. 1–6 in 0,25-Schritten oder 15–0 in ganzen Punkten).
+   * Liefert null bei ungültiger Eingabe.
+   */
+  function parseGradeInput(raw: string): number | null {
+    const scheme = selectedScheme;
+    if (!scheme) return null;
+    return parseSchemeValueInput(raw, scheme);
+  }
+
+  // Mapping zwischen number|null-IDs und den string-Werten der Selects (UI-Grenze).
+  function idToValue(id: number | null): string {
+    return id === null ? "" : String(id);
+  }
+
+  function valueToId(value: string): number | null {
+    return value === "" ? null : Number(value);
+  }
+
+  const separatorOptions = [
+    { value: "newline", label: "Zeilen" },
+    { value: "comma", label: "Komma" },
+  ];
+
+  /** Ein geparster Eintrag der eingefügten Liste; `valid=false` bei fehlerhafter Zeile. */
+  interface ParsedStudent {
+    firstName: string;
+    lastName: string;
+    line: string;
+    valid: boolean;
+  }
+
+  /**
+   * Zerlegt den Text in Einheiten (Zeilen bzw. bei "Komma" zusätzlich kommagetrennt),
+   * trimmt sie und ignoriert Leerzeilen. Jede Einheit wird am ersten Leerzeichen in
+   * Vorname/Nachname geteilt (Rest = Nachname, damit mehrteilige Nachnamen funktionieren).
+   * Einheiten ohne Leerzeichen sind fehlerhaft (`valid=false`) und werden nicht angelegt.
+   */
+  function parseStudentList(text: string, separator: string): ParsedStudent[] {
+    const units =
+      separator === "comma" ? text.split("\n").flatMap((line) => line.split(",")) : text.split("\n");
+    const parsed: ParsedStudent[] = [];
+    for (const raw of units) {
+      const line = raw.trim();
+      if (!line) continue;
+      const splitAt = line.search(/\s/);
+      if (splitAt <= 0) {
+        parsed.push({ firstName: "", lastName: "", line, valid: false });
+      } else {
+        parsed.push({
+          firstName: line.slice(0, splitAt),
+          lastName: line.slice(splitAt).trim(),
+          line,
+          valid: true,
+        });
+      }
+    }
+    return parsed;
+  }
+
+  const parsedStudents = $derived(parseStudentList(bulkText, bulkSeparator));
+  const validStudents = $derived(parsedStudents.filter((s) => s.valid));
+  const invalidCount = $derived(parsedStudents.length - validStudents.length);
+
+  /** Die Klasse dieser Route (aktiv oder archiviert — das Archiv ist voll einsehbar). */
+  const selectedClass = $derived(classesState.all.find((c) => c.id === selectedClassId) ?? null);
+
+  /** Fach der Klasse (Migration 0010: eine Klasse = ein Fach) inkl. Farbe. */
+  const classSubject = $derived(
+    selectedClass ? classesState.subjectById(selectedClass.subject_id) ?? null : null,
+  );
+  /** Effektive Klassenfarbe (Override ?? Fachfarbe) — einzige Auflösungsstelle via Utility. */
+  const classColor = $derived(selectedClass ? classesState.colorOf(selectedClass) : "#6b7280");
+
+  /** Ist die gewählte Klasse archiviert? (Steuert das Archiv-Badge im Kopfbereich.) */
+  const selectedIsArchived = $derived(selectedClass?.archived ?? false);
+
+  /** Notenschema der gewählten Klasse (Bewertungssystem für Anzeige, Validierung, Sortierung). */
+  const selectedScheme = $derived(
+    schemes.find((s) => s.id === (overview?.grading_scheme_id ?? selectedClass?.grading_scheme_id)) ?? null,
+  );
+
+  // ---------- Übersicht-Tab: Statistik, Sortierung, Filter (nur client-seitig) ----------
+
+  type SortKey = "name" | "average" | "missing";
+  type SortDir = "asc" | "desc";
+
+  // `sort = null` ist der Default-Zustand: Nachname aufsteigend.
+  let sort = $state<{ key: SortKey; dir: SortDir } | null>(null);
+  let overviewQuery = $state("");
+  let onlyMissing = $state(false);
+
+  /** Schülerzeile angereichert um abgeleitete Werte (Kopie, die geladenen Daten bleiben unverändert). */
+  interface OverviewRowView extends ClassOverviewRow {
+    missing: number;
+  }
+
+  function compareNames(a: ClassOverviewRow, b: ClassOverviewRow): number {
+    return (
+      a.last_name.localeCompare(b.last_name, "de", { sensitivity: "base" }) ||
+      a.first_name.localeCompare(b.first_name, "de", { sensitivity: "base" })
+    );
+  }
+
+  // Pro Schüler: Anzahl fehlender Noten. Der gewichtete Schnitt (`average`) und der
+  // Klassenschnitt (`class_average`) werden im Rust-Backend berechnet (KA-Noten mit
+  // exams.weighting, Einzelnoten mit grades.weighting — jede Note genau einmal).
+  const overviewRows: OverviewRowView[] = $derived(
+    (overview?.rows ?? []).map((row) => ({
+      ...row,
+      missing: row.values.filter((v) => v === null).length,
+    })),
+  );
+
+  // Kachel-Werte, ebenfalls rein aus den ohnehin geladenen Daten berechnet.
+  const studentCount = $derived(overview?.rows.length ?? 0);
+  const examCount = $derived(overview?.columns.length ?? 0);
+  const classAverage = $derived(overview?.class_average ?? null);
+  const filledCells = $derived(
+    overview ? overview.rows.reduce((acc, row) => acc + row.values.filter((v) => v !== null).length, 0) : 0,
+  );
+  const totalCells = $derived(studentCount * examCount);
+  const completeness = $derived(totalCells > 0 ? (filledCells / totalCells) * 100 : null);
+
+  // Auswahlliste der Kachel „Leistungen“: Offen-Zustand des Popovers.
+  let examsPopoverOpen = $state(false);
+
+  // Leistungen der Klasse chronologisch absteigend (neueste zuerst, bei gleichem Datum höhere ID zuerst).
+  // filter/sort arbeiten auf einer Kopie, die geladenen Daten bleiben unverändert.
+  const examColumnsDesc = $derived(
+    [...(overview?.columns ?? [])].sort(
+      (a, b) => b.date.localeCompare(a.date) || b.exam_id - a.exam_id,
+    ),
+  );
+
+  /** Klick auf einen Listeneintrag: Overlay schließen, dann zur Detailansicht der Leistung navigieren. */
+  async function openExamDetail(column: ClassOverviewColumn) {
+    examsPopoverOpen = false;
+    await goto(`/assessments/${column.exam_id}`);
+  }
+
+  // Effektive Sortierung (Default: Nachname aufsteigend).
+  const activeSort = $derived(sort ?? { key: "name" as SortKey, dir: "asc" as SortDir });
+
+  /**
+   * Dreizustand pro Spalte: asc -> desc -> zurück auf Default (Name asc).
+   * Von Default (Name asc) aus toggelt der Klick auf „Schüler" direkt nach desc;
+   * bei den berechneten Spalten startet der erste Klick bei asc.
+   */
+  function toggleSort(key: SortKey) {
+    const effective = sort ?? { key: "name" as SortKey, dir: "asc" as SortDir };
+    if (effective.key !== key) {
+      sort = { key, dir: "asc" };
+    } else if (effective.dir === "asc") {
+      sort = { key, dir: "desc" };
+    } else {
+      sort = null;
+    }
+  }
+
+  // Gefilterte und sortierte Zeilen fürs Rendern; die geladenen Daten werden nicht verändert.
+  const visibleRows = $derived.by(() => {
+    const query = overviewQuery.trim().toLowerCase();
+    let rows = overviewRows.filter((row) => {
+      if (query) {
+        const haystack = `${row.first_name} ${row.last_name}`.toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+      if (onlyMissing && row.missing === 0) return false;
+      return true;
+    });
+    const { key, dir } = activeSort;
+    const factor = dir === "asc" ? 1 : -1;
+    // Richtungslogik des Schemas: asc = beste zuerst (grade: aufsteigend, points: absteigend).
+    const schemeKind = selectedScheme?.kind ?? "grade";
+    return [...rows].sort((a, b) => {
+      if (key === "name") return factor * compareNames(a, b);
+      if (key === "missing") return factor * (a.missing - b.missing) || compareNames(a, b);
+      // Schnitt: Schüler ohne Noten immer zuletzt, sonst richtungsabhängig nach Schema.
+      const cmp = compareBestFirst(schemeKind, a.average, b.average);
+      return factor * cmp || compareNames(a, b);
+    });
+  });
+
+  // Staleness-Guard: nur die zuletzt gestartete Ladung darf State schreiben.
+  let classDataSeq = 0;
+
+  // Start: Fächer und Notenschemata laden; der Klassenbestand liegt zentral in classesState
+  // (die Sidebar lädt ihn parallel). State wird erst nach dem ersten await geschrieben, daher
+  // läuft der Effekt nur einmal.
+  $effect(() => {
+    void (async () => {
+      try {
+        const [loadedSchemes] = await Promise.all([
+          listGradingSchemes(),
+          classesState.reload(),
+        ]);
+        schemes = loadedSchemes;
+      } catch (e) {
+        error = errorMessage(e);
+      }
+    })();
+  });
+
+  // Abhängige Daten der gewählten Klasse nachladen: Schüler und Notenmatrix.
+  $effect(() => {
+    void reloadClassData(selectedClassId);
+  });
+
+  async function reloadClassData(classId: number | null) {
+    const seq = ++classDataSeq;
+    if (classId === null) {
+      students = [];
+      overview = null;
+      return;
+    }
+    try {
+      const [loadedStudents, loadedOverview] = await Promise.all([
+        listStudents(classId),
+        classOverview(classId),
+      ]);
+      if (seq !== classDataSeq) return;
+      students = loadedStudents;
+      overview = loadedOverview;
+      rebuildGradeDrafts();
+      error = null;
+    } catch (e) {
+      if (seq !== classDataSeq) return;
+      error = errorMessage(e);
+    }
+  }
+
+  /** Baut die Raster-Eingabepuffer für direkte Leistungen (input_mode 'direct') aus den geladenen Werten. */
+  function rebuildGradeDrafts() {
+    const o = overview;
+    const next: Record<string, string> = {};
+    if (o) {
+      for (const row of o.rows) {
+        o.columns.forEach((col, i) => {
+          if (col.input_mode !== "direct") return;
+          const v = row.values[i]?.value ?? null;
+          next[`${row.student_id}:${col.exam_id}`] = v === null ? "" : String(v).replace(".", ",");
+        });
+      }
+    }
+    gradeDrafts = next;
+  }
+
+  /**
+   * Speichert eine direkt erfasste Note (input_mode 'direct') per onBlur über set_grade —
+   * gespiegelt zur Rasterlogik der Punkte-Erfassung: Validierung gegen die Skala des
+   * Klassenschemas (parseSchemeValueInput), leer = keine Änderung, danach Reload der Übersicht
+   * (damit Schüler- und Klassenschnitt die neue Note enthalten).
+   */
+  async function handleGradeBlur(row: ClassOverviewRow, colIndex: number, col: ClassOverviewColumn) {
+    const key = `${row.student_id}:${col.exam_id}`;
+    const raw = (gradeDrafts[key] ?? "").trim();
+    const stored = row.values[colIndex]?.value ?? null;
+    const restore = () => {
+      gradeDrafts[key] = stored === null ? "" : String(stored).replace(".", ",");
+    };
+    if (raw === "") {
+      // Leer = keine Änderung (über das Raster wird nicht gelöscht).
+      restore();
+      return;
+    }
+    const value = parseGradeInput(raw);
+    if (value === null) {
+      cellError = selectedScheme ? schemeValueError(selectedScheme) : "Notenwert ist ungültig.";
+      restore();
+      return;
+    }
+    if (value === stored) {
+      gradeDrafts[key] = formatNumDe(value);
+      cellError = null;
+      return;
+    }
+    try {
+      await setGrade(col.exam_id, row.student_id, value);
+      cellError = null;
+      error = null;
+      // Übersicht neu laden: Werte, Schüler-Schnitt und Klassenschnitt enthalten die neue Note.
+      await reloadClassData(selectedClassId);
+    } catch (e) {
+      cellError = errorMessage(e);
+      restore();
+    }
+  }
+
+  // ---------- Kommentare (Migration 0009) ----------
+
+  /** Öffnet das Kommentar-Popover eines Schülers (Schülerliste und Raster-Zeile). */
+  function openCommentPopover(studentId: number, current: string | null) {
+    commentDrafts[studentId] = current ?? "";
+    commentError = null;
+    commentOpen[studentId] = true;
+  }
+
+  /** Speichert den Schüler-Kommentar (leer = löschen) und lädt die Klassendaten neu. */
+  async function handleSaveComment(studentId: number) {
+    commentSaving = studentId;
+    commentError = null;
+    try {
+      const draft = commentDrafts[studentId] ?? "";
+      await updateStudentComment(studentId, draft.trim() ? draft : null);
+      commentOpen[studentId] = false;
+      await reloadClassData(selectedClassId);
+    } catch (e) {
+      commentError = errorMessage(e);
+    } finally {
+      commentSaving = null;
+    }
+  }
+
+  /** Öffnet das Noten-Kommentar-Popover einer Raster-Zelle. */
+  function openNotePopover(key: string, current: string | null) {
+    noteDrafts[key] = current ?? "";
+    noteError = null;
+    noteOpen[key] = true;
+  }
+
+  /**
+   * Speichert den Kommentar zu einer erfassten Note (leer = löschen) über set_grade_note —
+   * wirkt sich nur auf grades.note aus, Wert/Datum der Note bleiben unberührt (und der
+   * onBlur-Upsert in set_grade ohne note-Parameter wische den Kommentar ohnehin nicht).
+   */
+  async function handleSaveGradeNote(row: ClassOverviewRow, col: ClassOverviewColumn, key: string) {
+    noteSaving = key;
+    noteError = null;
+    try {
+      const draft = noteDrafts[key] ?? "";
+      await setGradeNote(col.exam_id, row.student_id, draft.trim() ? draft : null);
+      noteOpen[key] = false;
+      await reloadClassData(selectedClassId);
+    } catch (e) {
+      noteError = errorMessage(e);
+    } finally {
+      noteSaving = null;
+    }
+  }
+
+  async function handleAddStudent(event: SubmitEvent) {
+    event.preventDefault();
+    const classId = selectedClassId;
+    if (classId === null) {
+      studentError = "Bitte zuerst eine Klasse auswählen.";
+      return;
+    }
+    try {
+      await addStudent(classId, newStudentFirstName, newStudentLastName);
+      // Felder leeren und Fokus zurück auf das Vorname-Feld für die nächste Erfassung.
+      newStudentFirstName = "";
+      newStudentLastName = "";
+      studentError = null;
+      error = null;
+      await reloadClassData(classId);
+      firstNameInput?.focus();
+    } catch (e) {
+      studentError = errorMessage(e);
+    }
+  }
+
+  function openBulkDialog() {
+    bulkError = null;
+    bulkOpen = true;
+  }
+
+  async function handleBulkImport(event: SubmitEvent) {
+    event.preventDefault();
+    const classId = selectedClassId;
+    if (classId === null) {
+      bulkError = "Bitte zuerst eine Klasse auswählen.";
+      return;
+    }
+    if (validStudents.length === 0) {
+      bulkError = "Keine gültigen Schüler in der Liste.";
+      return;
+    }
+    bulkImporting = true;
+    bulkError = null;
+    try {
+      // Nur die gültigen Zeilen werden übernommen; die Command läuft in einer Transaktion.
+      await addStudentsBulk(
+        classId,
+        validStudents.map((s) => ({ firstName: s.firstName, lastName: s.lastName })),
+      );
+      bulkOpen = false;
+      bulkText = "";
+      error = null;
+      await reloadClassData(classId);
+    } catch (e) {
+      bulkError = errorMessage(e);
+    } finally {
+      bulkImporting = false;
+    }
+  }
+
+  function startEditStudent(student: Student) {
+    editingStudentId = student.id;
+    editFirstName = student.first_name;
+    editLastName = student.last_name;
+    studentError = null;
+  }
+
+  function cancelEditStudent() {
+    editingStudentId = null;
+    studentError = null;
+  }
+
+  async function handleSaveStudent(student: Student) {
+    const classId = selectedClassId;
+    if (classId === null) return;
+    if (!editFirstName.trim() || !editLastName.trim()) {
+      studentError = "Vor- und Nachname dürfen nicht leer sein.";
+      return;
+    }
+    try {
+      await updateStudent(student.id, classId, editFirstName, editLastName);
+      editingStudentId = null;
+      studentError = null;
+      error = null;
+      await reloadClassData(classId);
+    } catch (e) {
+      studentError = errorMessage(e);
+    }
+  }
+
+  async function handleDeleteStudent() {
+    const student = studentToDelete;
+    if (!student) return;
+    dialogError = null;
+    try {
+      await deleteStudent(student.id);
+      studentToDelete = null;
+      if (editingStudentId === student.id) editingStudentId = null;
+      error = null;
+      await reloadClassData(selectedClassId);
+    } catch (e) {
+      dialogError = errorMessage(e);
+    }
+  }
+
+  // ---------- Einzelnoten-Dialog ----------
+
+  /** Öffnet den Dialog für einen Schüler und lädt dessen Einzelnoten. */
+  async function openGradesDialog(row: ClassOverviewRow) {
+    gradesStudent = row;
+    gradesOpen = true;
+    individualGrades = [];
+    gradesListError = null;
+    formError = null;
+    editingGradeId = null;
+    editingGradeWeight = null;
+    resetGradeForm();
+    await loadIndividualGrades(row.student_id);
+  }
+
+  function resetGradeForm() {
+    formValue = "";
+    formWeighting = 1;
+    formGradeType = "muendlich";
+    formDate = todayIso();
+    formNote = "";
+    gradePercent = null;
+    scheduleGradePercent();
+  }
+
+  /**
+   * Ruft die aufgelöste Prozentwirkung der Gewichtung im Formular debounced ab
+   * (Backend-Command weight_percent; replaceWeight im Edit-Flow, damit die bisherige
+   * Gewichtung ersetzt statt doppelt gezählt wird).
+   */
+  function scheduleGradePercent() {
+    const classId = selectedClassId;
+    const student = gradesStudent;
+    const w = formWeighting;
+    clearTimeout(percentTimer);
+    if (
+      classId === null ||
+      !student ||
+      w === null ||
+      !Number.isFinite(w) ||
+      w <= 0
+    ) {
+      gradePercent = null;
+      return;
+    }
+    percentTimer = setTimeout(() => {
+      void (async () => {
+        try {
+          gradePercent = await weightPercent(classId, w, student.student_id, editingGradeWeight);
+        } catch {
+          gradePercent = null;
+        }
+      })();
+    }, 200);
+  }
+
+  async function loadIndividualGrades(studentId: number) {
+    try {
+      individualGrades = await listIndividualGrades(studentId);
+      gradesListError = null;
+      // Prozentwirkung je Zeile (pro Schüler, bestehende Gewichtung ersetzt sich selbst).
+      const classId = selectedClassId;
+      if (classId !== null) {
+        const entries = await Promise.all(
+          individualGrades.map(
+            async (g) =>
+              [
+                g.id,
+                await weightPercent(classId, g.weighting, studentId, g.weighting).catch(
+                  () => null,
+                ),
+              ] as const,
+          ),
+        );
+        gradePercents = Object.fromEntries(entries);
+      }
+    } catch (e) {
+      gradesListError = errorMessage(e);
+    }
+  }
+
+  /** Lädt eine Einzelnote in das Formular zum nachträglichen Bearbeiten (Gewicht änderbar). */
+  function startEditGrade(grade: IndividualGrade) {
+    editingGradeId = grade.id;
+    editingGradeWeight = grade.weighting;
+    formValue = String(grade.value).replace(".", ",");
+    formWeighting = grade.weighting;
+    formGradeType = grade.grade_type;
+    formDate = grade.date;
+    formNote = grade.note ?? "";
+    formError = null;
+    scheduleGradePercent();
+  }
+
+  function cancelEditGrade() {
+    editingGradeId = null;
+    editingGradeWeight = null;
+    resetGradeForm();
+  }
+
+  /** Validiert das Formular lokal (wie im Backend) und legt die Einzelnote an bzw. speichert die Bearbeitung. */
+  async function handleAddIndividualGrade(event: SubmitEvent) {
+    event.preventDefault();
+    const student = gradesStudent;
+    const classId = selectedClassId;
+    if (!student || classId === null) return;
+    const value = parseGradeInput(formValue);
+    if (value === null) {
+      formError = selectedScheme
+        ? schemeValueError(selectedScheme)
+        : "Notenwert ist ungültig.";
+      return;
+    }
+    const weighting = formWeighting;
+    if (weighting === null || !Number.isFinite(weighting) || weighting <= 0) {
+      formError = "Gewichtung muss eine positive Zahl sein (größer als 0).";
+      return;
+    }
+    if (!formDate) {
+      formError = "Bitte ein Datum angeben.";
+      return;
+    }
+    formSaving = true;
+    formError = null;
+    const payload = {
+      classId,
+      studentId: student.student_id,
+      value,
+      weighting,
+      gradeType: formGradeType,
+      date: formDate,
+      note: formNote.trim() || null,
+    };
+    try {
+      if (editingGradeId !== null) {
+        await updateIndividualGrade({ gradeId: editingGradeId, ...payload });
+      } else {
+        await addIndividualGrade(payload);
+      }
+      // Erfassungsfelder zurücksetzen (Typ bleibt für die nächste Erfassung stehen).
+      editingGradeId = null;
+      editingGradeWeight = null;
+      formValue = "";
+      formNote = "";
+      formWeighting = 1;
+      formDate = todayIso();
+      await loadIndividualGrades(student.student_id);
+      // Übersicht neu laden, damit der Schüler-Schnitt die neue Note enthält.
+      await reloadClassData(classId);
+      error = null;
+    } catch (e) {
+      formError = errorMessage(e);
+    } finally {
+      formSaving = false;
+    }
+  }
+
+  async function handleDeleteIndividualGrade(grade: IndividualGrade) {
+    const student = gradesStudent;
+    if (!student) return;
+    deletingGradeId = grade.id;
+    gradesListError = null;
+    try {
+      await deleteIndividualGrade(grade.id);
+      await loadIndividualGrades(student.student_id);
+      if (selectedClassId !== null) await reloadClassData(selectedClassId);
+      error = null;
+    } catch (e) {
+      gradesListError = errorMessage(e);
+    } finally {
+      deletingGradeId = null;
+    }
+  }
+
+  /** Wert gemäß dem Notenschema der Klasse formatieren (Noten: 1 Nachkommastelle, Punkte: ganz/2 Stellen); „–“ wenn keine vorliegt. */
+  function formatGrade(value: number | null): string {
+    return formatSchemeValue(selectedScheme?.kind ?? "grade", value);
+  }
+
+  /**
+   * Farbklasse für einen Notenwert/Schnitt gemäß dem Schema der Klasse (grün = gut bis rot =
+   * schlecht). null = keine Färbung (fehlende Note oder Toggle in den Einstellungen aus).
+   */
+  function gradeColorClass(value: number | null): string | null {
+    if (!appSettings.colorGrades) return null;
+    return scoreColorClass(value, selectedScheme);
+  }
+
+  /** Prozent als ganze Zahl mit Leerzeichen („43 %“); „–“ wenn nicht berechenbar. */
+  function formatPercent(value: number | null): string {
+    if (value === null) return "–";
+    return `${Math.round(value)} %`;
+  }
+</script>
+
+<svelte:head>
+  <title>ClassMate — {selectedClass?.name ?? "Klasse nicht gefunden"}</title>
+</svelte:head>
+
+<div class="flex flex-col gap-6">
+
+{#if error}
+  <p role="alert" class="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+    {error}
+  </p>
+{/if}
+
+  <!-- Kommentar-Popover (Schüler-Kommentar, Migration 0009): Inhalt für Schülerliste und Raster-Zeile. -->
+  {#snippet commentPopoverContent(target: CommentTarget)}
+    <div class="flex flex-col gap-2">
+      <p class="text-xs font-medium text-muted-foreground">
+        Kommentar — {target.last_name}, {target.first_name}
+      </p>
+      <Textarea
+        bind:value={commentDrafts[target.id]}
+        rows={4}
+        maxlength={2000}
+        placeholder="Kommentar zum Schüler (optional, max. 2000 Zeichen) …"
+        aria-label={`Kommentar von ${target.first_name} ${target.last_name}`}
+        class="min-h-20 text-xs"
+      />
+      <p class="text-right text-[10px] text-muted-foreground tabular-nums">
+        {(commentDrafts[target.id] ?? "").length} / 2000
+      </p>
+      {#if commentError}
+        <p role="alert" class="text-xs text-destructive">{commentError}</p>
+      {/if}
+      <div class="flex justify-end gap-2">
+        <Button type="button" variant="outline" size="sm" onclick={() => (commentOpen[target.id] = false)}>
+          Abbrechen
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          disabled={commentSaving === target.id}
+          onclick={() => void handleSaveComment(target.id)}
+        >
+          {commentSaving === target.id ? "Wird gespeichert …" : "Speichern"}
+        </Button>
+      </div>
+    </div>
+  {/snippet}
+
+  <!-- Noten-Kommentar-Popover (grades.note) für eine Raster-Zelle. -->
+  {#snippet gradeNotePopoverContent(row: ClassOverviewRow, col: ClassOverviewColumn, key: string, cell: ClassOverviewCell)}
+    <div class="flex flex-col gap-2">
+      <p class="text-xs font-medium text-muted-foreground">
+        Kommentar zur Note — {row.last_name}, {row.first_name} · {col.subject_name} {col.kind} · {col.date}
+      </p>
+      <Textarea
+        bind:value={noteDrafts[key]}
+        rows={4}
+        maxlength={500}
+        placeholder="Kommentar zu dieser Note (optional, max. 500 Zeichen) …"
+        aria-label={`Kommentar zur Note von ${row.first_name} ${row.last_name} (${col.subject_name} ${col.kind})`}
+        class="min-h-20 text-xs"
+      />
+      <p class="text-right text-[10px] text-muted-foreground tabular-nums">
+        {(noteDrafts[key] ?? "").length} / 500
+      </p>
+      {#if noteError}
+        <p role="alert" class="text-xs text-destructive">{noteError}</p>
+      {/if}
+      <div class="flex justify-end gap-2">
+        <Button type="button" variant="outline" size="sm" onclick={() => (noteOpen[key] = false)}>
+          Abbrechen
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          disabled={noteSaving === key}
+          onclick={() => void handleSaveGradeNote(row, col, key)}
+        >
+          {noteSaving === key ? "Wird gespeichert …" : "Speichern"}
+        </Button>
+      </div>
+    </div>
+  {/snippet}
+
+  {#if selectedClass}
+    <section class="overflow-hidden rounded-md border bg-background" aria-label={`Klasse ${selectedClass.name}`}>
+      <div class="flex flex-wrap items-center gap-1 border-b px-3 py-2">
+        <h2 class="mr-auto flex items-center gap-1.5 text-sm font-semibold">
+          <span class="size-2.5 shrink-0 rounded-full" style:background-color={classColor} aria-hidden="true"></span>
+          {selectedClass.name}
+          {#if classSubject}
+            <span class="text-muted-foreground">—</span>
+            <span
+              class="rounded-md px-1.5 py-0.5 text-xs font-medium"
+              style:background-color="color-mix(in srgb, {classColor} 12%, transparent)"
+              title={`Fach: ${classSubject.name}`}
+            >
+              {classSubject.name}
+            </span>
+          {/if}
+        </h2>
+        {#if selectedIsArchived}
+          <span
+            class="rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+            title="Diese Klasse ist archiviert: Sie erscheint nicht in den Standard-Ansichten (Dashboard, Dropdowns), ist hier aber voll einsehbar und bearbeitbar."
+          >
+            Archiviert
+          </span>
+        {/if}
+        {#if selectedScheme}
+          <span
+            class="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
+            title={`Notenschema: ${schemeScaleLabel(selectedScheme)}`}
+          >
+            {selectedScheme.name}
+          </span>
+        {/if}
+        <Button
+          variant="ghost"
+          size="sm"
+          href={`/classes/${selectedClassId}/score`}
+          title="Klassenliste (Score): voraussichtliche Endnoten aller Schüler je Fach"
+        >
+          <ClipboardListIcon /> Klassenliste
+        </Button>
+        {#each viewTabs as tab (tab.id)}
+          <Button
+            variant={view === tab.id ? "secondary" : "ghost"}
+            size="sm"
+            aria-pressed={view === tab.id}
+            onclick={() => (view = tab.id)}
+          >
+            {tab.label}
+          </Button>
+        {/each}
+      </div>
+
+      {#if view === "students"}
+        <div class="flex flex-col gap-3 p-3">
+          <form class="flex flex-wrap items-center gap-2" onsubmit={handleAddStudent}>
+            <Input
+              bind:ref={firstNameInput}
+              bind:value={newStudentFirstName}
+              placeholder="Vorname"
+              aria-label="Vorname"
+              required
+              class="h-8 w-40"
+            />
+            <Input
+              bind:value={newStudentLastName}
+              placeholder="Nachname"
+              aria-label="Nachname"
+              required
+              class="h-8 w-40"
+            />
+            <Button type="submit" size="sm" disabled={selectedClassId === null}>
+              <PlusIcon /> Schüler anlegen
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={selectedClassId === null}
+              onclick={openBulkDialog}
+            >
+              <ListPlusIcon /> Liste einfügen
+            </Button>
+          </form>
+          {#if studentError}
+            <p role="alert" class="text-xs text-destructive">{studentError}</p>
+          {/if}
+          {#if students.length > 0}
+            <Table>
+              <TableHeader>
+                <TableRow class="hover:bg-transparent">
+                  <TableHead class="h-8 px-2 text-xs">Name</TableHead>
+                  <TableHead class="h-8 px-2 text-right text-xs">Aktionen</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {#each students as student (student.id)}
+                  <TableRow>
+                    {#if editingStudentId === student.id}
+                      <TableCell class="px-2 py-1">
+                        <div class="flex items-center gap-1">
+                          <Input
+                            bind:value={editFirstName}
+                            aria-label="Vorname"
+                            class="h-7 w-32"
+                          />
+                          <Input
+                            bind:value={editLastName}
+                            aria-label="Nachname"
+                            class="h-7 w-32"
+                          />
+                        </div>
+                      </TableCell>
+                      <TableCell class="px-2 py-1 text-right">
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onclick={() => void handleSaveStudent(student)}
+                          aria-label={`${student.first_name} ${student.last_name} speichern`}
+                          title="Speichern"
+                        >
+                          <CheckIcon />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onclick={cancelEditStudent}
+                          aria-label="Bearbeiten abbrechen"
+                          title="Abbrechen"
+                        >
+                          <XIcon />
+                        </Button>
+                      </TableCell>
+                    {:else}
+                      <TableCell class="px-2 py-1 whitespace-nowrap">
+                        {student.last_name}, {student.first_name}
+                      </TableCell>
+                      <TableCell class="px-2 py-1 text-right whitespace-nowrap">
+                        <Popover.Root
+                          open={commentOpen[student.id] ?? false}
+                          onOpenChange={(open) => {
+                            commentOpen[student.id] = open;
+                            if (open) openCommentPopover(student.id, student.comment);
+                          }}
+                        >
+                          <Popover.Trigger
+                            class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            aria-label={`Kommentar von ${student.first_name} ${student.last_name}`}
+                            title={student.comment
+                              ? `Kommentar bearbeiten (${student.comment.length} Zeichen)`
+                              : "Kommentar erfassen"}
+                          >
+                            <MessageSquareIcon class={cn("size-4", student.comment && "fill-current")} />
+                          </Popover.Trigger>
+                          <Popover.Content side="left" align="end" class="w-80 p-3">
+                            {@render commentPopoverContent(student)}
+                          </Popover.Content>
+                        </Popover.Root>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          href={`/classes/${selectedClassId}/students/${student.id}/score`}
+                          aria-label={`Score-Seite von ${student.first_name} ${student.last_name} öffnen`}
+                          title="Score ansehen (Gesamtübersicht aller Noten)"
+                        >
+                          <ChartColumnIcon />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onclick={() => startEditStudent(student)}
+                          aria-label={`${student.first_name} ${student.last_name} umbenennen`}
+                          title="Umbenennen"
+                        >
+                          <PencilIcon />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onclick={() => {
+                            studentToDelete = student;
+                            dialogError = null;
+                          }}
+                          aria-label={`${student.first_name} ${student.last_name} löschen`}
+                          title="Löschen"
+                        >
+                          <Trash2Icon />
+                        </Button>
+                      </TableCell>
+                    {/if}
+                  </TableRow>
+                {/each}
+              </TableBody>
+            </Table>
+          {:else}
+            <p class="text-sm text-muted-foreground">Noch keine Schüler in dieser Klasse.</p>
+          {/if}
+        </div>
+      {:else}
+        {#if overview}
+          {#if overview.columns.length === 0}
+            <div class="flex flex-wrap items-center gap-2 p-3">
+              <p class="mr-auto text-sm text-muted-foreground">
+                Keine Leistungen für diese Klasse angelegt.
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                href={`/assessments?create=1&class=${selectedClassId}`}
+                title={`Leistung für Klasse ${selectedClass.name} anlegen (Klasse vorbelegt)`}
+              >
+                <PlusIcon /> Leistung anlegen
+              </Button>
+            </div>
+          {:else if overview.rows.length === 0}
+            <p class="p-3 text-sm text-muted-foreground">Keine Schüler in dieser Klasse.</p>
+          {:else}
+            <div class="flex flex-col gap-3 p-3">
+              <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <Card.Root size="sm">
+                  <Card.Content class="gap-1">
+                    <p class="text-2xl font-semibold leading-none tabular-nums">{studentCount}</p>
+                    <Card.Description class="text-xs">Schüler in der Klasse</Card.Description>
+                  </Card.Content>
+                </Card.Root>
+                <Popover.Root bind:open={examsPopoverOpen}>
+                  <Popover.Trigger
+                    class="relative cursor-pointer transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    aria-label="Leistungen der Klasse auswählen"
+                  >
+                    {#snippet child({ props })}
+                      <Card.Root size="sm" {...props}>
+                        <Card.Content class="gap-1">
+                          <p class="text-2xl font-semibold leading-none tabular-nums">{examCount}</p>
+                          <Card.Description class="text-xs">Leistungen</Card.Description>
+                          <ChevronDownIcon
+                            class="absolute top-2 right-2 size-3.5 text-muted-foreground"
+                          />
+                        </Card.Content>
+                      </Card.Root>
+                    {/snippet}
+                  </Popover.Trigger>
+                  <Popover.Content side="bottom" align="start" class="w-72 min-w-64 gap-0 p-1">
+                    <p class="px-2 pt-1.5 pb-1 text-xs font-medium text-muted-foreground">
+                      Leistungen
+                    </p>
+                    <ul class="flex max-h-72 flex-col overflow-y-auto">
+                      {#each examColumnsDesc as col (col.exam_id)}
+                        <li>
+                          <button
+                            type="button"
+                            class="flex w-full items-baseline gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                            onclick={() => void openExamDetail(col)}
+                          >
+                            <span class="text-sm font-medium whitespace-nowrap">{col.kind}</span>
+                            <span class="truncate text-xs text-muted-foreground">
+                              {col.subject_name} · {col.date}
+                            </span>
+                          </button>
+                        </li>
+                      {/each}
+                    </ul>
+                  </Popover.Content>
+                </Popover.Root>
+                <Card.Root size="sm">
+                  <Card.Content class="gap-1">
+                    <p
+                      class={cn(
+                        "-mx-1 rounded-md px-1 text-2xl font-semibold leading-none tabular-nums",
+                        gradeColorClass(classAverage),
+                      )}
+                    >
+                      {formatGrade(classAverage)}
+                    </p>
+                    <Card.Description class="text-xs">Klassenschnitt (gewichtet, KA + Einzelnoten)</Card.Description>
+                  </Card.Content>
+                </Card.Root>
+                <Card.Root size="sm">
+                  <Card.Content class="gap-1">
+                    <p class="text-2xl font-semibold leading-none tabular-nums">{formatPercent(completeness)}</p>
+                    <Card.Description class="text-xs">Vollständigkeit</Card.Description>
+                    <p class="text-xs text-muted-foreground tabular-nums">{filledCells} / {totalCells}</p>
+                  </Card.Content>
+                </Card.Root>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-3">
+                <Input
+                  bind:value={overviewQuery}
+                  placeholder="Schüler suchen …"
+                  aria-label="Schüler nach Vor- oder Nachname filtern"
+                  class="h-8 w-56"
+                />
+                <div class="flex items-center gap-2">
+                  <Switch id="only-missing" bind:checked={onlyMissing} size="sm" />
+                  <Label for="only-missing" class="text-sm font-normal text-muted-foreground">
+                    Nur Schüler mit fehlenden Noten
+                  </Label>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  class="ml-auto"
+                  href={`/assessments?create=1&class=${selectedClassId}`}
+                  title={`Leistung für Klasse ${selectedClass.name} anlegen (Klasse vorbelegt)`}
+                >
+                  <PlusIcon /> Leistung anlegen
+                </Button>
+              </div>
+
+              {#if cellError}
+                <p role="alert" class="text-xs text-destructive">{cellError}</p>
+              {/if}
+
+              {#if visibleRows.length > 0}
+                <div class="rounded-md border [&>[data-slot=table-container]]:max-h-[65vh] [&>[data-slot=table-container]]:overflow-y-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow class="hover:bg-transparent">
+                        <TableHead
+                          class="sticky top-0 z-10 h-auto w-56 bg-muted/50 px-3 py-1.5 font-medium"
+                          aria-sort={activeSort.key === "name"
+                            ? activeSort.dir === "asc"
+                              ? "ascending"
+                              : "descending"
+                            : "none"}
+                        >
+                          <button
+                            type="button"
+                            class="inline-flex cursor-pointer items-center gap-1"
+                            onclick={() => toggleSort("name")}
+                          >
+                            Schüler
+                            {#if activeSort.key === "name"}
+                              {#if activeSort.dir === "asc"}
+                                <ArrowUpIcon class="size-3.5" />
+                              {:else}
+                                <ArrowDownIcon class="size-3.5" />
+                              {/if}
+                            {/if}
+                          </button>
+                        </TableHead>
+                        {#each overview.columns as col (col.exam_id)}
+                          <TableHead
+                            class="sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium whitespace-nowrap"
+                          >
+                            {col.subject_name} · {col.kind} · {col.date} ·
+                            <span class="tabular-nums">{formatWeightingWithPercent(col.weighting, col.weight_percent)}</span>
+                            <WeightingInfo />
+                            {#if col.input_mode === "direct"}
+                              <span
+                                class="ml-1 rounded-sm border px-1 text-[10px] font-normal text-muted-foreground"
+                                title="Einfache Leistung: Note wird direkt in dieser Spalte erfasst"
+                              >
+                                direkt
+                              </span>
+                            {/if}
+                          </TableHead>
+                        {/each}
+                        <TableHead
+                          class="sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium"
+                          aria-sort={activeSort.key === "average"
+                            ? activeSort.dir === "asc"
+                              ? "ascending"
+                              : "descending"
+                            : "none"}
+                        >
+                          <button
+                            type="button"
+                            class="inline-flex cursor-pointer items-center gap-1"
+                            onclick={() => toggleSort("average")}
+                            title="Gewichteter Schnitt über alle Noten des Schülers (Klassenarbeiten und Einzelnoten zusammen)"
+                          >
+                            Schnitt (KA + Einzelnoten)
+                            {#if activeSort.key === "average"}
+                              {#if activeSort.dir === "asc"}
+                                <ArrowUpIcon class="size-3.5" />
+                              {:else}
+                                <ArrowDownIcon class="size-3.5" />
+                              {/if}
+                            {/if}
+                          </button>
+                        </TableHead>
+                        <TableHead
+                          class="sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium"
+                          aria-sort={activeSort.key === "missing"
+                            ? activeSort.dir === "asc"
+                              ? "ascending"
+                              : "descending"
+                            : "none"}
+                        >
+                          <button
+                            type="button"
+                            class="inline-flex cursor-pointer items-center gap-1"
+                            onclick={() => toggleSort("missing")}
+                          >
+                            Fehlend
+                            {#if activeSort.key === "missing"}
+                              {#if activeSort.dir === "asc"}
+                                <ArrowUpIcon class="size-3.5" />
+                              {:else}
+                                <ArrowDownIcon class="size-3.5" />
+                              {/if}
+                            {/if}
+                          </button>
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {#each visibleRows as row (row.student_id)}
+                        <TableRow class="group hover:bg-muted">
+                          <TableCell class="w-56 max-w-56 px-3 py-1.5">
+                            <div class="flex items-center gap-0.5">
+                              <span
+                                class="min-w-0 flex-1 truncate"
+                                title={`${row.last_name}, ${row.first_name}`}
+                              >
+                                {row.last_name}, {row.first_name}
+                              </span>
+                              <!-- Icon-Buttons neben dem Namen: dezent (opacity-40), bei Zeilen-Hover
+                                   voll sichtbar. size-8 wie bisher, daher keine Änderung der Zeilenhöhe. -->
+                              <div
+                                class="flex shrink-0 items-center gap-0.5 opacity-40 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+                              >
+                                <Popover.Root
+                                  open={commentOpen[row.student_id] ?? false}
+                                  onOpenChange={(open) => {
+                                    commentOpen[row.student_id] = open;
+                                    if (open) openCommentPopover(row.student_id, row.comment);
+                                  }}
+                                >
+                                  <Popover.Trigger
+                                    class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                                    aria-label={`Kommentar von ${row.first_name} ${row.last_name}`}
+                                    title={row.comment
+                                      ? `Kommentar bearbeiten (${row.comment.length} Zeichen)`
+                                      : "Kommentar erfassen"}
+                                  >
+                                    <MessageSquareIcon class={cn("size-4", row.comment && "fill-current")} />
+                                  </Popover.Trigger>
+                                  <Popover.Content side="top" align="end" class="w-80 p-3">
+                                    {@render commentPopoverContent({
+                                      id: row.student_id,
+                                      first_name: row.first_name,
+                                      last_name: row.last_name,
+                                      comment: row.comment,
+                                    })}
+                                  </Popover.Content>
+                                </Popover.Root>
+                                <Tooltip.Root>
+                                  <Tooltip.Trigger
+                                    type="button"
+                                    class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                                    onclick={() => void openGradesDialog(row)}
+                                    aria-label={`Einzelnoten von ${row.first_name} ${row.last_name} erfassen`}
+                                  >
+                                    <NotebookPenIcon class="size-4" />
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content side="top">
+                                    Einzelnoten erfassen (${row.last_name}, {row.first_name})
+                                  </Tooltip.Content>
+                                </Tooltip.Root>
+                                <Tooltip.Root>
+                                  <Tooltip.Trigger
+                                    type="button"
+                                    class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                                    onclick={() =>
+                                      void goto(
+                                        `/classes/${selectedClassId}/students/${row.student_id}/score`,
+                                      )}
+                                    aria-label={`Score-Seite von ${row.first_name} ${row.last_name} öffnen`}
+                                  >
+                                    <ChartColumnIcon class="size-4" />
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content side="top">
+                                    Score-Seite öffnen (Gesamtübersicht aller Noten)
+                                  </Tooltip.Content>
+                                </Tooltip.Root>
+                              </div>
+                            </div>
+                          </TableCell>
+                          {#each overview.columns as col, i (col.exam_id)}
+                            {@const cell = row.values[i] ?? null}
+                            {@const value = cell?.value ?? null}
+                            {@const key = `${row.student_id}:${col.exam_id}`}
+                            {#if col.input_mode === "direct"}
+                              <TableCell class="px-2 py-1 text-center">
+                                <div class="relative flex items-center justify-center gap-0.5">
+                                  <Input
+                                    type="text"
+                                    inputmode="decimal"
+                                    aria-label={`Note für ${row.first_name} ${row.last_name}, ${col.subject_name} ${col.kind} (direkte Leistung)`}
+                                    title="Note direkt erfassen (onBlur speichern)"
+                                    bind:value={gradeDrafts[key]}
+                                    onblur={() => void handleGradeBlur(row, i, col)}
+                                    class={cn(
+                                      "h-7 w-16 px-1 text-center tabular-nums",
+                                      value === null && "text-muted-foreground",
+                                      gradeColorClass(value),
+                                    )}
+                                  />
+                                  {#if cell}
+                                    <!-- Noten-Kommentar (grades.note): Icon bei Hover, Marker-Punkt in der Ecke. -->
+                                    <Popover.Root
+                                      open={noteOpen[key] ?? false}
+                                      onOpenChange={(open) => {
+                                        noteOpen[key] = open;
+                                        if (open) openNotePopover(key, cell.note);
+                                      }}
+                                    >
+                                      <Popover.Trigger
+                                        class={cn(
+                                          "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                          cell.note
+                                            ? "opacity-100"
+                                            : "opacity-0 group-hover:opacity-60 focus-visible:opacity-100",
+                                        )}
+                                        aria-label={`Kommentar zur Note von ${row.first_name} ${row.last_name} (${col.subject_name} ${col.kind})`}
+                                        title={cell.note ?? "Kommentar zur Note erfassen"}
+                                      >
+                                        <StickyNoteIcon class={cn("size-3.5", cell.note && "fill-current")} />
+                                      </Popover.Trigger>
+                                      <Popover.Content side="top" align="center" class="w-80 p-3">
+                                        {@render gradeNotePopoverContent(row, col, key, cell)}
+                                      </Popover.Content>
+                                    </Popover.Root>
+                                    {#if cell.note}
+                                      <span
+                                        class="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-current"
+                                        title={cell.note}
+                                      ></span>
+                                    {/if}
+                                  {/if}
+                                </div>
+                              </TableCell>
+                            {:else}
+                              <TableCell
+                                class={cn(
+                                  "px-3 py-1.5 text-center tabular-nums",
+                                  value === null && "text-muted-foreground",
+                                  gradeColorClass(value),
+                                )}
+                                title="Berechnete Leistung — Erfassung über die Detailseite der Leistung"
+                              >
+                                <div class="relative flex items-center justify-center gap-0.5">
+                                  <span>{formatGrade(value)}</span>
+                                  {#if cell}
+                                    <Popover.Root
+                                      open={noteOpen[key] ?? false}
+                                      onOpenChange={(open) => {
+                                        noteOpen[key] = open;
+                                        if (open) openNotePopover(key, cell.note);
+                                      }}
+                                    >
+                                      <Popover.Trigger
+                                        class={cn(
+                                          "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                          cell.note
+                                            ? "opacity-100"
+                                            : "opacity-0 group-hover:opacity-60 focus-visible:opacity-100",
+                                        )}
+                                        aria-label={`Kommentar zur Note von ${row.first_name} ${row.last_name} (${col.subject_name} ${col.kind})`}
+                                        title={cell.note ?? "Kommentar zur Note erfassen"}
+                                      >
+                                        <StickyNoteIcon class={cn("size-3.5", cell.note && "fill-current")} />
+                                      </Popover.Trigger>
+                                      <Popover.Content side="top" align="center" class="w-80 p-3">
+                                        {@render gradeNotePopoverContent(row, col, key, cell)}
+                                      </Popover.Content>
+                                    </Popover.Root>
+                                    {#if cell.note}
+                                      <span
+                                        class="pointer-events-none absolute top-0.5 right-0.5 size-1.5 rounded-full bg-current"
+                                        title={cell.note}
+                                      ></span>
+                                    {/if}
+                                  {/if}
+                                </div>
+                              </TableCell>
+                            {/if}
+                          {/each}
+                          <TableCell
+                            class={cn(
+                              "px-3 py-1.5 text-center tabular-nums",
+                              row.average === null && "text-muted-foreground",
+                              gradeColorClass(row.average),
+                            )}
+                          >
+                            {formatGrade(row.average)}
+                          </TableCell>
+                          <TableCell class="px-3 py-1.5 text-center tabular-nums">
+                            {row.missing}
+                          </TableCell>
+                        </TableRow>
+                      {/each}
+                    </TableBody>
+                  </Table>
+                </div>
+              {:else}
+                <p
+                  class="rounded-md border border-dashed px-3 py-6 text-center text-sm text-muted-foreground"
+                >
+                  Keine Schüler passen zu den aktuellen Filtern.
+                </p>
+              {/if}
+            </div>
+          {/if}
+        {:else}
+          <p class="p-3 text-sm text-muted-foreground">Übersicht wird geladen …</p>
+        {/if}
+      {/if}
+    </section>
+  {:else}
+    <section class="rounded-md border border-dashed bg-background px-3 py-6 text-center text-sm text-muted-foreground">
+      Keine Klasse mit dieser ID gefunden.
+      <a href="/classes" class="underline underline-offset-2 hover:text-foreground">Zur Klassenübersicht</a>
+    </section>
+  {/if}
+
+{#if studentToDelete}
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Schüler löschen bestätigen"
+  >
+    <div class="w-full max-w-sm rounded-md border bg-background p-4 shadow-lg">
+      <h2 class="text-sm font-semibold">Schüler löschen?</h2>
+      <p class="mt-1 text-sm text-muted-foreground">
+        {studentToDelete.first_name} {studentToDelete.last_name} wird entfernt.
+        Alle Noten dieses Schülers werden mitgelöscht.
+      </p>
+      {#if dialogError}
+        <p role="alert" class="mt-2 text-xs text-destructive">{dialogError}</p>
+      {/if}
+      <div class="mt-4 flex justify-end gap-2">
+        <Button variant="outline" size="sm" onclick={() => (studentToDelete = null)}>Abbrechen</Button>
+        <Button variant="destructive" size="sm" onclick={() => void handleDeleteStudent()}>
+          Löschen
+        </Button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<Dialog.Root bind:open={bulkOpen}>
+  <Dialog.Content class="sm:max-w-xl">
+    <Dialog.Header>
+      <Dialog.Title>Schülerliste einfügen</Dialog.Title>
+      <Dialog.Description>
+        Pro Zeile ein Schüler: Vorname, dann Leerzeichen, dann Nachname (z.&nbsp;B. „tim cook“).
+        Leerzeilen werden ignoriert; fehlerhafte Zeilen werden markiert und nicht übernommen.
+      </Dialog.Description>
+    </Dialog.Header>
+    <form class="flex flex-col gap-3" onsubmit={handleBulkImport}>
+      <div class="flex flex-col gap-1.5">
+        <Label for="bulk-separator" class="text-xs text-muted-foreground">Trennzeichen</Label>
+        <Select.Root
+          type="single"
+          items={separatorOptions}
+          bind:value={bulkSeparator}
+        >
+          <Select.Trigger id="bulk-separator" size="sm" class="w-40">
+            <Select.Value />
+          </Select.Trigger>
+          <Select.Content>
+            {#each separatorOptions as option (option.value)}
+              <Select.Item value={option.value} label={option.label}>{option.label}</Select.Item>
+            {/each}
+          </Select.Content>
+        </Select.Root>
+      </div>
+      <div class="flex flex-col gap-1.5">
+        <Label for="bulk-text" class="text-xs text-muted-foreground">Schülerliste</Label>
+        <Textarea
+          id="bulk-text"
+          bind:value={bulkText}
+          rows={8}
+          placeholder={"tim cook\nsundar pijay\napple nerd\nangela merkel"}
+          aria-label="Schülerliste"
+          class="max-h-56"
+        />
+      </div>
+      {#if parsedStudents.length > 0}
+        <div class="flex flex-col gap-1.5">
+          <p class="text-xs text-muted-foreground">
+            {validStudents.length}
+            {validStudents.length === 1 ? "Schüler wird" : "Schüler werden"} angelegt{#if invalidCount > 0}
+              , {invalidCount}
+              {invalidCount === 1 ? "fehlerhafte Zeile wird" : "fehlerhafte Zeilen werden"} übersprungen
+            {/if}.
+          </p>
+          <div class="max-h-48 overflow-y-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow class="hover:bg-transparent">
+                  <TableHead class="h-8 px-2 text-xs">Vorname</TableHead>
+                  <TableHead class="h-8 px-2 text-xs">Nachname</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {#each parsedStudents as student, i (i)}
+                  <TableRow class={!student.valid ? "text-destructive" : undefined}>
+                    <TableCell class="px-2 py-1 text-sm">
+                      {student.valid ? student.firstName : student.line}
+                    </TableCell>
+                    <TableCell class="px-2 py-1 text-sm">
+                      {student.valid ? student.lastName : "— fehlerhaft, kein Name trennbar"}
+                    </TableCell>
+                  </TableRow>
+                {/each}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+      {/if}
+      {#if bulkError}
+        <p role="alert" class="text-xs text-destructive">{bulkError}</p>
+      {/if}
+      <Dialog.Footer>
+        <Button type="button" variant="outline" onclick={() => (bulkOpen = false)}>Abbrechen</Button>
+        <Button type="submit" disabled={validStudents.length === 0 || bulkImporting}>
+          {bulkImporting ? "Wird angelegt …" : "Übernehmen"}
+        </Button>
+      </Dialog.Footer>
+    </form>
+  </Dialog.Content>
+</Dialog.Root>
+
+<Dialog.Root bind:open={gradesOpen} onOpenChange={(open) => { if (!open) gradesStudent = null; }}>
+  <Dialog.Content class="max-h-[85vh] overflow-y-auto sm:max-w-[42rem]">
+    <Dialog.Header>
+      <Dialog.Title>
+        Einzelnoten{gradesStudent ? ` — ${gradesStudent.first_name} ${gradesStudent.last_name}` : ""}
+      </Dialog.Title>
+      <Dialog.Description>
+        Klasse {selectedClass?.name ?? "—"} · Noten ohne Klassenarbeitsbezug (z.&nbsp;B. mündliche
+        Noten). Sie fließen mit ihrer Gewichtung in den Schüler-Schnitt ein.
+        {#if selectedScheme}
+          Schema „{selectedScheme.name}“: {schemeScaleLabel(selectedScheme)}.
+        {/if}
+      </Dialog.Description>
+      {#if gradesStudent && selectedClassId !== null}
+        <a
+          href={`/classes/${selectedClassId}/students/${gradesStudent.student_id}/score`}
+          class="inline-flex items-center gap-1 text-sm text-primary underline-offset-2 hover:underline"
+        >
+          <ChartColumnIcon class="size-4" />
+          Score ansehen — Gesamtübersicht aller Noten je Fach
+        </a>
+      {/if}
+    </Dialog.Header>
+    {#if gradesStudent}
+      <form class="flex flex-col gap-3" onsubmit={handleAddIndividualGrade}>
+        <div class="grid grid-cols-2 gap-3">
+          <div class="flex flex-col gap-1.5">
+            <Label class="text-xs text-muted-foreground">Fach</Label>
+            <!-- Fach der Klasse (Migration 0010: eine Klasse = ein Fach, nicht wählbar) -->
+            <p class="flex h-8 items-center gap-1.5 rounded-md border bg-muted/40 px-2 text-xs">
+              {#if classSubject}
+                <span class="size-2 shrink-0 rounded-full" style:background-color={classSubject.color} aria-hidden="true"></span>
+                {classSubject.name}
+              {:else}
+                <span class="text-muted-foreground">—</span>
+              {/if}
+            </p>
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <Label for="grade-type" class="text-xs text-muted-foreground">Notentyp</Label>
+            <Select.Root
+              type="single"
+              items={gradeTypeOptions}
+              bind:value={formGradeType}
+            >
+              <Select.Trigger id="grade-type" size="sm" class="w-full">
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content>
+                {#each gradeTypeOptions as option (option.value)}
+                  <Select.Item value={option.value} label={option.label}>{option.label}</Select.Item>
+                {/each}
+              </Select.Content>
+            </Select.Root>
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <Label for="grade-value" class="text-xs text-muted-foreground">Note</Label>
+            <Input
+              id="grade-value"
+              type="text"
+              inputmode="decimal"
+              placeholder={selectedScheme ? `z. B. ${selectedScheme.kind === "points" ? "12" : "2,5"}` : "z. B. 2,5"}
+              aria-label={selectedScheme ? `Notenwert (${schemeScaleLabel(selectedScheme)})` : "Notenwert"}
+              bind:value={formValue}
+              class="h-8"
+            />
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <div class="flex items-center gap-1">
+              <Label for="grade-weighting" class="text-xs text-muted-foreground">Gewichtung</Label>
+              <WeightingInfo />
+            </div>
+            <div class="flex items-center gap-1.5">
+              <Input
+                id="grade-weighting"
+                type="number"
+                step="any"
+                min="0"
+                aria-label="Gewichtung"
+                bind:value={formWeighting}
+                oninput={scheduleGradePercent}
+                class="h-8"
+              />
+              {#if gradePercent !== null}
+                <span class="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+                  ({Math.round(gradePercent * 100)} %)
+                </span>
+              {/if}
+            </div>
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <Label for="grade-date" class="text-xs text-muted-foreground">Datum</Label>
+            <Input id="grade-date" type="date" bind:value={formDate} required class="h-8" />
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <Label for="grade-note" class="text-xs text-muted-foreground">Notiz</Label>
+            <Input
+              id="grade-note"
+              bind:value={formNote}
+              placeholder="optional"
+              aria-label="Notiz"
+              class="h-8"
+            />
+          </div>
+        </div>
+        {#if formError}
+          <p role="alert" class="text-xs text-destructive">{formError}</p>
+        {/if}
+        <Dialog.Footer>
+          {#if editingGradeId !== null}
+            <Button type="button" variant="outline" onclick={cancelEditGrade}>Abbrechen</Button>
+          {/if}
+          <Button type="submit" disabled={formSaving}>
+            {formSaving ? "Wird gespeichert …" : editingGradeId !== null ? "Speichern" : "Note anlegen"}
+          </Button>
+        </Dialog.Footer>
+      </form>
+
+      <div class="flex flex-col gap-2 border-t pt-3">
+        <h3 class="text-sm font-semibold">Einzelnoten des Schülers</h3>
+        {#if gradesListError}
+          <p role="alert" class="text-xs text-destructive">{gradesListError}</p>
+        {/if}
+        {#if individualGrades.length > 0}
+          <div class="max-h-64 overflow-y-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow class="hover:bg-transparent">
+                  <TableHead class="h-8 px-2 text-xs">Datum</TableHead>
+                  <TableHead class="h-8 px-2 text-xs">Typ</TableHead>
+                  <TableHead class="h-8 px-2 text-right text-xs">Note</TableHead>
+                  <TableHead class="h-8 px-2 text-right text-xs">
+                    <span class="inline-flex items-center justify-end gap-1">
+                      Gewichtung <WeightingInfo />
+                    </span>
+                  </TableHead>
+                  <TableHead class="h-8 px-2 text-right text-xs">Aktionen</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {#each individualGrades as grade (grade.id)}
+                  <TableRow title={grade.note ?? undefined}>
+                    <TableCell class="px-2 py-1 text-sm whitespace-nowrap">
+                      {formatDate(grade.date)}
+                      {#if grade.note}
+                        <span class="block truncate text-xs text-muted-foreground">{grade.note}</span>
+                      {/if}
+                    </TableCell>
+                    <TableCell class="px-2 py-1 text-sm whitespace-nowrap">{gradeTypeLabel(grade.grade_type)}</TableCell>
+                    <TableCell
+                      class={cn("px-2 py-1 text-right text-sm tabular-nums", gradeColorClass(grade.value))}
+                    >
+                      {formatGrade(grade.value)}
+                    </TableCell>
+                    <TableCell class="px-2 py-1 text-right text-sm tabular-nums">
+                      {formatWeightingWithPercent(grade.weighting, gradePercents[grade.id] ?? null)}
+                    </TableCell>
+                    <TableCell class="px-2 py-1 text-right whitespace-nowrap">
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={deletingGradeId === grade.id || editingGradeId === grade.id}
+                        onclick={() => startEditGrade(grade)}
+                        aria-label={`Einzelnote vom ${formatDate(grade.date)} bearbeiten`}
+                        title="Bearbeiten"
+                      >
+                        <PencilIcon />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        disabled={deletingGradeId === grade.id || editingGradeId === grade.id}
+                        onclick={() => void handleDeleteIndividualGrade(grade)}
+                        aria-label={`Einzelnote vom ${formatDate(grade.date)} löschen`}
+                        title="Löschen"
+                      >
+                        <Trash2Icon />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                {/each}
+              </TableBody>
+            </Table>
+          </div>
+        {:else}
+          <p class="text-sm text-muted-foreground">Noch keine Einzelnoten erfasst.</p>
+        {/if}
+      </div>
+    {/if}
+  </Dialog.Content>
+</Dialog.Root>
+
+</div>

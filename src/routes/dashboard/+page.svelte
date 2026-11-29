@@ -10,7 +10,10 @@
     type GradingScheme,
   } from "$lib/ipc";
   import { formatSchemeValue } from "$lib/grading-model.js";
+  import { classesState } from "$lib/classes-state.svelte.js";
+  import { effectiveClassColor } from "$lib/class-colors";
   import { cn } from "$lib/utils.js";
+  import ClassCard from "$lib/components/class-card.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
@@ -45,6 +48,7 @@
         const [loadedSummary, loadedSchemes] = await Promise.all([
           dashboardSummary(today),
           listGradingSchemes(),
+          classesState.reload(),
         ]);
         summary = loadedSummary;
         schemes = loadedSchemes;
@@ -263,26 +267,17 @@
         </h2>
         <span class="text-xs text-muted-foreground tabular-nums">{summary.classes.length}</span>
       </div>
-      <div class="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 xl:grid-cols-5">
+      <div class="grid grid-cols-2 gap-4 p-3 sm:grid-cols-3 xl:grid-cols-5">
         {#each summary.classes as cls (cls.class_id)}
-          <a
-            href={`/classes?class=${cls.class_id}`}
-            class="block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-            title={`Klasse ${cls.name} öffnen`}
-          >
-            <Card.Root size="sm" class="h-full transition-colors hover:bg-muted/50">
-              <Card.Content class="gap-1">
-                <p class="truncate text-sm font-semibold">{cls.name}</p>
-                <p class="text-xs text-muted-foreground tabular-nums">
-                  {cls.student_count} Schüler
-                </p>
-                <p class="text-lg font-semibold leading-tight tabular-nums">
-                  {formatGrade(cls.class_average, cls.class_id)}
-                </p>
-                <p class="text-xs text-muted-foreground">Klassenschnitt</p>
-              </Card.Content>
-            </Card.Root>
-          </a>
+          {@const subject = classesState.subjectById(cls.subject_id)}
+          <ClassCard
+            name={cls.name}
+            href={`/classes/${cls.class_id}`}
+            studentCount={cls.student_count}
+            averageText={formatGrade(cls.class_average, cls.class_id)}
+            color={effectiveClassColor(cls.color, subject?.color ?? "#6b7280")}
+            subjectName={subject?.name}
+          />
         {/each}
       </div>
     </section>
