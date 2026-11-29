@@ -8,6 +8,7 @@
     examPointOverview,
     listClasses,
     listExams,
+    listGradingSchemes,
     listSubjects,
     setTaskPoints,
     updateExam,
@@ -18,10 +19,18 @@
     type ExamPointOverview,
     type ExamPointOverviewRow,
     type ExamPointOverviewTask,
+    type GradingScheme,
+    type InputMode,
     type Subject,
   } from "$lib/ipc";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
-  import { formatSchemeValue, schemeValueForSum } from "$lib/grading-model.js";
+  import {
+    effectiveThresholds,
+    formatNumDe,
+    formatSchemeValue,
+    schemeGradeBoundaries,
+    schemeValueForSumThresholds,
+  } from "$lib/grading-model.js";
   import { scoreColorBarClass, scoreColorClass } from "$lib/score-color.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { cn } from "$lib/utils.js";
@@ -55,6 +64,7 @@
   // … und zusätzlich alle Klassen inkl. Archiv, nur für Anzeigename und Archiv-Badge.
   let allClasses = $state<Class[]>([]);
   let subjects = $state<Subject[]>([]);
+  let schemes = $state<GradingScheme[]>([]);
   let assessment = $state<Exam | null>(null);
   // true, sobald feststeht, dass es zur ID keine Leistung gibt.
   let assessmentMissing = $state(false);
@@ -73,11 +83,14 @@
   let editOpen = $state(false);
   let editError = $state<string | null>(null);
   let editClassId = $state<number | null>(null);
-  let editSubjectId = $state<number | null>(null);
   let editKind = $state(assessmentKinds[0]);
   let editDate = $state("");
   let editTitle = $state("");
   let editWeighting = $state<number | null>(1);
+  // Erfassungsmodus (Migration 0008) und Schwellen-Overrides (Text-Entwürfe, leer = Default).
+  let editInputMode = $state<InputMode>("points");
+  let editGrade1From = $state("");
+  let editGrade6Upto = $state("");
   // Prozentwirkung der Gewichtung im Kopf (bestehend) und im Edit-Dialog (live, debounced).
   let headerPercent = $state<number | null>(null);
   let editPercent = $state<number | null>(null);
@@ -105,6 +118,37 @@
   const rows = $derived(overview?.rows ?? []);
   // Summe der Aufgaben-Maxima als Vergleichswert zum Notenschlüssel.
   const tasksMaxSum = $derived(tasks.reduce((acc, t) => acc + t.max_points, 0));
+  // Ist die Leistung eine direkte Leistung (Note direkt im Raster, Migration 0008)?
+  const isDirect = $derived(assessment?.input_mode === "direct");
+  // Effektive Schwellentabelle der Leistung (pro-Leistungs-Overrides bei 'points' + 'grade').
+  const effectiveSchemeThresholds = $derived(
+    overview && overview.scheme.kind === "grade"
+      ? effectiveThresholds(overview.scheme, overview.grade1_from, overview.grade6_upto)
+      : (overview?.scheme.thresholds ?? []),
+  );
+  // Effektive Benotungsschwellen („1 ab X %“, „6 bis Y %“) für Anzeige/Dialog-Vorbelegung.
+  const effectiveBoundaries = $derived(
+    overview && overview.scheme.kind === "grade"
+      ? effectiveGradeThresholdsLocal(overview.scheme, overview.grade1_from, overview.grade6_upto)
+      : null,
+  );
+  // Notenschema der im Edit-Dialog gewählten Klasse (steuert Schwellenfelder/KMK-Referenz).
+  const editScheme = $derived(
+    schemes.find(
+      (s) => s.id === classes.find((c) => c.id === editClassId)?.grading_scheme_id,
+    ) ?? null,
+  );
+
+  /** Klasse des Edit-Dialogs und daraus abgeleitetes Fach (Migration 0010: Fach folgt aus der Klasse). */
+  const editClass = $derived(classes.find((c) => c.id === editClassId) ?? null);
+  const editSubject = $derived(
+    editClass ? subjects.find((s) => s.id === editClass.subject_id) ?? null : null,
+  );
+
+  const inputModeOptions: { value: InputMode; label: string }[] = [
+    { value: "points", label: "Berechnete Leistung (aus Punkten)" },
+    { value: "direct", label: "Einfache Leistung (Note direkt)" },
+  ];
 
   // Notenspiegel: Verteilung der berechneten Noten über die Werte des Schemas
   // (beste zuerst: grade -> Wert aufsteigend, points -> Wert absteigend).
@@ -219,7 +263,6 @@
         try {
           editPercent = await weightPercent(
             current.class_id,
-            current.subject_id,
             w,
             null,
             current.weighting,
@@ -236,15 +279,55 @@
     return `${formatDate(e.date)} — ${e.kind}${title}`;
   }
 
+  /** Effektive Grenzen gespiegelt zu effective_grade_thresholds in grading.rs. */
+  function effectiveGradeThresholdsLocal(
+    scheme: GradingScheme,
+    grade1From: number | null,
+    grade6Upto: number | null,
+  ): [number, number] {
+    const [d1, d6] = schemeGradeBoundaries(scheme);
+    return [
+      grade1From !== null && Number.isFinite(grade1From) ? grade1From : d1,
+      grade6Upto !== null && Number.isFinite(grade6Upto) ? grade6Upto : d6,
+    ];
+  }
+
   /**
-   * Notenwert aus der Punktsumme — gespiegelt zu scheme_value_for_sum in
+   * Notenwert aus der Punktsumme — gespiegelt zu scheme_value_for_sum_thresholds in
    * src-tauri/src/commands/mod.rs: Prozentanteil (Summe / Nenner) -> Wert über die
-   * Schwellentabelle des Notenschemas der Klasse (overview.scheme).
+   * EFFEKTIVE Schwellentabelle (overview.scheme + pro-Leistungs-Overrides bei 'grade').
    */
   function schemeValueForSumLocal(sum: number): number | null {
     const o = overview;
     if (!o) return null;
-    return schemeValueForSum(o.scheme, sum, o.max_points, tasksMaxSum);
+    return schemeValueForSumThresholds(
+      o.scheme,
+      effectiveSchemeThresholds,
+      sum,
+      o.max_points,
+      tasksMaxSum,
+    );
+  }
+
+  /** Parst einen Prozent-Entwurf: leer -> null, sonst Zahl in 0..=100; null bei ungültig. */
+  function parsePercentDraft(raw: string): number | null {
+    const text = raw.trim().replace(",", ".");
+    if (text === "") return null;
+    const n = Number(text);
+    if (!Number.isFinite(n) || n < 0 || n > 100) return null;
+    return n;
+  }
+
+  /** Schwellen-Entwürfe vorbelegen: gespeicherter Override, sonst Schema-Default der Klasse. */
+  function prefillEditThresholds(scheme: GradingScheme | null, exam: Exam) {
+    if (scheme && scheme.kind === "grade") {
+      const [d1, d6] = schemeGradeBoundaries(scheme);
+      editGrade1From = exam.grade1_from !== null ? formatNumDe(exam.grade1_from) : formatNumDe(d1);
+      editGrade6Upto = exam.grade6_upto !== null ? formatNumDe(exam.grade6_upto) : formatNumDe(d6);
+    } else {
+      editGrade1From = "";
+      editGrade6Upto = "";
+    }
   }
 
   /** Parst eine Punkte-Eingabe: leer -> null (Eintrag entfernen), sonst Zahl; ungültig -> error. */
@@ -274,16 +357,19 @@
     try {
       // listExams mit includeArchived: Leistungen archivierter Klassen müssen über das
       // Archiv auflösbar bleiben; die Klassenliste für Dropdowns bleibt auf aktive beschränkt.
-      const [loadedClasses, loadedAllClasses, loadedSubjects, loadedAssessments] = await Promise.all([
-        listClasses(),
-        listClasses(true),
-        listSubjects(),
-        listExams(null, null, true),
-      ]);
+      const [loadedClasses, loadedAllClasses, loadedSubjects, loadedSchemes, loadedAssessments] =
+        await Promise.all([
+          listClasses(),
+          listClasses(true),
+          listSubjects(),
+          listGradingSchemes(),
+          listExams(null, null, true),
+        ]);
       if (seq !== loadSeq) return;
       classes = loadedClasses;
       allClasses = loadedAllClasses;
       subjects = loadedSubjects;
+      schemes = loadedSchemes;
       const found = loadedAssessments.find((e) => e.id === id) ?? null;
       assessment = found;
       assessmentMissing = found === null;
@@ -299,7 +385,6 @@
       // Prozentwirkung der Gewichtung im Kopf (bestehende Gewichtung ersetzt sich selbst).
       headerPercent = await weightPercent(
         found.class_id,
-        found.subject_id,
         found.weighting,
         null,
         found.weighting,
@@ -313,17 +398,25 @@
 
   // ---------- Kopf: Edit-Dialog ----------
 
+  /** Klasse im Edit-Dialog gewechselt: Schwellen-Entwürfe an das Schema der neuen Klasse anpassen. */
+  function handleEditClassChange(value: string) {
+    editClassId = valueToId(value);
+    const current = assessment;
+    if (current) prefillEditThresholds(editScheme, current);
+  }
+
   function openEditDialog() {
     const current = assessment;
     if (!current) return;
     editClassId = current.class_id;
-    editSubjectId = current.subject_id;
     editKind = current.kind;
     editDate = current.date;
     editTitle = current.title ?? "";
     editWeighting = current.weighting;
+    editInputMode = current.input_mode;
     editError = null;
     editPercent = null;
+    prefillEditThresholds(editScheme, current);
     scheduleEditPercent();
     editOpen = true;
   }
@@ -332,21 +425,38 @@
     event.preventDefault();
     const current = assessment;
     const classId = editClassId;
-    const subjectId = editSubjectId;
-    if (!current || classId === null || subjectId === null) {
-      editError = "Bitte Klasse und Fach auswählen.";
+    if (!current || classId === null) {
+      editError = "Bitte eine Klasse auswählen.";
       return;
+    }
+    // Schwellen nur bei 'points' + 'grade'-Schema übergeben; sonst null (Backend normalisiert).
+    let grade1From: number | null = null;
+    let grade6Upto: number | null = null;
+    if (editInputMode === "points" && editScheme?.kind === "grade") {
+      grade1From = parsePercentDraft(editGrade1From);
+      grade6Upto = parsePercentDraft(editGrade6Upto);
+      if (editGrade1From.trim() !== "" && grade1From === null) {
+        editError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein.";
+        return;
+      }
+      if (editGrade6Upto.trim() !== "" && grade6Upto === null) {
+        editError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein.";
+        return;
+      }
     }
     try {
       await updateExam(current.id, {
-        subjectId,
         classId,
         date: editDate,
         kind: editKind,
         title: editTitle.trim() || null,
         weighting: editWeighting,
-        // Notenschlüssel unverändert mitgeben, damit er durch das Speichern nicht geleert wird.
-        maxPoints: current.max_points,
+        // Notenschlüssel unverändert mitgeben, damit er durch das Speichern nicht geleert wird;
+        // bei 'direct' wird max_points im Backend ohnehin auf null gesetzt.
+        maxPoints: editInputMode === "direct" ? null : current.max_points,
+        inputMode: editInputMode,
+        grade1From,
+        grade6Upto,
       });
       editOpen = false;
       await reload(assessmentId);
@@ -387,13 +497,16 @@
     }
     try {
       await updateExam(current.id, {
-        subjectId: current.subject_id,
         classId: current.class_id,
         date: current.date,
         kind: current.kind,
         title: current.title,
         weighting: current.weighting,
         maxPoints: value,
+        // Modus und Schwellen unverändert mitgeben, damit sie nicht auf Defaults zurückgesetzt werden.
+        inputMode: current.input_mode,
+        grade1From: current.grade1_from,
+        grade6Upto: current.grade6_upto,
       });
       keyError = null;
       error = null;
@@ -561,6 +674,14 @@
     <div class="flex flex-wrap items-center justify-between gap-x-3 border-b px-3 py-2">
       <h1 class="text-sm font-semibold">{assessmentLabel(assessment)}</h1>
       <div class="flex items-center gap-1">
+        <span
+          class="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
+          title={isDirect
+            ? "Einfache Leistung: Die Note wird direkt im Notenraster der Klasse erfasst."
+            : "Berechnete Leistung: Die Note wird aus den Aufgabenpunkten über das Notenschema der Klasse berechnet."}
+        >
+          {isDirect ? "Note direkt" : "Aus Punkten berechnet"}
+        </span>
         <Button variant="outline" size="sm" onclick={openEditDialog}>
           <PencilIcon /> Bearbeiten
         </Button>
@@ -618,6 +739,7 @@
     </dl>
   </section>
 
+  {#if !isDirect}
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Notenschlüssel">
     <div class="border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Notenschlüssel</h2>
@@ -643,6 +765,18 @@
           Umrechnung über das Notenschema der Klasse: <span class="font-medium">{overview.scheme.name}</span>
           ({overview.scheme.kind === "points" ? "Notenpunkte, größer ist besser" : "Noten, kleiner ist besser"})
           — Prozentanteil der Punktsumme → Wert laut Schwellentabelle.
+        </p>
+      {/if}
+      {#if effectiveBoundaries}
+        <p class="mt-1 text-xs text-muted-foreground">
+          Effektive Schwellen dieser Leistung: 1 ab {formatNumDe(effectiveBoundaries[0])} % · 6 bis{" "}
+          {formatNumDe(effectiveBoundaries[1])} %
+          {#if overview && (overview.grade1_from !== null || overview.grade6_upto !== null)}
+            (pro-Leistungs-Override, ansonsten Schema-Default)
+          {:else}
+            (Schema-Default der Klasse)
+          {/if}
+          — änderbar im Bearbeiten-Dialog.
         </p>
       {/if}
       {#if tasks.length > 0}
@@ -863,6 +997,26 @@
       </div>
     </section>
   </div>
+  {:else}
+  <section class="overflow-hidden rounded-md border bg-background" aria-label="Direkte Noteneingabe">
+    <div class="border-b px-3 py-2">
+      <h2 class="text-sm font-semibold">Direkte Noteneingabe</h2>
+    </div>
+    <div class="p-3">
+      <p class="text-sm text-muted-foreground">
+        Diese Leistung ist eine einfache Leistung (Note direkt): Es gibt keine Punktefelder und
+        keine Aufgaben. Die Note wird im Notenraster der Klasse erfasst.
+      </p>
+      {#if assessment}
+        <p class="mt-2 text-sm">
+          <a class="underline underline-offset-2 hover:text-foreground" href={`/classes/${assessment.class_id}`}>
+            Zum Notenraster der Klasse {className(assessment.class_id)}
+          </a>
+        </p>
+      {/if}
+    </div>
+  </section>
+  {/if}
 {:else if assessmentMissing}
   <section class="rounded-md border border-dashed bg-background px-3 py-6 text-center text-sm text-muted-foreground">
     Keine Leistung mit dieser ID gefunden.
@@ -875,7 +1029,8 @@
 {/if}
 
 <Dialog.Root bind:open={editOpen}>
-  <Dialog.Content class="sm:max-w-lg">
+  <!-- Breite adaptiv: bis sm volle Fensterbreite minus Rand (Basis-Komponente), darüber max-w-xl. -->
+  <Dialog.Content class="sm:max-w-xl">
     <Dialog.Header>
       <Dialog.Title>Leistung bearbeiten</Dialog.Title>
       <Dialog.Description>Metadaten der Leistung nachträglich anpassen.</Dialog.Description>
@@ -888,7 +1043,7 @@
             type="single"
             items={classes.map((c) => ({ value: String(c.id), label: c.name }))}
             value={idToValue(editClassId)}
-            onValueChange={(value) => (editClassId = valueToId(value))}
+            onValueChange={handleEditClassChange}
           >
             <Select.Trigger id="edit-class" size="sm" class="w-full">
               <Select.Value placeholder="Klasse wählen…" />
@@ -901,22 +1056,16 @@
           </Select.Root>
         </div>
         <div class="flex flex-col gap-1.5">
-          <Label for="edit-subject" class="text-xs text-muted-foreground">Fach</Label>
-          <Select.Root
-            type="single"
-            items={subjects.map((s) => ({ value: String(s.id), label: s.name }))}
-            value={idToValue(editSubjectId)}
-            onValueChange={(value) => (editSubjectId = valueToId(value))}
-          >
-            <Select.Trigger id="edit-subject" size="sm" class="w-full">
-              <Select.Value placeholder="Fach wählen…" />
-            </Select.Trigger>
-            <Select.Content>
-              {#each subjects as subject (subject.id)}
-                <Select.Item value={String(subject.id)} label={subject.name}>{subject.name}</Select.Item>
-              {/each}
-            </Select.Content>
-          </Select.Root>
+          <Label class="text-xs text-muted-foreground">Fach</Label>
+          <!-- Fach folgt aus der Klasse (Migration 0010: eine Klasse = ein Fach) -->
+          <p class="flex h-8 items-center gap-1.5 rounded-md border bg-muted/40 px-2 text-xs">
+            {#if editSubject}
+              <span class="size-2 shrink-0 rounded-full" style:background-color={editSubject.color} aria-hidden="true"></span>
+              {editSubject.name}
+            {:else}
+              <span class="text-muted-foreground">— Klasse wählen —</span>
+            {/if}
+          </p>
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="edit-kind" class="text-xs text-muted-foreground">Art</Label>
@@ -971,7 +1120,111 @@
             {/if}
           </div>
         </div>
+        <div class="col-span-2 flex flex-col gap-1.5">
+          <Label for="edit-input-mode" class="text-xs text-muted-foreground">Erfassung</Label>
+          <Select.Root
+            type="single"
+            items={inputModeOptions}
+            bind:value={editInputMode}
+          >
+            <Select.Trigger id="edit-input-mode" size="sm" class="w-full">
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content>
+              {#each inputModeOptions as option (option.value)}
+                <Select.Item value={option.value} label={option.label}>{option.label}</Select.Item>
+              {/each}
+            </Select.Content>
+          </Select.Root>
+        </div>
       </div>
+      {#if assessment && editInputMode !== assessment.input_mode}
+        <p role="alert" class="rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-400">
+          {#if editInputMode === "direct"}
+            Modus-Wechsel auf „Note direkt“: Aufgaben und eingetragene Punkte ({affectedTaskPoints ?? 0})
+            bleiben gespeichert, werden aber nicht mehr verwendet; die bisher berechneten Noten
+            bleiben als direkt erfasste Noten stehen. Im Klassenraster kann die Note danach direkt
+            bearbeitet werden.
+          {:else}
+            Modus-Wechsel auf „aus Punkten berechnet“: Die Noten werden erneut aus den
+            eingetragenen Punkten berechnet (unvollständige Punkte → keine Note).
+          {/if}
+        </p>
+      {/if}
+      {#if editInputMode === "direct"}
+        <p class="text-xs text-muted-foreground">
+          Einfache Leistung: Es werden keine Punkte und Aufgaben erfasst — die Note wird direkt im
+          Notenraster der Klasse eingetragen (Klassen → Übersicht).
+        </p>
+      {:else if editScheme?.kind === "grade"}
+        <div class="grid grid-cols-2 gap-3">
+          <div class="flex flex-col gap-1.5">
+            <Label
+              for="edit-grade1"
+              class="text-xs text-muted-foreground truncate"
+              title={`Schwelle „Note 1 ab X %“ (Prozent) — Schema „${editScheme.name}“`}
+            >
+              Note 1 ab X %
+            </Label>
+            <Input
+              id="edit-grade1"
+              type="text"
+              inputmode="decimal"
+              bind:value={editGrade1From}
+              aria-label={`Schwelle Note 1 ab X Prozent, Schema ${editScheme.name} (leer = Schema-Default)`}
+              class="h-8"
+            />
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <Label
+              for="edit-grade6"
+              class="text-xs text-muted-foreground truncate"
+              title={`Schwelle „Note 6 bis Y %“ (Prozent) — Schema „${editScheme.name}“`}
+            >
+              Note 6 bis Y %
+            </Label>
+            <Input
+              id="edit-grade6"
+              type="text"
+              inputmode="decimal"
+              bind:value={editGrade6Upto}
+              aria-label={`Schwelle Note 6 bis Y Prozent, Schema ${editScheme.name} (leer = Schema-Default)`}
+              class="h-8"
+            />
+          </div>
+        </div>
+        <p class="text-xs text-muted-foreground">
+          Schema „{editScheme.name}“: vorausgefüllt mit den effektiven Schwellen (Override bzw.
+          Schema-Default); leer lassen = Default der Klasse. Die Noten-Vorschau im Punkte-Raster
+          rechnet mit diesen Schwellen live mit.
+        </p>
+      {:else if editScheme?.kind === "points"}
+        <div class="flex flex-col gap-1.5">
+          <p class="text-xs text-muted-foreground">
+            Schema „{editScheme.name}“ (Notenpunkte): KMK-Tabelle, nicht übersteuerbar.
+          </p>
+          <div class="max-h-40 overflow-y-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow class="hover:bg-transparent">
+                  <TableHead class="h-7 px-2 text-xs">Punkte</TableHead>
+                  <TableHead class="h-7 px-2 text-right text-xs">ab Prozent</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {#each [...editScheme.thresholds].sort((a, b) => b.value - a.value) as t (t.value)}
+                  <TableRow>
+                    <TableCell class="px-2 py-0.5 text-xs tabular-nums">{formatNumDe(t.value)}</TableCell>
+                    <TableCell class="px-2 py-0.5 text-right text-xs tabular-nums">
+                      {formatNumDe(t.min_percent)} %
+                    </TableCell>
+                  </TableRow>
+                {/each}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+      {/if}
       {#if editError}
         <p role="alert" class="text-xs text-destructive">{editError}</p>
       {/if}

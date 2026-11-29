@@ -1,17 +1,22 @@
 <script lang="ts">
   import { goto } from "$app/navigation";
+  import { page } from "$app/state";
   import {
     addExam,
     errorMessage,
     listClasses,
     listExamOverview,
     listExams,
+    listGradingSchemes,
     listSubjects,
     weightPercent,
     type Class,
     type Exam,
+    type GradingScheme,
+    type InputMode,
     type Subject,
   } from "$lib/ipc";
+  import { formatNumDe, schemeGradeBoundaries } from "$lib/grading-model.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
@@ -45,6 +50,7 @@
 
   let classes = $state<Class[]>([]);
   let subjects = $state<Subject[]>([]);
+  let schemes = $state<GradingScheme[]>([]);
   let assessments = $state<Exam[]>([]);
 
   // Filterzeile.
@@ -63,12 +69,59 @@
   // Anlege-Dialog (shadcn Dialog) mit allen Metadaten.
   let createOpen = $state(false);
   let createError = $state<string | null>(null);
+  // true, wenn der Dialog über den Shortcut aus der Klassenübersicht (?create=1&class=<id>)
+  // geöffnet wurde: Die Klasse ist dann vorbelegt und im Dialog sichtbar, aber deaktiviert.
+  let createClassLocked = $state(false);
   let formClassId = $state<number | null>(null);
-  let formSubjectId = $state<number | null>(null);
   let formKind = $state(assessmentKinds[0]);
   let formDate = $state(todayIso());
   let formTitle = $state("");
   let formWeighting = $state<number | null>(1);
+  // Erfassungsmodus (Migration 0008): 'points' (berechnet aus Punkten, Default) oder
+  // 'direct' (einfache Leistung — Note direkt im Raster).
+  let formInputMode = $state<InputMode>("points");
+  // Schwellen-Overrides als Text-Entwürfe (Prozent); leer = Schema-Default.
+  let formGrade1From = $state("");
+  let formGrade6Upto = $state("");
+
+  /** Notenschema der im Anlege-Dialog gewählten Klasse (steuert Schwellenfelder/KMK-Referenz). */
+  const createScheme = $derived(
+    schemes.find(
+      (s) => s.id === classes.find((c) => c.id === formClassId)?.grading_scheme_id,
+    ) ?? null,
+  );
+
+  /** Fach der gewählten Klasse (Migration 0010: eine Klasse = ein Fach, nicht mehr wählbar). */
+  const formClass = $derived(classes.find((c) => c.id === formClassId) ?? null);
+  const formSubjectName = $derived(
+    formClass ? subjects.find((s) => s.id === formClass.subject_id)?.name ?? "—" : "—",
+  );
+
+  const inputModeOptions: { value: InputMode; label: string }[] = [
+    { value: "points", label: "Berechnete Leistung (aus Punkten)" },
+    { value: "direct", label: "Einfache Leistung (Note direkt)" },
+  ];
+
+  /** Schwellen-Entwürfe mit den Schema-Defaults der Klasse vorbelegen. */
+  function prefillThresholdDrafts(scheme: GradingScheme | null) {
+    if (scheme && scheme.kind === "grade") {
+      const [d1, d6] = schemeGradeBoundaries(scheme);
+      formGrade1From = formatNumDe(d1);
+      formGrade6Upto = formatNumDe(d6);
+    } else {
+      formGrade1From = "";
+      formGrade6Upto = "";
+    }
+  }
+
+  /** Parst einen Prozent-Entwurf: leer -> null, sonst Zahl in 0..=100; null bei ungültig. */
+  function parsePercentDraft(raw: string): number | null {
+    const text = raw.trim().replace(",", ".");
+    if (text === "") return null;
+    const n = Number(text);
+    if (!Number.isFinite(n) || n < 0 || n > 100) return null;
+    return n;
+  }
   // Live aufgelöste Prozentwirkung der Gewichtung im Anlege-Formular (debounced via Backend).
   let createPercent = $state<number | null>(null);
   // Prozentwirkung je Zeile der Liste, Schlüssel assessment.id.
@@ -106,35 +159,58 @@
       .sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id),
   );
 
-  // Start: Klassen, Fächer und alle Leistungen laden.
+  // Start: Klassen, Fächer, Notenschemata und alle Leistungen laden.
   // State wird erst nach dem ersten await geschrieben, daher läuft der Effekt nur einmal.
   $effect(() => {
     void (async () => {
       try {
-        const [loadedClasses, loadedSubjects, loadedAssessments] = await Promise.all([
+        const [loadedClasses, loadedSubjects, loadedSchemes, loadedAssessments] = await Promise.all([
           listClasses(),
           listSubjects(),
+          listGradingSchemes(),
           listExams(),
         ]);
         classes = loadedClasses;
         subjects = loadedSubjects;
+        schemes = loadedSchemes;
         assessments = loadedAssessments;
         error = null;
         await loadRowPercents(loadedAssessments);
+        // Shortcut aus der Klassenübersicht (?create=1&class=<id>): Anlege-Dialog direkt mit
+        // der Klasse vorbelegen. Parameter werden nach dem ersten await gelesen (damit der
+        // Effekt nur einmal läuft) und anschließend aus der URL entfernt, damit ein Reload
+        // den Dialog nicht erneut öffnet.
+        const params = page.url.searchParams;
+        if (params.get("create") === "1") {
+          const requested = Number(params.get("class"));
+          const preset = loadedClasses.some((c) => c.id === requested) ? requested : null;
+          openCreateDialog(preset);
+          await goto("/assessments", { replaceState: true, noScroll: true, keepFocus: true });
+        }
       } catch (e) {
         error = errorMessage(e);
       }
     })();
   });
 
-  function openCreateDialog() {
+  /**
+   * Öffnet den Anlege-Dialog. Mit `presetClassId` (Shortcut aus der Klassenübersicht) wird
+   * die Klasse vorbelegt und gegen Änderung gesperrt; ohne Vorgabe bleibt die Klasse wählbar.
+   */
+  function openCreateDialog(presetClassId: number | null = null) {
     createError = null;
     formDate = todayIso();
     formKind = assessmentKinds[0];
     formTitle = "";
     formWeighting = 1;
-    formClassId ??= classes[0]?.id ?? null;
-    formSubjectId ??= subjects[0]?.id ?? null;
+    formInputMode = "points";
+    createClassLocked = presetClassId !== null;
+    if (presetClassId !== null) {
+      formClassId = presetClassId;
+    } else {
+      formClassId ??= classes[0]?.id ?? null;
+    }
+    prefillThresholdDrafts(createScheme);
     createPercent = null;
     scheduleCreatePercent();
     createOpen = true;
@@ -143,19 +219,35 @@
   async function handleCreate(event: SubmitEvent) {
     event.preventDefault();
     const classId = formClassId;
-    const subjectId = formSubjectId;
-    if (classId === null || subjectId === null) {
-      createError = "Bitte Klasse und Fach auswählen.";
+    if (classId === null || !formClass) {
+      createError = "Bitte eine Klasse auswählen.";
       return;
+    }
+    // Schwellen nur bei 'points' + 'grade'-Schema übergeben; sonst null (Backend normalisiert ohnehin).
+    let grade1From: number | null = null;
+    let grade6Upto: number | null = null;
+    if (formInputMode === "points" && createScheme?.kind === "grade") {
+      grade1From = parsePercentDraft(formGrade1From);
+      grade6Upto = parsePercentDraft(formGrade6Upto);
+      if (formGrade1From.trim() !== "" && grade1From === null) {
+        createError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein.";
+        return;
+      }
+      if (formGrade6Upto.trim() !== "" && grade6Upto === null) {
+        createError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein.";
+        return;
+      }
     }
     try {
       const created = await addExam({
-        subjectId,
         classId,
         date: formDate,
         kind: formKind,
         title: formTitle.trim() || null,
         weighting: formWeighting,
+        inputMode: formInputMode,
+        grade1From,
+        grade6Upto,
       });
       createOpen = false;
       assessments = await listExams();
@@ -212,17 +304,16 @@
    */
   function scheduleCreatePercent() {
     const classId = formClassId;
-    const subjectId = formSubjectId;
     const w = formWeighting;
     clearTimeout(percentTimer);
-    if (classId === null || subjectId === null || w === null || !Number.isFinite(w) || w <= 0) {
+    if (classId === null || w === null || !Number.isFinite(w) || w <= 0) {
       createPercent = null;
       return;
     }
     percentTimer = setTimeout(() => {
       void (async () => {
         try {
-          createPercent = await weightPercent(classId, subjectId, w, null, null);
+          createPercent = await weightPercent(classId, w, null, null);
         } catch {
           createPercent = null;
         }
@@ -237,7 +328,7 @@
         async (e) =>
           [
             e.id,
-            await weightPercent(e.class_id, e.subject_id, e.weighting, null, e.weighting).catch(
+            await weightPercent(e.class_id, e.weighting, null, e.weighting).catch(
               () => null,
             ),
           ] as const,
@@ -258,7 +349,7 @@
 
 <div class="flex flex-wrap items-center justify-between gap-2">
   <h1 class="text-lg font-semibold tracking-tight">Leistungen</h1>
-  <Button onclick={openCreateDialog}>
+  <Button onclick={() => openCreateDialog()}>
     <PlusIcon /> Leistung anlegen
   </Button>
 </div>
@@ -405,7 +496,8 @@
 </section>
 
 <Dialog.Root bind:open={createOpen}>
-  <Dialog.Content class="sm:max-w-lg">
+  <!-- Breite adaptiv: bis sm volle Fensterbreite minus Rand (Basis-Komponente), darüber max-w-xl. -->
+  <Dialog.Content class="sm:max-w-xl">
     <Dialog.Header>
       <Dialog.Title>Leistung anlegen</Dialog.Title>
       <Dialog.Description>
@@ -420,8 +512,10 @@
             type="single"
             items={classes.map((c) => ({ value: String(c.id), label: c.name }))}
             value={idToValue(formClassId)}
+            disabled={createClassLocked}
             onValueChange={(value) => {
               formClassId = valueToId(value);
+              prefillThresholdDrafts(createScheme);
               scheduleCreatePercent();
             }}
           >
@@ -434,27 +528,26 @@
               {/each}
             </Select.Content>
           </Select.Root>
+          {#if createClassLocked}
+            <p class="text-xs text-muted-foreground">
+              Klasse über den Shortcut aus der Klassenübersicht vorbelegt — hier nicht änderbar.
+            </p>
+          {/if}
         </div>
         <div class="flex flex-col gap-1.5">
-          <Label for="create-subject" class="text-xs text-muted-foreground">Fach</Label>
-          <Select.Root
-            type="single"
-            items={subjects.map((s) => ({ value: String(s.id), label: s.name }))}
-            value={idToValue(formSubjectId)}
-            onValueChange={(value) => {
-              formSubjectId = valueToId(value);
-              scheduleCreatePercent();
-            }}
-          >
-            <Select.Trigger id="create-subject" size="sm" class="w-full">
-              <Select.Value placeholder="Fach wählen…" />
-            </Select.Trigger>
-            <Select.Content>
-              {#each subjects as subject (subject.id)}
-                <Select.Item value={String(subject.id)} label={subject.name}>{subject.name}</Select.Item>
-              {/each}
-            </Select.Content>
-          </Select.Root>
+          <Label class="text-xs text-muted-foreground">Fach</Label>
+          <!-- Fach folgt aus der Klasse (Migration 0010: eine Klasse = ein Fach) -->
+          <p class="flex h-8 items-center gap-1.5 rounded-md border bg-muted/40 px-2 text-xs">
+            {#if formClass}
+              {@const formSubjectColor = subjects.find((s) => s.id === formClass.subject_id)?.color}
+              {#if formSubjectColor}
+                <span class="size-2 shrink-0 rounded-full" style:background-color={formSubjectColor} aria-hidden="true"></span>
+              {/if}
+              {formSubjectName}
+            {:else}
+              <span class="text-muted-foreground">— Klasse wählen —</span>
+            {/if}
+          </p>
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="create-kind" class="text-xs text-muted-foreground">Art</Label>
@@ -509,10 +602,101 @@
             {/if}
           </div>
         </div>
+        <div class="col-span-2 flex flex-col gap-1.5">
+          <Label for="create-input-mode" class="text-xs text-muted-foreground">Erfassung</Label>
+          <Select.Root
+            type="single"
+            items={inputModeOptions}
+            bind:value={formInputMode}
+          >
+            <Select.Trigger id="create-input-mode" size="sm" class="w-full">
+              <Select.Value />
+            </Select.Trigger>
+            <Select.Content>
+              {#each inputModeOptions as option (option.value)}
+                <Select.Item value={option.value} label={option.label}>{option.label}</Select.Item>
+              {/each}
+            </Select.Content>
+          </Select.Root>
+        </div>
       </div>
-      {#if classes.length === 0 || subjects.length === 0}
+      {#if formInputMode === "direct"}
         <p class="text-xs text-muted-foreground">
-          Es muss mindestens eine Klasse und ein Fach existieren, bevor eine Leistung angelegt werden kann.
+          Einfache Leistung: Es werden keine Punkte und Aufgaben erfasst — die Note wird direkt im
+          Notenraster der Klasse eingetragen (Klassen → Übersicht).
+        </p>
+      {:else if createScheme?.kind === "grade"}
+        <div class="grid grid-cols-2 gap-3">
+          <div class="flex flex-col gap-1.5">
+            <Label
+              for="create-grade1"
+              class="text-xs text-muted-foreground truncate"
+              title={`Schwelle „Note 1 ab X %“ (Prozent) — Schema „${createScheme.name}“`}
+            >
+              Note 1 ab X %
+            </Label>
+            <Input
+              id="create-grade1"
+              type="text"
+              inputmode="decimal"
+              bind:value={formGrade1From}
+              aria-label={`Schwelle Note 1 ab X Prozent, Schema ${createScheme.name} (leer = Schema-Default)`}
+              class="h-8"
+            />
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <Label
+              for="create-grade6"
+              class="text-xs text-muted-foreground truncate"
+              title={`Schwelle „Note 6 bis Y %“ (Prozent) — Schema „${createScheme.name}“`}
+            >
+              Note 6 bis Y %
+            </Label>
+            <Input
+              id="create-grade6"
+              type="text"
+              inputmode="decimal"
+              bind:value={formGrade6Upto}
+              aria-label={`Schwelle Note 6 bis Y Prozent, Schema ${createScheme.name} (leer = Schema-Default)`}
+              class="h-8"
+            />
+          </div>
+        </div>
+        <p class="text-xs text-muted-foreground">
+          Schema „{createScheme.name}“: Felder mit den Schema-Defaults vorausgefüllt; leer lassen =
+          Default der Klasse verwenden. Die Noten-Vorschau bei der Punkterfassung rechnet mit diesen
+          Schwellen live mit.
+        </p>
+      {:else if createScheme?.kind === "points"}
+        <div class="flex flex-col gap-1.5">
+          <p class="text-xs text-muted-foreground">
+            Schema „{createScheme.name}“ (Notenpunkte): KMK-Tabelle, nicht übersteuerbar.
+          </p>
+          <div class="max-h-40 overflow-y-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow class="hover:bg-transparent">
+                  <TableHead class="h-7 px-2 text-xs">Punkte</TableHead>
+                  <TableHead class="h-7 px-2 text-right text-xs">ab Prozent</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {#each [...createScheme.thresholds].sort((a, b) => b.value - a.value) as t (t.value)}
+                  <TableRow>
+                    <TableCell class="px-2 py-0.5 text-xs tabular-nums">{formatNumDe(t.value)}</TableCell>
+                    <TableCell class="px-2 py-0.5 text-right text-xs tabular-nums">
+                      {formatNumDe(t.min_percent)} %
+                    </TableCell>
+                  </TableRow>
+                {/each}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+      {/if}
+      {#if classes.length === 0}
+        <p class="text-xs text-muted-foreground">
+          Es muss mindestens eine Klasse existieren, bevor eine Leistung angelegt werden kann.
         </p>
       {/if}
       {#if createError}
@@ -520,7 +704,7 @@
       {/if}
       <Dialog.Footer>
         <Button type="button" variant="outline" onclick={() => (createOpen = false)}>Abbrechen</Button>
-        <Button type="submit" disabled={classes.length === 0 || subjects.length === 0}>
+        <Button type="submit" disabled={classes.length === 0}>
           Anlegen
         </Button>
       </Dialog.Footer>
