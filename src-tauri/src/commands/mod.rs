@@ -2771,10 +2771,14 @@ pub fn delete_exam(state: State<'_, AppState>, id: i64) -> Result<(), String> {
 // ---------- Noten ----------
 
 /// Setzt die Note einer Leistung direkt (Upsert in grades) — Erfassungsweg für
-/// Leistungen mit input_mode 'direct' (Raster onBlur). `note` ist OPTIONAL und
-/// zweistufig: `None` = Kommentar (grades.note) wird NICHT angefasst (der onBlur-Upsert
-/// darf einen bestehenden Noten-Kommentar nicht wischen), `Some(text)` = Kommentar
-/// setzen (Leerstring nach Trim = löschen/NULL). Validierung: max. MAX_NOTE_LEN Zeichen.
+/// Leistungen mit input_mode 'direct' (Raster onBlur). Leistungen mit
+/// input_mode 'points' werden abgelehnt: Deren grades-Zeilen (exam_id NOT NULL)
+/// sind derived state und werden ausschließlich über den Recompute-Pfad
+/// (set_task_points, Aufgaben-/Leistungs-Änderungen) geschrieben.
+/// `note` ist OPTIONAL und zweistufig: `None` = Kommentar (grades.note) wird NICHT
+/// angefasst (der onBlur-Upsert darf einen bestehenden Noten-Kommentar nicht wischen),
+/// `Some(text)` = Kommentar setzen (Leerstring nach Trim = löschen/NULL).
+/// Validierung: max. MAX_NOTE_LEN Zeichen.
 #[tauri::command]
 pub fn set_grade(
     state: State<'_, AppState>,
@@ -2801,6 +2805,22 @@ fn set_grade_impl(
         return Err(format!(
             "Keine Klassenarbeit mit der ID {exam_id} gefunden."
         ));
+    }
+    // Konsistenzregel: Bei input_mode 'points' sind grades-Zeilen mit exam_id NOT NULL
+    // derived state (Recompute-Pfad) — direkte Noteneingabe ist nur bei 'direct' erlaubt.
+    // Die Prüfung gilt für den Erfassungsmodus der Leistung, unabhängig vom Aufgabenstand.
+    let input_mode_raw: String = conn
+        .query_row(
+            "SELECT input_mode FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if InputMode::parse(&input_mode_raw) == Some(InputMode::Points) {
+        return Err(
+            "Für diese Leistung wird die Note aus den erfassten Punkten berechnet. Direkte Noteneingabe ist nur bei Erfassungsmodus „Note direkt“ möglich."
+                .to_string(),
+        );
     }
     if !student_exists(conn, student_id)? {
         return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
@@ -5402,6 +5422,33 @@ mod tests {
         conn
     }
 
+    /// Wie seeded_points_conn, aber die Leistung ist input_mode 'direct' (einfache
+    /// Leistung): keine Aufgaben, keine Punkte — die Note wird direkt erfasst.
+    fn seeded_direct_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute("INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing'), (3, 1, 'Grace', 'Hopper')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, input_mode)
+             VALUES (1, 1, 1, '2024-01-10', 'Mündlich', 1.0, 'direct')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
     fn grade_value(conn: &Connection, exam_id: i64, student_id: i64) -> Option<f64> {
         conn.query_row(
             "SELECT value FROM grades WHERE exam_id = ?1 AND student_id = ?2",
@@ -5534,28 +5581,82 @@ mod tests {
     }
 
     #[test]
-    fn set_grade_upsert_preserves_note_when_note_param_is_none() {
-        let mut conn = seeded_points_conn();
-        recompute_all_exam_grades(&conn, 1).unwrap();
-        set_grade_note_impl(&mut conn, 1, 1, Some("Kommentar".to_string())).unwrap();
+    fn set_grade_upsert_for_direct_exam_preserves_note_when_note_param_is_none() {
+        let mut conn = seeded_direct_conn();
 
-        // onBlur-Upsert OHNE note-Parameter (None): Wert ändert sich, Kommentar bleibt erhalten.
-        let g = set_grade_impl(&mut conn, 1, 1, 2.0, None).unwrap();
+        // INSERT mit note -> gesetzt.
+        let g = set_grade_impl(&mut conn, 1, 1, 2.0, Some("Kommentar".to_string())).unwrap();
         assert_eq!(g.value, 2.0);
         assert_eq!(g.note.as_deref(), Some("Kommentar"));
 
+        // onBlur-Upsert OHNE note-Parameter (None): Wert ändert sich, Kommentar bleibt erhalten.
+        let g = set_grade_impl(&mut conn, 1, 1, 2.5, None).unwrap();
+        assert_eq!(g.value, 2.5);
+        assert_eq!(g.note.as_deref(), Some("Kommentar"));
+
         // Mit note-Parameter: Kommentar wird gesetzt bzw. (leer) gelöscht.
-        let g = set_grade_impl(&mut conn, 1, 1, 2.5, Some("neu".to_string())).unwrap();
+        let g = set_grade_impl(&mut conn, 1, 1, 3.0, Some("neu".to_string())).unwrap();
         assert_eq!(g.note.as_deref(), Some("neu"));
-        let g = set_grade_impl(&mut conn, 1, 1, 3.0, Some("".to_string())).unwrap();
+        let g = set_grade_impl(&mut conn, 1, 1, 3.5, Some("".to_string())).unwrap();
         assert_eq!(g.note, None);
-        assert_eq!(g.value, 3.0);
+        assert_eq!(g.value, 3.5);
 
         // INSERT ohne note -> NULL; mit note -> gesetzt.
         let g = set_grade_impl(&mut conn, 1, 3, 4.0, None).unwrap();
         assert_eq!(g.note, None);
         let g = set_grade_impl(&mut conn, 1, 2, 4.5, Some("steht".to_string())).unwrap();
         assert_eq!(g.note.as_deref(), Some("steht"));
+    }
+
+    #[test]
+    fn set_grade_rejects_points_exam_with_and_without_tasks() {
+        let mut conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+
+        // Punkte-Leistung MIT Aufgaben: set_grade wird abgelehnt, der bestehende
+        // Recompute-Wert bleibt unverändert.
+        let err = set_grade_impl(&mut conn, 1, 2, 2.0, None).unwrap_err();
+        assert_eq!(
+            err,
+            "Für diese Leistung wird die Note aus den erfassten Punkten berechnet. Direkte Noteneingabe ist nur bei Erfassungsmodus „Note direkt“ möglich."
+        );
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+
+        // Punkte-Leistung OHNE Aufgaben (exam 2, Default input_mode 'points'):
+        // Die Ablehnung gilt für den Modus, nicht für den Aufgabenstand.
+        conn.execute(
+            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
+             VALUES (2, 1, 1, '2024-01-11', 'Test', 1.0, 30.0)",
+            [],
+        )
+        .unwrap();
+        let err = set_grade_impl(&mut conn, 2, 1, 3.0, Some("manuell".to_string())).unwrap_err();
+        assert_eq!(
+            err,
+            "Für diese Leistung wird die Note aus den erfassten Punkten berechnet. Direkte Noteneingabe ist nur bei Erfassungsmodus „Note direkt“ möglich."
+        );
+        // Kein grades-Eintrag entstanden.
+        assert_eq!(grade_value(&conn, 2, 1), None);
+        assert_eq!(
+            scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 2"),
+            0
+        );
+    }
+
+    #[test]
+    fn set_grade_note_still_works_on_computed_points_grade() {
+        let mut conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+
+        // Kommentar zu einer berechneten 'points'-Note: set_grade_note bleibt erlaubt,
+        // der berechnete Wert bleibt unverändert.
+        let g = set_grade_note_impl(&mut conn, 1, 1, Some("  sehr sauber  ".to_string())).unwrap();
+        assert_eq!(g.value, 1.0);
+        assert_eq!(g.note.as_deref(), Some("sehr sauber"));
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+        assert_eq!(grade_note(&conn, 1, 1).as_deref(), Some("sehr sauber"));
     }
 
     #[test]
