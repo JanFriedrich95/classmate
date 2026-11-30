@@ -4,7 +4,7 @@
   import type { Class } from "$lib/ipc";
   import type { ClassActions } from "$lib/class-actions.svelte.js";
   import EllipsisVerticalIcon from "@lucide/svelte/icons/ellipsis-vertical";
-  import ClipboardListIcon from "@lucide/svelte/icons/clipboard-list";
+  import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import ArchiveIcon from "@lucide/svelte/icons/archive";
   import ArchiveRestoreIcon from "@lucide/svelte/icons/archive-restore";
@@ -52,7 +52,7 @@
         void goto(`/classes/${cls.id}/score`);
       }}
     >
-      <ClipboardListIcon /> Klassenliste (Score)
+      <ChartColumnIcon /> Klassen-Score
     </button>
     {#if archived}
       <button

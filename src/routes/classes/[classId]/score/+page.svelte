@@ -152,7 +152,7 @@
       <!-- Kopf: Klasse, Schema, Schülerzahl, Stichtag — fach-los vorangestellt. -->
       <header class="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <p class="text-sm font-medium text-muted-foreground">Score · Klassenliste</p>
+          <p class="text-sm font-medium text-muted-foreground">Klassen-Score</p>
           <h1 class="flex items-center gap-2 text-3xl font-semibold tracking-tight">
             <span class="size-4 shrink-0 rounded-full" style:background-color={classColor} aria-hidden="true"></span>
             Klasse {data.class_name}

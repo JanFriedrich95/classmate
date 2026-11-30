@@ -303,7 +303,7 @@ export function classSchemeImpact(classId: number, newSchemeId: number): Promise
 // ---------- Klassen ----------
 
 /**
- * Klassenliste. Standardmäßig nur aktive Klassen (`archived = false`); mit
+ * Liste der Klassen. Standardmäßig nur aktive Klassen (`archived = false`); mit
  * `includeArchived = true` zusätzlich die archivierten (Archiv-Bereich auf /classes/archive).
  */
 export function listClasses(includeArchived = false): Promise<Class[]> {

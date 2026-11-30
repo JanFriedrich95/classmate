@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Component } from "svelte";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
   import {
@@ -70,7 +71,8 @@
   import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
-  import ClipboardListIcon from "@lucide/svelte/icons/clipboard-list";
+  import Table2Icon from "@lucide/svelte/icons/table-2";
+  import UsersIcon from "@lucide/svelte/icons/users";
   import NotebookPenIcon from "@lucide/svelte/icons/notebook-pen";
   import MessageSquareIcon from "@lucide/svelte/icons/message-square";
   import StickyNoteIcon from "@lucide/svelte/icons/sticky-note";
@@ -79,9 +81,10 @@
 
   type View = "students" | "overview";
 
-  const viewTabs: { id: View; label: string }[] = [
-    { id: "students", label: "Schüler" },
-    { id: "overview", label: "Übersicht" },
+  // Ansichts-Tabs der Klasse — jedes Tab mit Icon (Größe/Abstand vereinheitlicht über die Button-Basis).
+  const viewTabs: { id: View; label: string; icon: Component }[] = [
+    { id: "students", label: "Schüler", icon: UsersIcon },
+    { id: "overview", label: "Übersicht", icon: Table2Icon },
   ];
 
   /** Ziel eines Schüler-Kommentars — Schülerliste (Student) und Raster-Zeile (ClassOverviewRow) teilen diese Struktur. */
@@ -436,7 +439,8 @@
       loadedForClassId = null;
       return;
     }
-    if (loadedForClassId !== classId) {
+    const classChanged = loadedForClassId !== classId;
+    if (classChanged) {
       // Klassenwechsel: Szenario-Ausschlüsse sind sitzungslokal je Klasse.
       excludedExamIds = [];
       loadedForClassId = classId;
@@ -451,6 +455,11 @@
       if (seq !== classDataSeq) return;
       students = loadedStudents;
       overview = loadedOverview;
+      if (classChanged) {
+        // Standard-Tab beim Öffnen der Klasse: mit Schülern „Übersicht", ohne „Schüler"
+        // (aus den ohnehin geladenen listStudents-Daten; manuelle Tab-Wahl danach unberührt).
+        view = loadedStudents.length > 0 ? "overview" : "students";
+      }
       rebuildGradeDrafts();
       error = null;
     } catch (e) {
@@ -1133,9 +1142,9 @@
           variant="ghost"
           size="sm"
           href={`/classes/${selectedClassId}/score`}
-          title="Klassenliste (Score): voraussichtliche Endnoten aller Schüler je Fach"
+          title="Klassen-Score: voraussichtliche Endnoten aller Schüler je Fach"
         >
-          <ClipboardListIcon /> Klassenliste
+          <ChartColumnIcon /> Klassen-Score
         </Button>
         {#each viewTabs as tab (tab.id)}
           <Button
@@ -1144,7 +1153,7 @@
             aria-pressed={view === tab.id}
             onclick={() => (view = tab.id)}
           >
-            {tab.label}
+            <tab.icon /> {tab.label}
           </Button>
         {/each}
       </div>

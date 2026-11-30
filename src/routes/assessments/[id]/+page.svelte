@@ -376,7 +376,7 @@
     }
     try {
       // listExams mit includeArchived: Leistungen archivierter Klassen müssen über das
-      // Archiv auflösbar bleiben; die Klassenliste für Dropdowns bleibt auf aktive beschränkt.
+      // Archiv auflösbar bleiben; die Klassenauswahl für Dropdowns bleibt auf aktive beschränkt.
       const [loadedClasses, loadedAllClasses, loadedSubjects, loadedSchemes, loadedAssessments] =
         await Promise.all([
           listClasses(),
