@@ -1107,14 +1107,19 @@ fn exam_effective_thresholds(
     }
 }
 
-/// Punktwert eines Schülers: muss im Bereich 0..=max_points der Aufgabe liegen.
+/// Punktwert eines Schülers: muss endlich und nicht negativ sein. Werte ÜBER dem
+/// `max_points` der Aufgabe sind als Bonuspunkte zulässig und werden unverändert
+/// gespeichert (das Frontend zeigt dazu eine Warnung, kein Block); die Note ergibt
+/// sich über den Prozentwert — bei > 100 % die Bestnote der Skala (siehe
+/// `grading::value_from_percent`). Nur die Untergrenze (negativ) und Nicht-Zahlen
+/// bleiben strikt invalide.
 fn valid_task_points(points: f64, max_points: f64) -> Result<f64, String> {
     if !points.is_finite() {
         return Err("Punktzahl muss eine gültige Zahl sein.".to_string());
     }
-    if !(0.0..=max_points).contains(&points) {
+    if points < 0.0 {
         return Err(format!(
-            "Punktzahl muss zwischen 0 und {max_points} liegen."
+            "Punktzahl darf nicht negativ sein (erlaubt: 0 bis {max_points} und darüber für Bonuspunkte)."
         ));
     }
     Ok(points)
@@ -3549,9 +3554,10 @@ pub fn delete_exam_task(state: State<'_, AppState>, id: i64) -> Result<(), Strin
 // ---------- Punkte je Aufgabe ----------
 
 /// Setzt den Punktwert eines Schülers für eine Aufgabe (Upsert) oder entfernt ihn mit
-/// `points = NULL`. Validierung: 0 <= Punkte <= max_points der Aufgabe. Anschließend wird
-/// die Note der Leistung neu berechnet und als Upsert in `grades` geschrieben; bei
-/// fehlenden Punkten ergibt das keine Note (NULL).
+/// `points = NULL`. Validierung: Punkte >= 0 und endlich; Bonuspunkte über dem
+/// max_points der Aufgabe sind erlaubt und werden so gespeichert (Warnung im Frontend).
+/// Anschließend wird die Note der Leistung neu berechnet und als Upsert in `grades`
+/// geschrieben; bei fehlenden Punkten ergibt das keine Note (NULL).
 #[tauri::command]
 pub fn set_task_points(
     state: State<'_, AppState>,
@@ -5366,18 +5372,51 @@ mod tests {
     }
 
     #[test]
-    fn task_points_must_be_within_task_max() {
+    fn task_points_allow_bonus_but_not_negative() {
         assert_eq!(valid_task_points(0.0, 10.0).unwrap(), 0.0);
         assert_eq!(valid_task_points(10.0, 10.0).unwrap(), 10.0);
         assert_eq!(valid_task_points(7.5, 10.0).unwrap(), 7.5);
+        // Bonuspunkte über dem Aufgaben-Maximum sind valide und werden unverändert übernommen.
+        assert_eq!(valid_task_points(10.5, 10.0).unwrap(), 10.5);
+        assert_eq!(valid_task_points(27.0, 25.0).unwrap(), 27.0);
+        // Negative Werte und Nicht-Zahlen bleiben strikt invalide.
         assert!(valid_task_points(-0.5, 10.0).is_err());
-        assert!(valid_task_points(10.5, 10.0).is_err());
+        assert!(valid_task_points(-1.0, 10.0).is_err());
         assert!(valid_task_points(f64::NAN, 10.0).is_err());
         assert!(valid_task_points(f64::INFINITY, 10.0).is_err());
         assert!(valid_task_max_points(0.0).is_err());
         assert!(valid_task_max_points(-1.0).is_err());
         assert!(valid_task_max_points(f64::INFINITY).is_err());
         assert_eq!(valid_task_max_points(12.5).unwrap(), 12.5);
+    }
+
+    #[test]
+    fn bonus_points_yield_best_grade_above_100_percent() {
+        // Bonuspunkte: Summe über max_points -> Prozentwert > 100 % -> Bestnote der Skala.
+        let conn = seeded_points_conn();
+        // Ada: Aufgabe 1 mit 27 statt max 25 (Bonus), Aufgabe 2 voll -> Summe 42/40 = 105 %.
+        conn.execute(
+            "UPDATE task_points SET points = 27.0 WHERE task_id = 1 AND student_id = 1",
+            [],
+        )
+        .unwrap();
+        recompute_exam_grade(&conn, 1, 1).unwrap();
+        // Schema "Noten (1-6)": 105 % -> Note 1,0 (Bestnote), nicht gekappt/negativ gekemmert.
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+        // Der gespeicherte Punktwert bleibt so erhalten, wie er erfasst wurde.
+        let p: f64 = conn
+            .query_row(
+                "SELECT points FROM task_points WHERE task_id = 1 AND student_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(p, 27.0);
+        // Punktsumme und Prozentwert in der Übersicht: 42 und 105 % (nicht auf 100 gekappt).
+        let overview = exam_point_overview_impl(&conn, 1).unwrap();
+        let ada = overview.rows.iter().find(|r| r.student_id == 1).unwrap();
+        assert_eq!(ada.sum, Some(42.0));
+        assert_eq!(ada.grade, Some(1.0));
     }
 
     /// Baut eine In-Memory-DB mit komplettem Schema (alle Migrationen) und einem

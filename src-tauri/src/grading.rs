@@ -8,8 +8,9 @@
 //! Rundung: `weighted_average` liefert den exakten f64-Mittelwert (keine Rundung);
 //! die Anzeige rundet scheme-abhängig (Frontend `grading-model.ts`).
 //!
-//! Notenschemata: `value_from_percent` rechnet einen Prozentwert (0..=100) über die
-//! Schwellentabelle eines Schemas in einen Schema-Wert um — für beide `kind`-Richtungen
+//! Notenschemata: `value_from_percent` rechnet einen Prozentwert (0..=100, darüber als
+//! Bonuspunkte -> Bestnote) über die Schwellentabelle eines Schemas in einen Schema-Wert
+//! um — für beide `kind`-Richtungen
 //! ('grade': kleiner ist besser; 'points': größer ist besser). `is_valid_scheme_value`
 //! prüft, ob ein Notenwert auf der Skala (min/max/step) liegt. `SchemeKind::is_better`
 //! bzw. `compare_best_first` liefern die Richtungslogik für Sortierung und Farbskala.
@@ -172,13 +173,15 @@ pub fn round_percent(mode: RoundingMode, percent: f64) -> f64 {
     }
 }
 
-/// Prozentwert (0..=100) aus Punktsumme und Nenner. Liefert `None`, wenn die Summe
-/// oder der Nenner nicht endlich ist oder der Nenner <= 0 ist.
+/// Prozentwert aus Punktsumme und Nenner. Liefert `None`, wenn die Summe oder der
+/// Nenner nicht endlich ist oder der Nenner <= 0 ist. Werte über 100 % sind erlaubt
+/// (Bonuspunkte: Summe > Nenner) und werden NICHT nach oben gekappt; negative Summen
+/// werden auf 0 % gekappt (negative Punkte sind in der Eingabvalidierung unzulässig).
 pub fn percent_from_points(sum_points: f64, denominator: f64) -> Option<f64> {
     if !sum_points.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
         return None;
     }
-    Some((sum_points / denominator * 100.0).clamp(0.0, 100.0))
+    Some((sum_points / denominator * 100.0).max(0.0))
 }
 
 /// Prüft, ob `value` auf der Skala des Schemas liegt: endlich, innerhalb
@@ -199,7 +202,7 @@ pub fn is_valid_scheme_value(min_value: f64, max_value: f64, step: f64, value: f
     (k - k.round()).abs() <= 1e-6
 }
 
-/// Wandelt einen Prozentwert (0..=100) über die Schwellentabelle in einen Schema-Wert um.
+/// Wandelt einen Prozentwert über die Schwellentabelle in einen Schema-Wert um.
 /// `thresholds` sind `(value, min_percent)`-Paare.
 ///
 /// Schwellenregel: Eine Zeile ist erreicht, wenn der (ggf. gerundete) Prozentwert die
@@ -209,6 +212,11 @@ pub fn is_valid_scheme_value(min_value: f64, max_value: f64, step: f64, value: f
 /// (Halbschritt an der Grenze -> schlechtere Note, z. B. 97,5 % -> 1,25). Gewählt wird der
 /// BESTE erreichte Wert (grade: kleinster, points: größter); ist keine Zeile erreicht,
 /// ist der schlechteste Wert der Skala erreicht (grade: max_value, points: min_value).
+///
+/// Prozentwerte über 100 % (Bonuspunkte) werden NICHT gekappt: Sie erreichen jede
+/// Schwelle <= 100 % und liefern damit die Bestnote der Skala (grade: min_value,
+/// points: max_value) — ohne Fehlschlag oder negative Klammerung der Interpolation.
+/// Negative Prozentwerte erreichen keine Schwelle und liefern den schlechtesten Wert.
 /// Liefert `None` nur bei nicht-endlichem Prozentwert.
 pub fn value_from_percent(
     kind: SchemeKind,
@@ -221,7 +229,7 @@ pub fn value_from_percent(
     if !percent.is_finite() {
         return None;
     }
-    let p = round_percent(rounding_mode, percent.clamp(0.0, 100.0));
+    let p = round_percent(rounding_mode, percent);
     let reached = |min_percent: f64| match kind {
         SchemeKind::Points => p >= min_percent - PERCENT_EPS,
         SchemeKind::Grade => p > min_percent + PERCENT_EPS,
@@ -554,11 +562,50 @@ mod tests {
         assert_eq!(percent_from_points(40.0, 40.0), Some(100.0));
         assert_eq!(percent_from_points(15.0, 40.0), Some(37.5));
         assert_eq!(percent_from_points(0.0, 40.0), Some(0.0));
-        // Clamping über 100 % hinaus und ungültige Nenner.
-        assert_eq!(percent_from_points(45.0, 40.0), Some(100.0));
+        // Über 100 % (Bonuspunkte) wird NICHT gekappt; negative Summen kappen auf 0 %.
+        assert_eq!(percent_from_points(45.0, 40.0), Some(112.5));
+        assert_eq!(percent_from_points(27.0, 25.0), Some(108.0));
+        assert_eq!(percent_from_points(-5.0, 40.0), Some(0.0));
+        // Ungültige Nenner.
         assert_eq!(percent_from_points(5.0, 0.0), None);
         assert_eq!(percent_from_points(5.0, -1.0), None);
         assert_eq!(percent_from_points(f64::NAN, 40.0), None);
+    }
+
+    #[test]
+    fn value_from_percent_above_100_percent_yields_best_value() {
+        // Bonuspunkte: > 100 % darf die Schwellen-Interpolation nicht fehlschlagen lassen
+        // oder negativ klammern — Ergebnis ist die Bestnote der Skala (points: max_value,
+        // grade: min_value).
+        let kmk = kmk_thresholds();
+        let f_points = |p: f64| {
+            value_from_percent(SchemeKind::Points, RoundingMode::None, 0.0, 15.0, &kmk, p)
+        };
+        assert_eq!(f_points(100.0), Some(15.0));
+        assert_eq!(f_points(108.0), Some(15.0));
+        assert_eq!(f_points(112.5), Some(15.0));
+        assert_eq!(f_points(1000.0), Some(15.0));
+        // Mit Aufrunden (BW): ceil(100,4) = 101 -> ebenfalls Bestnote.
+        assert_eq!(
+            value_from_percent(
+                SchemeKind::Points,
+                RoundingMode::Ceil,
+                0.0,
+                15.0,
+                &kmk,
+                100.4
+            ),
+            Some(15.0)
+        );
+        let noten = noten_thresholds();
+        let f_grade = |p: f64| {
+            value_from_percent(SchemeKind::Grade, RoundingMode::None, 1.0, 6.0, &noten, p)
+        };
+        assert_eq!(f_grade(100.0), Some(1.0));
+        assert_eq!(f_grade(108.0), Some(1.0));
+        // Negativer Prozentwert: keine Schwelle erreicht -> schlechtester Wert.
+        assert_eq!(f_points(-5.0), Some(0.0));
+        assert_eq!(f_grade(-5.0), Some(6.0));
     }
 
     #[test]

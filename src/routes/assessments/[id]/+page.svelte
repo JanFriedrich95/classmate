@@ -35,6 +35,7 @@
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { cn } from "$lib/utils.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
+  import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -87,10 +88,13 @@
   let editDate = $state("");
   let editTitle = $state("");
   let editWeighting = $state<number | null>(1);
-  // Erfassungsmodus (Migration 0008) und Schwellen-Overrides (Text-Entwürfe, leer = Default).
+  // Erfassungsmodus (Migration 0008) und Schwellen-Overrides in PROZENT (null = Default);
+  // die Einheit (Prozent/Punkte) ist reine Anzeige in GradeThresholdFields.
   let editInputMode = $state<InputMode>("points");
-  let editGrade1From = $state("");
-  let editGrade6Upto = $state("");
+  let editGrade1From = $state<number | null>(null);
+  let editGrade6Upto = $state<number | null>(null);
+  // Welches Schwellenfeld zuletzt eine ungültige Eingabe enthielt.
+  let editThresholdInvalid = $state<"grade1" | "grade6" | null>(null);
   // Prozentwirkung der Gewichtung im Kopf (bestehend) und im Edit-Dialog (live, debounced).
   let headerPercent = $state<number | null>(null);
   let editPercent = $state<number | null>(null);
@@ -118,6 +122,13 @@
   const rows = $derived(overview?.rows ?? []);
   // Summe der Aufgaben-Maxima als Vergleichswert zum Notenschlüssel.
   const tasksMaxSum = $derived(tasks.reduce((acc, t) => acc + t.max_points, 0));
+  // Nenner für die Summen-Warnung (Bonuspunkte): max_points, hilfsweise Summe der
+  // Aufgaben-Maxima — gleiche Regel wie bei der Notenberechnung (schemeValueForSumLocal).
+  const pointsDenominator = $derived.by(() => {
+    const mp = overview?.max_points ?? null;
+    if (mp !== null && Number.isFinite(mp) && mp > 0) return mp;
+    return tasksMaxSum > 0 ? tasksMaxSum : null;
+  });
   // Ist die Leistung eine direkte Leistung (Note direkt im Raster, Migration 0008)?
   const isDirect = $derived(assessment?.input_mode === "direct");
   // Effektive Schwellentabelle der Leistung (pro-Leistungs-Overrides bei 'points' + 'grade').
@@ -309,25 +320,17 @@
     );
   }
 
-  /** Parst einen Prozent-Entwurf: leer -> null, sonst Zahl in 0..=100; null bei ungültig. */
-  function parsePercentDraft(raw: string): number | null {
-    const text = raw.trim().replace(",", ".");
-    if (text === "") return null;
-    const n = Number(text);
-    if (!Number.isFinite(n) || n < 0 || n > 100) return null;
-    return n;
-  }
-
-  /** Schwellen-Entwürfe vorbelegen: gespeicherter Override, sonst Schema-Default der Klasse. */
+  /** Schwellen vorbelegen (in Prozent): gespeicherter Override, sonst Schema-Default der Klasse. */
   function prefillEditThresholds(scheme: GradingScheme | null, exam: Exam) {
     if (scheme && scheme.kind === "grade") {
       const [d1, d6] = schemeGradeBoundaries(scheme);
-      editGrade1From = exam.grade1_from !== null ? formatNumDe(exam.grade1_from) : formatNumDe(d1);
-      editGrade6Upto = exam.grade6_upto !== null ? formatNumDe(exam.grade6_upto) : formatNumDe(d6);
+      editGrade1From = exam.grade1_from !== null ? exam.grade1_from : d1;
+      editGrade6Upto = exam.grade6_upto !== null ? exam.grade6_upto : d6;
     } else {
-      editGrade1From = "";
-      editGrade6Upto = "";
+      editGrade1From = null;
+      editGrade6Upto = null;
     }
+    editThresholdInvalid = null;
   }
 
   /** Parst eine Punkte-Eingabe: leer -> null (Eintrag entfernen), sonst Zahl; ungültig -> error. */
@@ -337,6 +340,23 @@
     if (!Number.isFinite(n)) return { error: true };
     return { value: n };
   }
+
+  /** true, wenn die Zelle das Maximum der Aufgabe überschreitet (Bonuspunkte -> Warnung). */
+  function cellOverMax(row: ExamPointOverviewRow, taskIndex: number): boolean {
+    const p = row.points[taskIndex];
+    const task = tasks[taskIndex];
+    return p !== null && task !== undefined && p > task.max_points;
+  }
+
+  /** true, wenn die Punktsumme den Nenner (max_points) überschreitet (Bonuspunkte -> Warnung). */
+  function sumOverMax(row: ExamPointOverviewRow): boolean {
+    return row.sum !== null && pointsDenominator !== null && row.sum > pointsDenominator;
+  }
+
+  /** Irgendeine Zelle/Summe über dem Maximum? Steuert den Summen-Hinweis unter dem Raster. */
+  const anyOverMax = $derived(
+    rows.some((r) => sumOverMax(r) || tasks.some((_, i) => cellOverMax(r, i))),
+  );
 
   // Staleness-Guard: nur die zuletzt gestartete Ladung darf State schreiben.
   let loadSeq = 0;
@@ -433,16 +453,18 @@
     let grade1From: number | null = null;
     let grade6Upto: number | null = null;
     if (editInputMode === "points" && editScheme?.kind === "grade") {
-      grade1From = parsePercentDraft(editGrade1From);
-      grade6Upto = parsePercentDraft(editGrade6Upto);
-      if (editGrade1From.trim() !== "" && grade1From === null) {
-        editError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein.";
+      // Einheit (Prozent/Punkte) und Umrechnung liegen in GradeThresholdFields; die Werte
+      // sind bereits Prozent. Schwellen bleiben strikt 0..=100 (bzw. 0..maxPoints in Punkten).
+      if (editThresholdInvalid === "grade1") {
+        editError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis max_points).";
         return;
       }
-      if (editGrade6Upto.trim() !== "" && grade6Upto === null) {
-        editError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein.";
+      if (editThresholdInvalid === "grade6") {
+        editError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis max_points).";
         return;
       }
+      grade1From = editGrade1From;
+      grade6Upto = editGrade6Upto;
     }
     try {
       await updateExam(current.id, {
@@ -617,7 +639,9 @@
     row.grade = grade;
   }
 
-  /** Speichert eine Punktezelle per onBlur; leer entfernt den Eintrag, fehlende Werte bleiben leer. */
+  /** Speichert eine Punktezelle per onBlur; leer entfernt den Eintrag, fehlende Werte bleiben leer.
+   *  Bonuspunkte über dem Aufgaben-Maximum sind erlaubt (amber Warnung in der Zelle, Speichern
+   *  klappt); negative Punkte werden blockiert. */
   async function handlePointBlur(row: ExamPointOverviewRow, taskIndex: number) {
     const o = overview;
     const task = o?.tasks[taskIndex];
@@ -635,6 +659,13 @@
       return;
     }
     const value = parsed.value;
+    // Negative Punkte bleiben strikt invalide (Block, kein Speichern) — nur die
+    // Obergrenze (max_points) ist als Bonuspunkte erlaubt.
+    if (value !== null && value < 0) {
+      pointError = "Punktzahl darf nicht negativ sein.";
+      restore();
+      return;
+    }
     if (value === stored) {
       // Unverändert: nur Anzeige normalisieren, kein Schreibzugriff.
       drafts[key] = value === null ? "" : formatNum(value);
@@ -889,6 +920,8 @@
                 </TableCell>
                 {#each tasks as task, i (task.id)}
                   {@const key = `${row.student_id}:${task.id}`}
+                  {@const overMax = cellOverMax(row, i)}
+                  {@const entered = row.points[i]}
                   <TableCell class="px-1 py-1 text-center">
                     <Input
                       type="text"
@@ -896,11 +929,27 @@
                       aria-label={`Punkte für ${row.first_name} ${row.last_name}, Aufgabe ${task.nr}`}
                       bind:value={drafts[key]}
                       onblur={() => void handlePointBlur(row, i)}
-                      class="h-7 w-16 px-1 text-center tabular-nums"
+                      title={overMax && entered !== null
+                        ? `${formatNum(entered)}/${formatNum(task.max_points)} Punkte (über Maximum)`
+                        : undefined}
+                      class={cn(
+                        "h-7 w-16 px-1 text-center tabular-nums",
+                        overMax &&
+                          "border-amber-500/50 bg-amber-500/10 text-amber-700 focus-visible:border-amber-500/50 focus-visible:ring-amber-500/20 dark:text-amber-400",
+                      )}
                     />
                   </TableCell>
                 {/each}
-                <TableCell class="px-2 py-1 text-right tabular-nums">
+                {@const overSum = sumOverMax(row)}
+                <TableCell
+                  class={cn(
+                    "px-2 py-1 text-right tabular-nums",
+                    overSum && "font-medium text-amber-700 dark:text-amber-400",
+                  )}
+                  title={overSum && row.sum !== null && pointsDenominator !== null
+                    ? `${formatNum(row.sum)}/${formatNum(pointsDenominator)} Punkte (über Maximum)`
+                    : undefined}
+                >
                   {row.sum === null ? "—" : formatNum(row.sum)}
                 </TableCell>
                 <TableCell
@@ -916,6 +965,12 @@
             {/each}
           </TableBody>
         </Table>
+        {#if anyOverMax}
+          <p class="mt-2 text-xs text-amber-700 dark:text-amber-400">
+            Hinweis: Werte über dem Maximum sind Bonuspunkte und werden so gespeichert — bei über
+            100 % ergibt sich die Bestnote der Skala.
+          </p>
+        {/if}
       {/if}
     </div>
   </section>
@@ -1157,46 +1212,18 @@
           Notenraster der Klasse eingetragen (Klassen → Übersicht).
         </p>
       {:else if editScheme?.kind === "grade"}
-        <div class="grid grid-cols-2 gap-3">
-          <div class="flex flex-col gap-1.5">
-            <Label
-              for="edit-grade1"
-              class="text-xs text-muted-foreground truncate"
-              title={`Schwelle „Note 1 ab X %“ (Prozent) — Schema „${editScheme.name}“`}
-            >
-              Note 1 ab X %
-            </Label>
-            <Input
-              id="edit-grade1"
-              type="text"
-              inputmode="decimal"
-              bind:value={editGrade1From}
-              aria-label={`Schwelle Note 1 ab X Prozent, Schema ${editScheme.name} (leer = Schema-Default)`}
-              class="h-8"
-            />
-          </div>
-          <div class="flex flex-col gap-1.5">
-            <Label
-              for="edit-grade6"
-              class="text-xs text-muted-foreground truncate"
-              title={`Schwelle „Note 6 bis Y %“ (Prozent) — Schema „${editScheme.name}“`}
-            >
-              Note 6 bis Y %
-            </Label>
-            <Input
-              id="edit-grade6"
-              type="text"
-              inputmode="decimal"
-              bind:value={editGrade6Upto}
-              aria-label={`Schwelle Note 6 bis Y Prozent, Schema ${editScheme.name} (leer = Schema-Default)`}
-              class="h-8"
-            />
-          </div>
-        </div>
+        <GradeThresholdFields
+          scheme={editScheme}
+          maxPoints={assessment?.max_points ?? null}
+          bind:grade1From={editGrade1From}
+          bind:grade6Upto={editGrade6Upto}
+          bind:invalidField={editThresholdInvalid}
+        />
         <p class="text-xs text-muted-foreground">
           Schema „{editScheme.name}“: vorausgefüllt mit den effektiven Schwellen (Override bzw.
           Schema-Default); leer lassen = Default der Klasse. Die Noten-Vorschau im Punkte-Raster
-          rechnet mit diesen Schwellen live mit.
+          rechnet mit diesen Schwellen live mit. Gespeichert werden die Schwellen immer als
+          Prozentsatz.
         </p>
       {:else if editScheme?.kind === "points"}
         <div class="flex flex-col gap-1.5">

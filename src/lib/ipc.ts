@@ -667,7 +667,7 @@ export interface StudentScoreExam {
   points: (number | null)[];
   /** Punktsumme — nur wenn für alle Aufgaben Punkte vorliegen, sonst null. */
   sum_points: number | null;
-  /** Prozentwert der Punktsumme (0..=100); null ohne vollständige Summe/bestimmbaren Nenner. */
+  /** Prozentwert der Punktsumme (>= 0, bei Bonuspunkten auch > 100); null ohne vollständige Summe/bestimmbaren Nenner. */
   percent: number | null;
   /** Schema-Wert der Note (Note bzw. Notenpunkte); null, wenn keine Note vorliegt. */
   value: number | null;

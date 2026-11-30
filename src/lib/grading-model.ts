@@ -13,12 +13,16 @@ export function roundPercent(mode: RoundingMode, percent: number): number {
   return mode === "ceil" ? Math.ceil(percent) : percent;
 }
 
-/** Prozentwert (0..=100) aus Punktsumme und Nenner; null bei ungültigem Nenner. */
+/**
+ * Prozentwert aus Punktsumme und Nenner; null bei ungültigem Nenner. Werte über 100 %
+ * sind erlaubt (Bonuspunkte: Summe > Nenner) und werden NICHT nach oben gekappt;
+ * negative Summen werden auf 0 % gekappt — gespiegelt zu `percent_from_points`.
+ */
 export function percentFromPoints(sumPoints: number, denominator: number): number | null {
   if (!Number.isFinite(sumPoints) || !Number.isFinite(denominator) || denominator <= 0) {
     return null;
   }
-  return Math.min(100, Math.max(0, (sumPoints / denominator) * 100));
+  return Math.max(0, (sumPoints / denominator) * 100);
 }
 
 /** Prüft, ob `value` auf der Skala liegt: in [min, max] und auf dem Schritt-Raster. */
@@ -35,6 +39,9 @@ export function isValidSchemeValue(min: number, max: number, step: number, value
  * Wandelt einen Prozentwert über die Schwellentabelle in einen Schema-Wert um.
  * `thresholds` sind { value, min_percent }-Paare. Gewählt wird der BESTE erreichte Wert
  * (grade: kleinster, points: größter); keiner erreicht -> schlechtester Wert der Skala.
+ * Prozentwerte über 100 % (Bonuspunkte) werden nicht gekappt: Sie erreichen jede
+ * Schwelle <= 100 % und liefern die Bestnote der Skala — gespiegelt zu
+ * `value_from_percent` in grading.rs.
  */
 export function valueFromPercent(
   kind: SchemeKind,
@@ -45,7 +52,7 @@ export function valueFromPercent(
   percent: number,
 ): number | null {
   if (!Number.isFinite(percent)) return null;
-  const p = roundPercent(roundingMode, Math.min(100, Math.max(0, percent)));
+  const p = roundPercent(roundingMode, percent);
   const reached = (minPercent: number) =>
     kind === "points" ? p >= minPercent - PERCENT_EPS : p > minPercent + PERCENT_EPS;
   let best: number | null = null;

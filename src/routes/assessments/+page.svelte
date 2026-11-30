@@ -19,6 +19,7 @@
   import { formatNumDe, schemeGradeBoundaries } from "$lib/grading-model.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
+  import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -80,9 +81,14 @@
   // Erfassungsmodus (Migration 0008): 'points' (berechnet aus Punkten, Default) oder
   // 'direct' (einfache Leistung — Note direkt im Raster).
   let formInputMode = $state<InputMode>("points");
-  // Schwellen-Overrides als Text-Entwürfe (Prozent); leer = Schema-Default.
-  let formGrade1From = $state("");
-  let formGrade6Upto = $state("");
+  // Notenschlüssel: erreichbare Punkte gesamt (optional, nur bei 'points').
+  let formMaxPoints = $state<number | null>(null);
+  // Schwellen-Overrides in PROZENT (null = Schema-Default); die Einheit (Prozent/Punkte)
+  // ist reine Anzeige in der Komponente GradeThresholdFields.
+  let formGrade1From = $state<number | null>(null);
+  let formGrade6Upto = $state<number | null>(null);
+  // Welches Schwellenfeld zuletzt eine ungültige Eingabe enthielt.
+  let formThresholdInvalid = $state<"grade1" | "grade6" | null>(null);
 
   /** Notenschema der im Anlege-Dialog gewählten Klasse (steuert Schwellenfelder/KMK-Referenz). */
   const createScheme = $derived(
@@ -102,25 +108,17 @@
     { value: "direct", label: "Einfache Leistung (Note direkt)" },
   ];
 
-  /** Schwellen-Entwürfe mit den Schema-Defaults der Klasse vorbelegen. */
+  /** Schwellen-Werte mit den Schema-Defaults der Klasse vorbelegen (in Prozent). */
   function prefillThresholdDrafts(scheme: GradingScheme | null) {
     if (scheme && scheme.kind === "grade") {
       const [d1, d6] = schemeGradeBoundaries(scheme);
-      formGrade1From = formatNumDe(d1);
-      formGrade6Upto = formatNumDe(d6);
+      formGrade1From = d1;
+      formGrade6Upto = d6;
     } else {
-      formGrade1From = "";
-      formGrade6Upto = "";
+      formGrade1From = null;
+      formGrade6Upto = null;
     }
-  }
-
-  /** Parst einen Prozent-Entwurf: leer -> null, sonst Zahl in 0..=100; null bei ungültig. */
-  function parsePercentDraft(raw: string): number | null {
-    const text = raw.trim().replace(",", ".");
-    if (text === "") return null;
-    const n = Number(text);
-    if (!Number.isFinite(n) || n < 0 || n > 100) return null;
-    return n;
+    formThresholdInvalid = null;
   }
   // Live aufgelöste Prozentwirkung der Gewichtung im Anlege-Formular (debounced via Backend).
   let createPercent = $state<number | null>(null);
@@ -204,6 +202,7 @@
     formTitle = "";
     formWeighting = 1;
     formInputMode = "points";
+    formMaxPoints = null;
     createClassLocked = presetClassId !== null;
     if (presetClassId !== null) {
       formClassId = presetClassId;
@@ -227,16 +226,27 @@
     let grade1From: number | null = null;
     let grade6Upto: number | null = null;
     if (formInputMode === "points" && createScheme?.kind === "grade") {
-      grade1From = parsePercentDraft(formGrade1From);
-      grade6Upto = parsePercentDraft(formGrade6Upto);
-      if (formGrade1From.trim() !== "" && grade1From === null) {
-        createError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein.";
+      // Die Felder selbst (Einheit Prozent/Punkte, Umrechnung) liegen in GradeThresholdFields;
+      // hier nur die serverseitige Schwelle: Prozent 0..=100 bzw. 0..maxPoints im Punkt-Modus.
+      if (formThresholdInvalid === "grade1") {
+        createError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis „Erreichbare Punkte gesamt“).";
         return;
       }
-      if (formGrade6Upto.trim() !== "" && grade6Upto === null) {
-        createError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein.";
+      if (formThresholdInvalid === "grade6") {
+        createError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis „Erreichbare Punkte gesamt“).";
         return;
       }
+      grade1From = formGrade1From;
+      grade6Upto = formGrade6Upto;
+    }
+    // Notenschlüssel: leer = nicht gesetzt; sonst positive Zahl (Backend validiert).
+    let maxPoints: number | null = null;
+    if (formInputMode === "points") {
+      if (formMaxPoints !== null && (!Number.isFinite(formMaxPoints) || formMaxPoints <= 0)) {
+        createError = "„Erreichbare Punkte gesamt“ muss eine positive Zahl sein oder leer bleiben.";
+        return;
+      }
+      maxPoints = formMaxPoints;
     }
     try {
       const created = await addExam({
@@ -245,6 +255,7 @@
         kind: formKind,
         title: formTitle.trim() || null,
         weighting: formWeighting,
+        maxPoints,
         inputMode: formInputMode,
         grade1From,
         grade6Upto,
@@ -602,6 +613,21 @@
             {/if}
           </div>
         </div>
+        {#if formInputMode === "points"}
+          <div class="flex flex-col gap-1.5">
+            <Label for="create-max-points" class="text-xs text-muted-foreground">Erreichbare Punkte gesamt</Label>
+            <Input
+              id="create-max-points"
+              type="number"
+              step="any"
+              min="0"
+              bind:value={formMaxPoints}
+              placeholder="optional"
+              aria-label="Erreichbare Punkte gesamt (max_points, Nenner für den Prozentwert; optional)"
+              class="h-8"
+            />
+          </div>
+        {/if}
         <div class="col-span-2 flex flex-col gap-1.5">
           <Label for="create-input-mode" class="text-xs text-muted-foreground">Erfassung</Label>
           <Select.Root
@@ -626,46 +652,17 @@
           Notenraster der Klasse eingetragen (Klassen → Übersicht).
         </p>
       {:else if createScheme?.kind === "grade"}
-        <div class="grid grid-cols-2 gap-3">
-          <div class="flex flex-col gap-1.5">
-            <Label
-              for="create-grade1"
-              class="text-xs text-muted-foreground truncate"
-              title={`Schwelle „Note 1 ab X %“ (Prozent) — Schema „${createScheme.name}“`}
-            >
-              Note 1 ab X %
-            </Label>
-            <Input
-              id="create-grade1"
-              type="text"
-              inputmode="decimal"
-              bind:value={formGrade1From}
-              aria-label={`Schwelle Note 1 ab X Prozent, Schema ${createScheme.name} (leer = Schema-Default)`}
-              class="h-8"
-            />
-          </div>
-          <div class="flex flex-col gap-1.5">
-            <Label
-              for="create-grade6"
-              class="text-xs text-muted-foreground truncate"
-              title={`Schwelle „Note 6 bis Y %“ (Prozent) — Schema „${createScheme.name}“`}
-            >
-              Note 6 bis Y %
-            </Label>
-            <Input
-              id="create-grade6"
-              type="text"
-              inputmode="decimal"
-              bind:value={formGrade6Upto}
-              aria-label={`Schwelle Note 6 bis Y Prozent, Schema ${createScheme.name} (leer = Schema-Default)`}
-              class="h-8"
-            />
-          </div>
-        </div>
+        <GradeThresholdFields
+          scheme={createScheme}
+          maxPoints={formMaxPoints}
+          bind:grade1From={formGrade1From}
+          bind:grade6Upto={formGrade6Upto}
+          bind:invalidField={formThresholdInvalid}
+        />
         <p class="text-xs text-muted-foreground">
           Schema „{createScheme.name}“: Felder mit den Schema-Defaults vorausgefüllt; leer lassen =
           Default der Klasse verwenden. Die Noten-Vorschau bei der Punkterfassung rechnet mit diesen
-          Schwellen live mit.
+          Schwellen live mit. Gespeichert werden die Schwellen immer als Prozentsatz.
         </p>
       {:else if createScheme?.kind === "points"}
         <div class="flex flex-col gap-1.5">
