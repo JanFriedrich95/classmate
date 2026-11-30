@@ -18,10 +18,12 @@
 //!   — reine View-Daten. `show_comments = false`: Kommentarspalten/-boxen entfallen;
 //!   `color_grades = false`: neutrale Textdarstellung der Noten.
 //! - Gestaltung orientiert sich am bisherigen HTML-Export: Kopf mit Klasse/Schüler, Fach
-//!   mit Farbpunkt, Schema, Stichtag; Notenliste/Matrix mit Farbstufen g0–g5 (gespiegelt
-//!   zu SCORE_COLOR_LEVELS, Formatierung in score_format.rs); Aufgaben-Breakdown;
-//!   Einzelnoten-Tabelle; A4 mit wiederholten Tabellenkopfzeilen (table.header) und
-//!   Seitenzahlen im Fuß.
+//!   mit Farbpunkt, Stichtag (Klassen-Template zusätzlich mit Schema-Zeile); Notenliste/
+//!   Matrix mit Farbstufen g0–g5 (gespiegelt zu SCORE_COLOR_LEVELS, Formatierung in
+//!   score_format.rs); Aufgaben-Breakdown; Einzelnoten-Tabelle; A4 mit wiederholten
+//!   Tabellenkopfzeilen (table.header) und Fußzeile mit Exportdatum + Seitenzahlen
+//!   (ohne App-Namen). Schüler-Template: ohne „Score“-Kicker, Schema-Zeile und
+//!   Gesamtübersicht-Kachel, dafür Abschnitt „Übersicht“ mit der voraussichtlichen Endnote.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -282,7 +284,7 @@ fn write_pdf_file(target_path: &str, pdf: &[u8]) -> Result<String, String> {
 // ---------- Typst-Quellgenerierung ----------
 
 /// Vordefinierte Farben/Helfer + Seiten-Setup (A4, Kopfzeile ab Seite 2, Fußzeile mit
-/// Seitenzahlen „x / y“ und Stichtag). Platzhalter @TITLE@/@HEADER@/@FOOTER@/@LEVELS@
+/// Exportdatum und Seitenzahlen „x / y“). Platzhalter @TITLE@/@HEADER@/@FOOTER@/@LEVELS@
 /// werden ersetzt.
 const PRELUDE: &str = r##"#let c-ink = rgb("#171717")
 #let c-muted = rgb("#737373")
@@ -341,9 +343,11 @@ fn level_arrays_typst() -> String {
 
 /// Baut die Präambel (Seiten-Setup inkl. Kopf-/Fußzeile). `title` ist der Dokumenttitel,
 /// `header_line` die Kopfzeile ab Seite 2, `stichtag` der formatierte Stichtag (TT.MM.JJJJ).
+/// Fußzeile (beide Varianten): Exportdatum (= Stichtag der Datenlage) + Seitenzahlen,
+/// ohne App-Namen.
 fn prelude(title: &str, header_line: &str, stichtag: &str) -> String {
     let footer = format!(
-        "ClassMate · Stichtag: {} · Seite #counter(page).display(\"1 / 1\", both: true)",
+        "Exportdatum: {} · Seite #counter(page).display(\"1 / 1\", both: true)",
         typst_escape(stichtag)
     );
     PRELUDE
@@ -608,7 +612,6 @@ fn build_class_matrix(ov: &ClassScoreOverview, view: &ExportView, s: &mut String
 // ---------- Schüler-Score ----------
 
 fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
-    let scheme = &ov.scheme;
     let color = effective_color_expr(&ov.class_color, &ov.subject_color);
     let mut s = prelude(
         &format!(
@@ -622,18 +625,16 @@ fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
         &view.stichtag,
     );
 
-    s.push_str("#text(size: 9pt, fill: c-muted)[Score]\n");
     s.push_str(&format!(
-        "= [{}, {}]\n",
+        "= {}, {}\n",
         typst_escape(&ov.last_name),
         typst_escape(&ov.first_name)
     ));
     s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · {} · Stichtag: {}]\n",
+        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · Stichtag: {}]\n",
         typst_escape(&ov.class_name),
         typst_escape(&ov.subject_name),
         if ov.archived { " #badge-archived" } else { "" },
-        schema_meta(scheme),
         typst_escape(&view.stichtag)
     ));
 
@@ -648,15 +649,6 @@ fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
             typst_escape_lines(c)
         ));
     }
-
-    // Gesamtübersicht: Kachel mit der voraussichtlichen Endnote.
-    s.push_str("== Gesamtübersicht\n");
-    s.push_str("#text(size: 8pt, fill: c-muted)[— voraussichtliche Endnote]\n");
-    s.push_str(&format!(
-        "#box(inset: 8pt, width: 46mm, stroke: 0.5pt + c-cellline, radius: 4pt)[#text(size: 9pt)[{}]#linebreak(){}#linebreak()#text(size: 8pt, fill: c-muted)[Voraussichtliche Endnote]]\n",
-        typst_escape(&ov.subject_name),
-        chip_call_big(scheme, ov.average, view.color_grades)
-    ));
 
     if ov.average.is_none() {
         s.push_str(&format!(
@@ -688,7 +680,7 @@ fn chip_call_big(scheme: &GradingScheme, value: Option<f64>, color_grades: bool)
 
 fn build_student_detail(ov: &StudentScoreOverview, view: &ExportView, s: &mut String) {
     let scheme = &ov.scheme;
-    s.push_str(&format!("== {}\n", typst_escape(&ov.subject_name)));
+    s.push_str("== Übersicht\n");
     s.push_str(&format!(
         "#text(size: 9pt, fill: c-muted)[Voraussichtliche Endnote:  {}]\n",
         chip_call_big(scheme, ov.average, view.color_grades)
@@ -960,6 +952,10 @@ mod tests {
         assert!(src.contains("Lovelace, Ada"));
         assert!(src.contains("Turing, Alan"));
         assert!(src.contains("Stichtag: 29.11.2026"));
+        // Klassen-Template behält die Schema-Zeile; Fußzeile: Exportdatum, ohne App-Namen.
+        assert!(src.contains("Schema „"), "Schema-Zeile im Klassen-Kopf fehlt");
+        assert!(src.contains("Exportdatum: 29.11.2026"), "Footer-Exportdatum fehlt");
+        assert!(!src.contains("ClassMate ·"), "App-Name im Footer noch da");
         // Farbskala an: Note 1,0 (Ada) ist Stufe 0, Note 4,25 (Alan) ist Stufe 3.
         assert!(src.contains("#chip(\"1,0\", 0)"), "g0-Chip fehlt: {src}");
         assert!(src.contains("#chip(\"4,25\", 3)"), "g3-Chip fehlt");
@@ -1002,8 +998,19 @@ mod tests {
         let src = build_typst_source(&conn, "student", 1, &view(true, true)).unwrap();
         assert!(src.contains("Lovelace, Ada"));
         assert!(src.contains("Klasse 10a"));
-        assert!(src.contains("Gesamtübersicht"));
+        // Kopf: Name ohne Klammern als Überschrift, kein „Score“-Kicker, keine Schema-Zeile.
+        assert!(src.contains("= Lovelace, Ada"), "Überschrift ohne Klammern fehlt");
+        assert!(!src.contains("= [Lovelace, Ada]"), "Klammern um den Namen noch da");
+        assert!(!src.contains("[Score]"), "„Score“-Kicker noch da");
+        assert!(!src.contains("Schema „"), "Schema-Zeile im Schüler-Kopf noch da");
+        // Gesamtübersicht-Kachel entfernt, Endnote bleibt in „Übersicht“ erhalten.
+        assert!(!src.contains("Gesamtübersicht"), "Gesamtübersicht noch da");
+        assert!(src.contains("== Übersicht"), "Abschnitt „Übersicht“ fehlt");
+        assert!(src.contains("Voraussichtliche Endnote:"));
         assert!(src.contains("Schüler\\-Kommentar & Co"));
+        // Fußzeile: Exportdatum statt Stichtag, ohne App-Namen.
+        assert!(src.contains("Exportdatum: 29.11.2026"), "Footer-Exportdatum fehlt");
+        assert!(!src.contains("ClassMate ·"), "App-Name im Footer noch da");
         // Aufgaben-Breakdown und Punktsumme der Klausur (25+15 von 40).
         assert!(src.contains("Aufgabe 1: 25 \\/ 25"), "Breakdown fehlt");
         assert!(src.contains("Aufgabe 2: 15 \\/ 15"));
