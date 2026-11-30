@@ -15,6 +15,7 @@
   import ClassCard from "$lib/components/class-card.svelte";
   import ClassCardMenu from "$lib/components/class-card-menu.svelte";
   import ClassActionDialogs from "$lib/components/class-action-dialogs.svelte";
+  import AddSubjectButton from "$lib/components/add-subject-button.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
@@ -235,26 +236,37 @@
       </div>
       <div class="flex flex-col gap-1.5">
         <Label for="new-class-subject" class="text-xs text-muted-foreground">Fach (Pflicht)</Label>
-        <Select.Root
-          type="single"
-          items={classesState.subjects.map((s) => ({ value: String(s.id), label: s.name }))}
-          value={newClassSubjectId === null ? "" : String(newClassSubjectId)}
-          onValueChange={(value) => {
-            newClassSubjectId = value === "" ? null : Number(value);
-          }}
-        >
-          <Select.Trigger id="new-class-subject" size="sm" class="w-full" aria-label="Fach der neuen Klasse">
-            <Select.Value placeholder="Fach wählen…" />
-          </Select.Trigger>
-          <Select.Content>
-            {#each classesState.subjects as subject (subject.id)}
-              <Select.Item value={String(subject.id)} label={subject.name}>
-                <span class="mr-1.5 inline-block size-2 rounded-full" style:background-color={subject.color} aria-hidden="true"></span>
-                {subject.name}
-              </Select.Item>
-            {/each}
-          </Select.Content>
-        </Select.Root>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <div class="min-w-0 flex-1">
+            <Select.Root
+              type="single"
+              items={classesState.subjects.map((s) => ({ value: String(s.id), label: s.name }))}
+              value={newClassSubjectId === null ? "" : String(newClassSubjectId)}
+              onValueChange={(value) => {
+                newClassSubjectId = value === "" ? null : Number(value);
+              }}
+            >
+              <Select.Trigger id="new-class-subject" size="sm" class="w-full" aria-label="Fach der neuen Klasse">
+                <Select.Value placeholder="Fach wählen…" />
+              </Select.Trigger>
+              <Select.Content>
+                {#each classesState.subjects as subject (subject.id)}
+                  <Select.Item value={String(subject.id)} label={subject.name}>
+                    <span class="mr-1.5 inline-block size-2 rounded-full" style:background-color={subject.color} aria-hidden="true"></span>
+                    {subject.name}
+                  </Select.Item>
+                {/each}
+              </Select.Content>
+            </Select.Root>
+          </div>
+          <!-- Fach direkt anlegen (Popover); das neue Fach wird im Select automatisch gewählt. -->
+          <AddSubjectButton onCreated={(subject) => (newClassSubjectId = subject.id)} />
+        </div>
+        {#if classesState.subjects.length === 0}
+          <p class="text-xs text-muted-foreground">
+            Noch kein Fach angelegt — lege über „Fach anlegen“ direkt eines an.
+          </p>
+        {/if}
       </div>
       <div class="flex flex-col gap-1.5">
         <Label class="text-xs text-muted-foreground">Farbe</Label>
