@@ -25,7 +25,6 @@
     TableRow,
   } from "$lib/components/ui/table/index.js";
   import ScoreExportButton from "$lib/components/score-export-button.svelte";
-  import ScorePrintHeader from "$lib/components/score-print-header.svelte";
   import { stichtagDe, type ScoreExportStatus } from "$lib/score-export.js";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
   import StickyNoteIcon from "@lucide/svelte/icons/sticky-note";
@@ -43,7 +42,7 @@
   /** Toggle „Kommentare anzeigen“ (Default AUS, nur pro Seitenaufruf — keine Persistenz). */
   let showComments = $state(false);
 
-  /** Stichtag = Datum der Anzeige, lokal als TT.MM.JJJJ (für Druck-Kopfzeile/Export). */
+  /** Stichtag = Datum der Anzeige, lokal als TT.MM.JJJJ (für den PDF-Export). */
   const stichtag = stichtagDe();
 
   async function load(cId: number, sId: number) {
@@ -151,7 +150,7 @@
 <div class="flex flex-col gap-5">
   <a
     href={`/classes/${classId}`}
-    class="inline-flex w-fit items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline print:hidden"
+    class="inline-flex w-fit items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
   >
     <ArrowLeftIcon class="size-4" />
     Zurück zur Klasse {data?.class_name ?? ""}
@@ -186,10 +185,6 @@
     </div>
   {:else if data}
     <article class="flex flex-col gap-6">
-      <!-- Druck-only Kopf-/Fußzeile je Seite (auf dem Bildschirm ausgeblendet). -->
-      <ScorePrintHeader
-        text={`Score · ${data.last_name}, ${data.first_name} · Klasse ${data.class_name} · Stichtag: ${stichtag}`}
-      />
       <!-- Kopf: Schüler, Klasse, Notenschema — fach-los vorangestellt. -->
       <header class="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -213,7 +208,7 @@
             {/if}
           </p>
         </div>
-        <div class="flex items-center gap-2 print:hidden">
+        <div class="flex items-center gap-2">
           <Switch id="show-comments" bind:checked={showComments} size="sm" />
           <Label for="show-comments" class="text-sm font-normal text-muted-foreground">
             Kommentare anzeigen
@@ -244,7 +239,7 @@
           <span class="font-normal text-muted-foreground">— voraussichtliche Endnote</span>
         </h2>
         <div class="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
-          <Card.Root size="sm" class="break-inside-avoid">
+          <Card.Root size="sm">
             <Card.Content class="gap-1">
               <p class="truncate text-sm font-medium">{data.subject_name}</p>
               <p

@@ -808,10 +808,10 @@ export function classScoreOverview(classId: number): Promise<ClassScoreOverview>
   return call<ClassScoreOverview>("class_score_overview", { classId });
 }
 
-// ---------- Score-Export (HTML-Datei, Plan B des PDF-Exports) ----------
+// ---------- Score-Export (direktes PDF via Typst im Backend) ----------
 
-/** Ergebnis von export_score_html: der tatsächlich geschriebene Pfad (ggf. um `.html` ergänzt). */
-export interface ScoreHtmlExportResult {
+/** Ergebnis von export_score_pdf: der tatsächlich geschriebene Pfad (ggf. um `.pdf` ergänzt). */
+export interface ScorePdfExportResult {
   path: string;
 }
 
@@ -819,22 +819,22 @@ export interface ScoreHtmlExportResult {
 export type ScoreExportVariant = "class" | "student";
 
 /**
- * Exportiert eine Score-Seite als eigenständige HTML-Datei (Inline-CSS, UTF-8, Print-Look)
- * an `targetPath`. Daten kommen aus denselben read-only Commands der Score-Seiten
+ * Exportiert eine Score-Seite direkt als PDF-Datei an `targetPath` (Rust-seitig via Typst
+ * in-process kompiliert — identisch auf allen Plattformen, unabhängig vom Theme).
+ * Daten kommen aus denselben read-only Commands der Score-Seiten
  * (`class_score_overview` / `student_score_overview`), keine neuen Queries.
  * `showComments` / `colorGrades` / `stichtag` spiegeln den Zustand der exportierten Ansicht
  * (Kommentar-Toggle, Farb-Einstellung, Stichtag als ISO JJJJ-MM-TT wie auf der Seite).
- * Das Frontend öffnet die Datei danach über tauri-plugin-opener im Standard-Browser.
  */
-export function exportScoreHtml(
+export function exportScorePdf(
   targetPath: string,
   variant: ScoreExportVariant,
   id: number,
   showComments: boolean,
   colorGrades: boolean,
   stichtag: string,
-): Promise<ScoreHtmlExportResult> {
-  return call<ScoreHtmlExportResult>("export_score_html", {
+): Promise<ScorePdfExportResult> {
+  return call<ScorePdfExportResult>("export_score_pdf", {
     targetPath,
     variant,
     id,

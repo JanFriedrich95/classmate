@@ -23,7 +23,6 @@
     TableRow,
   } from "$lib/components/ui/table/index.js";
   import ScoreExportButton from "$lib/components/score-export-button.svelte";
-  import ScorePrintHeader from "$lib/components/score-print-header.svelte";
   import type { ScoreExportStatus } from "$lib/score-export.js";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
   import StickyNoteIcon from "@lucide/svelte/icons/sticky-note";
@@ -119,7 +118,7 @@
 <div class="flex flex-col gap-5">
   <a
     href={`/classes/${classId}`}
-    class="inline-flex w-fit items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline print:hidden"
+    class="inline-flex w-fit items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
   >
     <ArrowLeftIcon class="size-4" />
     Zurück zur Klasse {data?.class_name ?? ""}
@@ -150,8 +149,6 @@
     </div>
   {:else if data}
     <article class="flex flex-col gap-6">
-      <!-- Druck-only Kopf-/Fußzeile je Seite (auf dem Bildschirm ausgeblendet). -->
-      <ScorePrintHeader text={`Score · Klasse ${data.class_name} · Stichtag: ${stichtag}`} />
       <!-- Kopf: Klasse, Schema, Schülerzahl, Stichtag — fach-los vorangestellt. -->
       <header class="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -186,7 +183,7 @@
             · Stichtag: {stichtag}
           </p>
         </div>
-        <div class="flex items-center gap-2 print:hidden">
+        <div class="flex items-center gap-2">
           <Switch id="show-comments" bind:checked={showComments} size="sm" />
           <Label for="show-comments" class="text-sm font-normal text-muted-foreground">
             Kommentare anzeigen
@@ -224,7 +221,7 @@
               </TableHeader>
               <TableBody>
                 {#each data.students as student (student.student_id)}
-                  <TableRow class="break-inside-avoid">
+                  <TableRow>
                     <TableCell class="px-2 py-1">
                       <p class="truncate text-sm font-medium" title={`${student.last_name}, ${student.first_name}`}>
                         {student.last_name}, {student.first_name}
@@ -275,7 +272,7 @@
         aria-labelledby="class-score-matrix"
         class="overflow-hidden rounded-md border bg-background"
       >
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 break-inside-avoid">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
             <h2 id="class-score-matrix" class="text-sm font-semibold">
               Notenmatrix — {data.subject_name}
             </h2>
@@ -293,8 +290,7 @@
             {#if !hasNoExams}
               <!-- Matrix: Spalten = Leistungen (Datum + Gewichtung in der Kopfzeile,
                    'direct' und 'points' gleichermaßen), Zeilen = Schüler. table-fixed +
-                   truncate: kein horizontales Scrollen auch bei vielen Leistungen;
-                   das thead wiederholt sich beim Druck automatisch je Seite. -->
+                   truncate: kein horizontales Scrollen auch bei vielen Leistungen. -->
               <div class="rounded-md border">
                 <Table class="table-fixed">
                   <TableHeader>
@@ -331,7 +327,7 @@
                   <TableBody>
                     {#each data.students as student, i (student.student_id)}
                       {@const row = data.matrix[i] ?? []}
-                      <TableRow class="break-inside-avoid">
+                      <TableRow>
                         <TableCell class="px-2 py-1">
                           <p class="truncate text-sm" title={`${student.last_name}, ${student.first_name}`}>
                             {student.last_name}, {student.first_name}
@@ -419,7 +415,7 @@
                     </TableHeader>
                     <TableBody>
                       {#each data.individual_grades as grade (grade.id)}
-                        <TableRow class="break-inside-avoid">
+                        <TableRow>
                           <TableCell class="px-2 py-1 text-sm whitespace-nowrap">
                             {grade.last_name}, {grade.first_name}
                           </TableCell>

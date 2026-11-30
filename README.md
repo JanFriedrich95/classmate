@@ -9,7 +9,7 @@ ClassMate ist eine Desktop-App zur **Notenverwaltung für Lehrkräfte**. Alle Da
 - **Schülerverwaltung** — Schüler:innen pro Klasse einzeln oder per Bulk-Import anlegen, bearbeiten und löschen.
 - **Klassenarbeiten & Prüfungen** — Leistungen mit Datum, Fach, Aufgaben und Maximalpunkten erfassen; erreichte Punkte pro Schüler:in eintragen (Score-Ansicht).
 - **Score-Seiten (Schüler & Klasse)** — Gesamtübersicht mit voraussichtlichen Endnoten je Fach, Notenmatrix bzw. Leistungs-/Einzelnoten-Detail, optional mit Kommentaren.
-- **PDF-Export der Score-Seiten** — Button „PDF exportieren“ auf beiden Score-Seiten (siehe „PDF-Export / Druck“ unten).
+- **PDF-Export der Score-Seiten** — Button „PDF exportieren“ auf beiden Score-Seiten; Rust-seitig via Typst direkt zu PDF (siehe „PDF-Export der Score-Seiten“ unten).
 - **Einzelnoten mit Gewichtung** — Jede Note trägt ein frei wählbares Gewicht. Der Fachschnitt ist der gewichtete Mittelwert `Σ(Notenwert × Gewichtung) / Σ(Gewichtung)`; die prozentuale Wirkung einer Note ergibt sich aus `Gewichtung / Gesamtgewicht`.
 - **Notenschemata** — Eigene Schemata mit Schwellenwerten, in zwei Richtungen: `grade` (Noten 1–6, kleiner = besser) und `points` (Notenpunkte 15–0 nach KMK, größer = besser). Prozentwerte werden über die Schwellentabelle in Notenwerte umgerechnet.
 - **Anpassung** — Startansicht und Akzentfarbe (Frontend-Einstellungen), persistent gespeicherte Fenstergeometrie.
@@ -46,14 +46,11 @@ cargo check
 cargo clippy
 ```
 
-## PDF-Export / Druck der Score-Seiten
+## PDF-Export der Score-Seiten
 
-Beide Score-Seiten (Schüler-Score, Klassen-Score) haben einen Button **„PDF exportieren“**. Das UI wählt zur Laufzeit automatisch den verfügbaren Pfad:
+Beide Score-Seiten (Schüler-Score, Klassen-Score) haben einen Button **„PDF exportieren“**. Der Export läuft vollständig **Rust-seitig in-process via [Typst](https://typst.app)**: Das Frontend ruft nach einem `save()`-Dialog (Default-Name `score-<slug>-<datum>.pdf`) den Command `export_score_pdf` auf; dieser baut die Daten über dieselben read-only Impls wie die Score-Seiten auf (`class_score_overview` / `student_score_overview`), generiert eine Typst-Quelle (lokal kompiliert — keine Pakete, kein Netzwerk), kompiliert sie mit `typst::compile` und exportiert per `typst-pdf` direkt eine PDF-Datei. Danach öffnet das Frontend die Datei über `tauri-plugin-opener`. Die Ausgabe ist damit auf allen Plattformen identisch und unabhängig vom App-Theme (Dark Mode) — der bisherige `window.print()`-Pfad (Print-CSS) und der HTML-Datei-Export entfielen.
 
-- **Windows (WebView2/Chromium):** `window.print()` öffnet den Druckdialog des WebView inklusive „Als PDF speichern“ (Plan A: Print-CSS in `src/app.css` — Sidebar/App-Chrome ausgeblendet, A4 über `@page`, fixe Kopf-/Fußzeile mit Schüler- bzw. Klassennamen auf jeder Seite, Tabellenkopf wiederholt sich je Seite, Zeilen brechen nicht um; die dezenten Notenfarben bleiben dank `print-color-adjust: exact` im Farbdruck erhalten und sind in Graustufen als helle Fläche mit dunklem Text lesbar). Der Kommentar-Toggle geht so in den Druck ein, wie die Ansicht gerade steht.
-- **Linux (WebKitGTK via Wry):** `window.print()` ist dort ein **No-Op** — WebKitGTK koppelt den JS-Aufruf nicht an eine Druckoperation (host-seitig ginge nur `webkit_web_view_print()`/`WebKitPrintOperation`, siehe wry-PR #1317 und tauri#3066). Daher Plan B: Rust-Command `export_score_html(target_path, variant, id, …)` schreibt eine eigenständige HTML-Datei (Inline-CSS, UTF-8, keine externen Abhängigkeiten, Print-Look inkl. Farbskala) aus denselben read-only Daten wie die Score-Seiten (`class_score_overview` / `student_score_overview`); das Frontend speichert sie per Datei-Dialog (Default-Name mit Zeitstempel, z. B. `score-11a-2026-11-29.html`) und öffnet sie über `tauri-plugin-opener` im Standard-Browser — dort druckt der Nutzer als PDF. macOS (WKWebView, `window.print()` funktioniert laut wry-PR #236) ist kein Ziel-OS und landet kontrolliert bei Plan B.
-
-Die Erkennung läuft über `window.chrome.webview` (existiert nur in WebView2) in `src/lib/score-export.ts`. Es werden bewusst **keine** PDF-Rust-Dependencies (printpdf/wkhtmltopdf o. ä.) eingeführt.
+Gestaltung (am bisherigen HTML-Export orientiert): Kopf mit Klasse/Schüler, Fach mit Farbpunkt, Notenschema und Stichtag; Notenliste bzw. Notenmatrix mit Farbstufen der Noten (g0–g5, gespiegelt zu `SCORE_COLOR_LEVELS`), Aufgaben-Breakdown, Einzelnoten-Tabelle, optional Kommentare (Kommentar-Toggle der Ansicht); A4, mehrseitig mit wiederholten Tabellenkopfzeilen und Seitenzahlen, deutsche Zahlen- und Datumsformatierung. Font: Inter (TTF, via `include_bytes!` eingebettet, siehe `src-tauri/assets/fonts/`).
 
 ## Build & CI
 
@@ -67,3 +64,5 @@ Dieses Tool wurde **mit Unterstützung von KI entwickelt** (Mistral Vibe, ein Co
 ## Lizenz
 
 [MIT](LICENSE)
+
+**Schriftart Inter** (Regular/Bold, `src-tauri/assets/fonts/`): © 2016 The Inter Project Authors (https://github.com/rsms/inter), lizenziert unter der [SIL Open Font License 1.1](src-tauri/assets/fonts/Inter-OFL-LICENSE.txt).

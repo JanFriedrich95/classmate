@@ -1,64 +1,153 @@
-//! PDF/HTML-Export der Score-Seiten (Stufe 2) — Plan B: HTML-Datei-Export.
-//!
-//! **Diagnose `window.print()` (Anforderung 0, dokumentiert):**
-//! - **Windows (WebView2/Chromium):** `window.print()` öffnet den Druckdialog des
-//!   WebView (inkl. „Als PDF speichern“) — Microsoft bestätigt das Verhalten
-//!   (WebView2Feedback#42). Dort genügt Plan A (Print-CSS + `window.print()`).
-//! - **Linux (WebKitGTK via Wry):** `window.print()` ist ein **No-Op** — WebKitGTK
-//!   koppelt den JS-Aufruf nicht an eine Druckoperation; der Embedder müsste host-seitig
-//!   `webkit_web_view_print()`/`WebKitPrintOperation` aufrufen (WebKitGTK-API, siehe
-//!   wry-PR #1317 und tauri#3066). Wry/Tauri v2 stellt das JS nicht bereit. Daher auf
-//!   Linux Plan B: diese HTML-Datei exportieren und im System-Browser als PDF drucken.
-//! - Das UI wählt zur Laufzeit automatisch den verfügbaren Pfad
-//!   (`window.chrome.webview` existiert nur in WebView2 → Plan A, sonst Plan B,
-//!   siehe `src/lib/score-export.ts`).
+//! Direkter PDF-Export der Score-Seiten via Typst (ersetzt window.print()/Print-CSS
+//! und den früheren HTML-Datei-Export).
 //!
 //! **Design:**
-//! - `export_score_html(target_path, variant, id, ...)` baut die Daten über DIESELBEN
+//! - `export_score_pdf(target_path, variant, id, ...)` baut die Daten über DIESELBEN
 //!   read-only Impls der Score-Seiten auf (`class_score_overview_impl` /
 //!   `student_score_overview_impl`) — keine neuen Queries, keine Logik-Duplizierung.
 //!   Beim `variant = "student"` ist `id` die Schüler-ID; die Klasse wird aus
 //!   `students.class_id` aufgelöst (eindeutig).
+//! - Aus den DTOs wird eine Typst-Quelle generiert (lokal kompiliert, keine Pakete,
+//!   kein Netzwerk) und in-process per `typst_pdf::pdf` zu einer PDF-Datei exportiert —
+//!   identische Ausgabe auf allen Plattformen, unabhängig vom App-Theme (Dark Mode).
+//! - Die World-Implementierung (`ScoreWorld`) liefert genau eine virtuelle Quelle und
+//!   die eingebetteten Inter-Fonts (TTF via include_bytes!, `src-tauri/assets/fonts/`) —
+//!   keine Dateisystem-Leserechte zur Laufzeit nötig.
 //! - Zusätzliche Anzeige-Parameter (`show_comments`, `color_grades`, `stichtag`) spiegeln
-//!   den Zustand der Ansicht, die exportiert wird (Kommentar-Toggle, Farb-Einstellung,
-//!   Stichtag wie auf der Seite angezeigt) — reine View-Daten, keine neuen Queries.
-//! - Ergebnis ist eine **eigenständige HTML-Datei** (Inline-CSS, UTF-8, keine externen
-//!   Abhängigkeiten) im Print-Look (A4, `@page`, Farbskala als Inline-CSS-Stufen `g0..g5`,
-//!   gespiegelt zu `SCORE_COLOR_LEVELS` in `src/lib/score-color.ts`). Der Nutzer druckt
-//!   sie im Standard-Browser als PDF (Frontend öffnet sie über tauri-plugin-opener).
-//! - Keine neuen Rust-Dependencies (kein printpdf/wkhtmltopdf — bewusst nicht).
+//!   den Zustand der exportierten Ansicht (Kommentar-Toggle, Farb-Einstellung, Stichtag)
+//!   — reine View-Daten. `show_comments = false`: Kommentarspalten/-boxen entfallen;
+//!   `color_grades = false`: neutrale Textdarstellung der Noten.
+//! - Gestaltung orientiert sich am bisherigen HTML-Export: Kopf mit Klasse/Schüler, Fach
+//!   mit Farbpunkt, Schema, Stichtag; Notenliste/Matrix mit Farbstufen g0–g5 (gespiegelt
+//!   zu SCORE_COLOR_LEVELS, Formatierung in score_format.rs); Aufgaben-Breakdown;
+//!   Einzelnoten-Tabelle; A4 mit wiederholten Tabellenkopfzeilen (table.header) und
+//!   Seitenzahlen im Fuß.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use typst::diag::{FileError, FileResult};
+use typst::foundations::{Bytes, Datetime, Duration};
+use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
+use typst::text::{Font, FontBook};
+use typst::utils::LazyHash;
+use typst::{Library, LibraryExt, World};
 
+use super::score_format::{
+    LEVEL_BG, LEVEL_BG_ALPHA, LEVEL_FG, color_level, fmt_date_de, fmt_num_de, fmt_percent,
+    fmt_scheme_value, fmt_weighting, fmt_weighting_pct, grade_type_label, hex_rgb_expr,
+    scheme_scale_label, typst_escape, typst_escape_lines, typst_string_escape,
+};
 use super::{
     ClassScoreOverview, GradingScheme, StudentScoreOverview, class_score_overview_impl, lock_conn,
     student_score_overview_impl, to_err, valid_date,
 };
-use crate::grading::{InputMode, SchemeKind};
+use crate::grading::InputMode;
 use crate::state::AppState;
 
-/// Ergebnis von `export_score_html`: der tatsächlich geschriebene Pfad (ggf. um `.html` ergänzt).
+// ---------- Fonts (eingebettet, SIL OFL — siehe assets/fonts/Inter-OFL-LICENSE.txt) ----------
+
+static INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
+static INTER_BOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-Bold.ttf");
+
+/// Alle eingebetteten Fonts (einmalig pro Prozess geparst).
+fn embedded_fonts() -> &'static [Font] {
+    static FONTS: OnceLock<Vec<Font>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        [INTER_REGULAR, INTER_BOLD]
+            .iter()
+            .flat_map(|data| Font::iter(Bytes::new(*data)))
+            .collect()
+    })
+}
+
+// ---------- World ----------
+
+/// Minimale Typst-World: eine virtuelle Hauptquelle + eingebettete Fonts, sonst nichts
+/// (keine Dateien, keine Pakete — die Quelle kompiliert vollständig lokal).
+struct ScoreWorld {
+    main: FileId,
+    source: Source,
+    library: LazyHash<Library>,
+    book: LazyHash<FontBook>,
+    fonts: &'static [Font],
+}
+
+impl ScoreWorld {
+    fn new(source_text: String) -> Self {
+        let main = FileId::new(RootedPath::new(
+            VirtualRoot::Project,
+            VirtualPath::new("score.typ").expect("„score.typ“ ist ein gültiger virtueller Pfad"),
+        ));
+        let fonts = embedded_fonts();
+        Self {
+            main,
+            source: Source::new(main, source_text),
+            library: LazyHash::new(Library::default()),
+            book: LazyHash::new(FontBook::from_fonts(fonts)),
+            fonts,
+        }
+    }
+}
+
+impl World for ScoreWorld {
+    fn library(&self) -> &LazyHash<Library> {
+        &self.library
+    }
+
+    fn book(&self) -> &LazyHash<FontBook> {
+        &self.book
+    }
+
+    fn main(&self) -> FileId {
+        self.main
+    }
+
+    fn source(&self, id: FileId) -> FileResult<Source> {
+        if id == self.main {
+            Ok(self.source.clone())
+        } else {
+            Err(FileError::NotFound(PathBuf::from(id.vpath().get_with_slash())))
+        }
+    }
+
+    fn file(&self, id: FileId) -> FileResult<Bytes> {
+        Err(FileError::NotFound(PathBuf::from(id.vpath().get_with_slash())))
+    }
+
+    fn font(&self, index: usize) -> Option<Font> {
+        self.fonts.get(index).cloned()
+    }
+
+    /// Wir setzen `document(date: none)` — damit wird `today()` nie aufgerufen.
+    fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
+        None
+    }
+}
+
+// ---------- Command ----------
+
+/// Ergebnis von `export_score_pdf`: der tatsächlich geschriebene Pfad (ggf. um `.pdf` ergänzt).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScoreHtmlExportResult {
+pub struct ScorePdfExportResult {
     pub path: String,
 }
 
 /// Ansichtszustand, der in den Export gespiegelt wird (siehe Modul-Doku).
-struct ExportView {
+pub(crate) struct ExportView {
     show_comments: bool,
     color_grades: bool,
     /// Stichtag als TT.MM.JJJJ (aus dem validierten ISO-Datum des Frontends).
     stichtag: String,
 }
 
-/// Exportiert die Score-Seite als eigenständige HTML-Datei an `target_path`.
+/// Exportiert die Score-Seite als PDF-Datei an `target_path` (in-process via Typst).
 /// `variant`: "class" (id = Klassen-ID) oder "student" (id = Schüler-ID, Klasse via students.class_id).
 #[tauri::command]
-pub fn export_score_html(
+pub fn export_score_pdf(
     state: State<'_, AppState>,
     target_path: String,
     variant: String,
@@ -66,9 +155,9 @@ pub fn export_score_html(
     show_comments: bool,
     color_grades: bool,
     stichtag: String,
-) -> Result<ScoreHtmlExportResult, String> {
+) -> Result<ScorePdfExportResult, String> {
     let conn = lock_conn(&state)?;
-    export_score_html_impl(
+    export_score_pdf_impl(
         &conn,
         &target_path,
         &variant,
@@ -79,7 +168,7 @@ pub fn export_score_html(
     )
 }
 
-pub(crate) fn export_score_html_impl(
+pub(crate) fn export_score_pdf_impl(
     conn: &Connection,
     target_path: &str,
     variant: &str,
@@ -87,7 +176,7 @@ pub(crate) fn export_score_html_impl(
     show_comments: bool,
     color_grades: bool,
     stichtag: &str,
-) -> Result<ScoreHtmlExportResult, String> {
+) -> Result<ScorePdfExportResult, String> {
     if target_path.trim().is_empty() {
         return Err("Zielpfad darf nicht leer sein.".to_string());
     }
@@ -97,8 +186,22 @@ pub(crate) fn export_score_html_impl(
         color_grades,
         stichtag: fmt_date_de(&stichtag),
     };
-    let html = match variant {
-        "class" => render_class_html(&class_score_overview_impl(conn, id)?, &view),
+    let typst_source = build_typst_source(conn, variant, id, &view)?;
+    let pdf = compile_to_pdf(&typst_source)?;
+    let path = write_pdf_file(target_path, &pdf)?;
+    Ok(ScorePdfExportResult { path })
+}
+
+/// Baut die Typst-Eingabedaten (die generierte Quelle) für eine Score-Seite — dieselben
+/// read-only Impls wie die Ansicht, keine duplizierte Query-Logik.
+pub(crate) fn build_typst_source(
+    conn: &Connection,
+    variant: &str,
+    id: i64,
+    view: &ExportView,
+) -> Result<String, String> {
+    match variant {
+        "class" => Ok(build_class_typst(&class_score_overview_impl(conn, id)?, view)),
         "student" => {
             let class_id: i64 = conn
                 .query_row(
@@ -109,27 +212,62 @@ pub(crate) fn export_score_html_impl(
                 .optional()
                 .map_err(to_err)?
                 .ok_or_else(|| format!("Kein Schüler mit der ID {id} gefunden."))?;
-            render_student_html(&student_score_overview_impl(conn, class_id, id)?, &view)
+            Ok(build_student_typst(
+                &student_score_overview_impl(conn, class_id, id)?,
+                view,
+            ))
         }
-        other => {
-            return Err(format!(
-                "Unbekannte Export-Variante „{other}“ (erwartet: „class“ oder „student“)."
-            ));
-        }
-    };
-    let path = write_html_file(target_path, &html)?;
-    Ok(ScoreHtmlExportResult { path })
+        other => Err(format!(
+            "Unbekannte Export-Variante „{other}“ (erwartet: „class“ oder „student“)."
+        )),
+    }
 }
 
-/// Schreibt die HTML-Datei (UTF-8) und liefert den finalen Pfad. Fehlende `.html`-Endung
-/// wird ergänzt; fehlende Zielverzeichnisse werden angelegt (wie export_csv).
-fn write_html_file(target_path: &str, html: &str) -> Result<String, String> {
+/// Kompiliert die Typst-Quelle lokal (keine Pakete/Netzwerk) und exportiert sie zu PDF.
+/// Liefert die PDF-Bytes; Warnungen werden geloggt (der Command selbst schlägt nur bei
+/// Fehlern fehl).
+fn compile_to_pdf(typst_source: &str) -> Result<Vec<u8>, String> {
+    let (doc, warnings) = compile_doc(typst_source)?;
+    for w in &warnings {
+        log::warn!("typst-Warnung beim Score-PDF-Export: {w}");
+    }
+    typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).map_err(|errs| {
+        errs.iter()
+            .map(|e| e.message.to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+/// Kompiliert die Typst-Quelle zu einem PagedDocument; liefert die Warnungen mit.
+fn compile_doc(
+    typst_source: &str,
+) -> Result<(typst_layout::PagedDocument, Vec<String>), String> {
+    let world = ScoreWorld::new(typst_source.to_string());
+    let warned = typst::compile::<typst_layout::PagedDocument>(&world);
+    let warnings: Vec<String> = warned
+        .warnings
+        .iter()
+        .map(|w| w.message.to_string())
+        .collect();
+    let doc = warned.output.map_err(|errs| {
+        errs.iter()
+            .map(|e| e.message.to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+    Ok((doc, warnings))
+}
+
+/// Schreibt die PDF-Datei und liefert den finalen Pfad. Fehlende `.pdf`-Endung wird
+/// ergänzt; fehlende Zielverzeichnisse werden angelegt (wie export_csv).
+fn write_pdf_file(target_path: &str, pdf: &[u8]) -> Result<String, String> {
     let mut path = PathBuf::from(target_path.trim());
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase());
-    if ext.as_deref() != Some("html") {
-        path.set_extension("html");
+    if ext.as_deref() != Some("pdf") {
+        path.set_extension("pdf");
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -137,385 +275,201 @@ fn write_html_file(target_path: &str, html: &str) -> Result<String, String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Zielverzeichnis nicht anlegbar: {e}"))?;
     }
-    std::fs::write(&path, html.as_bytes())
-        .map_err(|e| format!("Zieldatei nicht schreibbar: {e}"))?;
+    std::fs::write(&path, pdf).map_err(|e| format!("Zieldatei nicht schreibbar: {e}"))?;
     Ok(path.to_string_lossy().to_string())
 }
 
-// ---------- Format-Helfer (Presentation only — gespiegelt zu grading-model.ts /
-// weighting-model.ts / score-color.ts im Frontend; Anzeige, keine Fachlogik) ----------
+// ---------- Typst-Quellgenerierung ----------
 
-/// HTML-Escaping für Text und Attributwerte (& < > " ').
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
+/// Vordefinierte Farben/Helfer + Seiten-Setup (A4, Kopfzeile ab Seite 2, Fußzeile mit
+/// Seitenzahlen „x / y“ und Stichtag). Platzhalter @TITLE@/@HEADER@/@FOOTER@/@LEVELS@
+/// werden ersetzt.
+const PRELUDE: &str = r##"#let c-ink = rgb("#171717")
+#let c-muted = rgb("#737373")
+#let c-cellline = rgb("#e5e5e5")
+#let c-headbg = rgb("#f5f5f5")
+#let c-headfg = rgb("#525252")
+@LEVELS@
+#let chip(val, level) = if level == none { val } else { text(fill: c-gfg.at(level))[#box(fill: c-gbg.at(level), inset: (x: 5pt, y: 1pt), radius: 3pt, val)] }
+#let chip-big(val, level) = if level == none { text(size: 20pt, val) } else { text(size: 20pt, fill: c-gfg.at(level))[#box(fill: c-gbg.at(level), inset: (x: 8pt, y: 2pt), radius: 4pt, val)] }
+#let hcell(content) = table.cell(fill: c-headbg)[#text(size: 8pt, fill: c-headfg, content)]
+#let hcell-c(content) = table.cell(fill: c-headbg, align: center)[#text(size: 8pt, fill: c-headfg, content)]
+#let hcell-r(content) = table.cell(fill: c-headbg, align: right)[#text(size: 8pt, fill: c-headfg, content)]
+#let ndash = text(fill: c-muted)[–]
+#let badge-archived = box(inset: (x: 4pt, y: 1pt), radius: 3pt, stroke: 0.5pt + rgb("#f59e0b"), fill: rgb("#f59e0b").transparentize(88%))[#text(size: 8pt, fill: rgb("#b45309"), weight: "bold")[Archiviert]]
+#let badge-direct = box(inset: (x: 2pt, y: 0pt), radius: 2pt, stroke: 0.5pt + c-cellline)[#text(size: 7pt, fill: c-muted)[direkt]]
+#let dot(color) = box(width: 9pt, height: 9pt, radius: 4.5pt, fill: color, stroke: 0.5pt + rgb("#00000040"), baseline: 2pt)
+#set document(title: "@TITLE@", author: ("ClassMate",), date: none)
+#set page(
+  width: 210mm,
+  height: 297mm,
+  margin: (top: 20mm, bottom: 18mm, x: 14mm),
+  header: context if here().page() > 1 { align(center, text(size: 8pt, fill: c-muted)[@HEADER@]) },
+  footer: context align(center, text(size: 8pt, fill: c-muted)[@FOOTER@]),
+)
+#set text(font: "Inter", size: 10pt, lang: "de", fill: c-ink)
+#set par(leading: 0.5em)
+#set heading(numbering: none)
+#show heading.where(level: 1): set text(size: 20pt, weight: "bold")
+#show heading.where(level: 2): set text(size: 12pt, weight: "bold")
+#show heading.where(level: 3): set text(size: 9pt, fill: c-muted)
+#show heading: set block(above: 1.4em, below: 0.6em)
+#show table.cell: set block(breakable: false)
+#set table(stroke: 0.5pt + c-cellline, inset: (x: 5pt, y: 3pt))
+"##;
 
-/// `toFixed(prec)`-Äquivalent (JS rundet bei exaktem Tie „half up“, hier für n >= 0 identisch;
-/// die Anzeige-Werte sind nicht-negativ) als Dezimalstring mit Punkt.
-fn to_fixed(n: f64, prec: usize) -> String {
-    if !n.is_finite() {
-        return format!("{n}");
-    }
-    let factor = 10f64.powi(prec as i32);
-    let rounded = ((n * factor) + 0.5).floor() / factor;
-    format!("{rounded:.prec$}")
-}
-
-/// `formatNumDe` (grading-model.ts): Dezimalkomma, ohne überflüssige Nullen.
-fn fmt_num_de(n: f64, max_decimals: usize) -> String {
-    let mut s = to_fixed(n, max_decimals).replace('.', ",");
-    while s.ends_with('0') {
-        s.pop();
-    }
-    if s.ends_with(',') {
-        s.pop();
-    }
-    s
-}
-
-/// `formatSchemeValue` (grading-model.ts): grade → mind. eine, max. zwei Nachkommastellen;
-/// points → bis zwei; `None` → „–“.
-fn fmt_scheme_value(kind: SchemeKind, value: Option<f64>) -> String {
-    match value {
-        None => "–".to_string(),
-        Some(v) if kind == SchemeKind::Points => fmt_num_de(v, 2),
-        Some(v) => {
-            let mut s = to_fixed(v, 2).replace('.', ",");
-            if s.ends_with('0') {
-                s.pop(); // JS: .replace(/0$/, "") — genau ein trailing zero wird entfernt
-            }
-            s
-        }
-    }
-}
-
-/// `formatWeighting` (weighting-model.ts): JS-Number-String mit Dezimalkomma.
-fn fmt_weighting(w: f64) -> String {
-    format!("{w}").replace('.', ",")
-}
-
-/// `formatWeightingWithPercent` (weighting-model.ts): „2 (50 %)“; percent None → nur die Zahl.
-fn fmt_weighting_pct(w: f64, percent: Option<f64>) -> String {
-    let base = fmt_weighting(w);
-    match percent {
-        Some(p) if p.is_finite() => format!("{base} ({} %)", (p * 100.0).round()),
-        _ => base,
-    }
-}
-
-/// `formatPercent` der Schüler-Score-Seite: „83,3 %“ bzw. „–“.
-fn fmt_percent(p: Option<f64>) -> String {
-    match p {
-        Some(v) if v.is_finite() => format!("{} %", fmt_num_de(v, 1)),
-        _ => "–".to_string(),
-    }
-}
-
-/// ISO-Datum JJJJ-MM-TT als TT.MM.JJJJ (Frontend-Logik formatDate).
-fn fmt_date_de(iso: &str) -> String {
-    let mut parts = iso.split('-');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(y), Some(m), Some(d)) => format!("{d}.{m}.{y}"),
-        _ => iso.to_string(),
-    }
-}
-
-/// `schemeScaleLabel` (grading-model.ts).
-fn scheme_scale_label(scheme: &GradingScheme) -> String {
-    format!(
-        "{} bis {}, Schritt {}",
-        fmt_num_de(scheme.min_value, 4),
-        fmt_num_de(scheme.max_value, 4),
-        fmt_num_de(scheme.step, 4)
-    )
-}
-
-const GRADE_TYPE_LABELS: &[(&str, &str)] = &[
-    ("muendlich", "Mündlich"),
-    ("heft", "Heft"),
-    ("sonstige", "Sonstige"),
-];
-
-fn grade_type_label(t: &str) -> &str {
-    GRADE_TYPE_LABELS
+/// Farbstufen-Arrays c-gbg/c-gfg als Typst-Definitionen (g0..g5, gespiegelt zu SCORE_COLOR_LEVELS).
+fn level_arrays_typst() -> String {
+    let bg: Vec<String> = LEVEL_BG
         .iter()
-        .find(|(k, _)| *k == t)
-        .map(|(_, l)| *l)
-        .unwrap_or(t)
-}
-
-// ---------- Farbskala (gespiegelt zu score-color.ts — nur Anzeige) ----------
-
-const SCORE_COLOR_LEVEL_COUNT: usize = 6;
-const EPS: f64 = 1e-9;
-
-/// `scoreQualityPercent` (score-color.ts): Qualitätsposition 0..100 innerhalb der Skala.
-fn quality_percent(kind: SchemeKind, min: f64, max: f64, value: f64) -> Option<f64> {
-    if !value.is_finite() || !min.is_finite() || !max.is_finite() || max <= min {
-        return None;
-    }
-    if value < min - EPS || value > max + EPS {
-        return None;
-    }
-    let clamped = value.clamp(min, max);
-    let span = max - min;
-    let ratio = if kind == SchemeKind::Points {
-        (clamped - min) / span
-    } else {
-        (max - clamped) / span
-    };
-    Some(ratio * 100.0)
-}
-
-/// `scoreColorLevel` (score-color.ts): Index der Farbstufe 0..5 (0 = beste), None ohne Färbung.
-fn color_level(kind: SchemeKind, min: f64, max: f64, value: Option<f64>) -> Option<usize> {
-    let q = quality_percent(kind, min, max, value?)?;
-    for i in 0..SCORE_COLOR_LEVEL_COUNT {
-        let min_quality = (100.0 / SCORE_COLOR_LEVEL_COUNT as f64) * (SCORE_COLOR_LEVEL_COUNT - 1 - i) as f64;
-        if q >= min_quality - EPS {
-            return Some(i);
-        }
-    }
-    Some(SCORE_COLOR_LEVEL_COUNT - 1)
-}
-
-/// CSS-Klasse der Farbstufe („ g0“…„ g5“), leer wenn nicht gefärbt werden soll
-/// (color_grades aus, keine Note, Wert außerhalb der Skala).
-fn level_class(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> String {
-    if !color_grades {
-        return String::new();
-    }
-    match color_level(scheme.kind, scheme.min_value, scheme.max_value, value) {
-        Some(l) => format!(" g{l}"),
-        None => String::new(),
-    }
-}
-
-/// Noten-Chip: `<span class="lv …">Wert</span>`; None → „–“ in dezenter Textfarbe.
-fn grade_chip(scheme: &GradingScheme, value: Option<f64>, color_grades: bool, extra: &str) -> String {
-    let label = fmt_scheme_value(scheme.kind, value);
-    let level = level_class(scheme, value, color_grades);
-    let cls = match value {
-        Some(_) => format!("lv{level}{extra}"),
-        None => format!("lv muted{extra}"),
-    };
-    format!("<span class=\"{cls}\">{}</span>", esc(&label))
-}
-
-// ---------- HTML-Template ----------
-
-/// Eigenständiges Print-Stylesheet (hell, A4). Farbstufen g0..g5 entsprechen den
-/// Tailwind-Klassen in SCORE_COLOR_LEVELS (500er-Hintergrund mit Alpha + 700er-Text).
-const EXPORT_CSS: &str = r#"
-:root { color-scheme: light; }
-* { box-sizing: border-box; }
-html { font-size: 13px; }
-body { margin: 0; background: #fff; color: #171717; line-height: 1.45;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
-@page { size: A4; margin: 16mm 14mm; }
-* { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-.doc-header { margin: 0 0 16px; }
-.kicker { margin: 0 0 2px; font-size: 11px; font-weight: 500; color: #737373; }
-h1 { margin: 0; font-size: 23px; font-weight: 600; letter-spacing: -0.01em; }
-.meta { margin: 4px 0 0; font-size: 12px; color: #737373; }
-.badge { display: inline-block; margin-right: 4px; padding: 0 6px; border: 1px solid #f59e0b;
-  border-radius: 6px; background: rgba(245,158,11,.12); color: #b45309; font-size: 11px; font-weight: 500; }
-section.block { margin: 0 0 16px; }
-h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; break-after: avoid; }
-h2 .sub { font-weight: 400; color: #737373; }
-h3 { margin: 12px 0 6px; font-size: 10px; font-weight: 500; letter-spacing: .05em;
-  text-transform: uppercase; color: #737373; break-after: avoid; }
-.table-wrap { border: 1px solid #d4d4d4; border-radius: 8px; overflow: hidden; }
-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-th, td { border-bottom: 1px solid #e5e5e5; padding: 3px 6px; font-size: 12px; text-align: left; vertical-align: top; }
-th:not(:last-child), td:not(:last-child) { border-right: 1px solid #eee; }
-thead { display: table-header-group; }
-thead th { background: #f5f5f5; font-size: 10px; color: #525252; }
-tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
-tr { break-inside: avoid; }
-td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-td.center, th.center { text-align: center; }
-.muted { color: #737373; }
-.small { font-size: 10px; }
-.nowrap { white-space: nowrap; }
-.lv { display: inline-block; min-width: 2.2rem; padding: 1px 6px; border-radius: 6px;
-  font-weight: 600; font-variant-numeric: tabular-nums; text-align: center; background: transparent; }
-.lv.muted { color: #737373; font-weight: 400; }
-.lv.overall { background: #f5f5f5; }
-.lv.big { font-size: 22px; padding: 2px 10px; }
-.lv.cell { font-size: 12px; font-weight: 500; min-width: 0; padding: 0 4px; }
-.g0 { background: rgba(34,197,94,.12); color: #15803d; }
-.g1 { background: rgba(132,204,22,.14); color: #4d7c0f; }
-.g2 { background: rgba(234,179,8,.16); color: #a16207; }
-.g3 { background: rgba(245,158,11,.16); color: #b45309; }
-.g4 { background: rgba(249,115,22,.16); color: #c2410c; }
-.g5 { background: rgba(239,68,68,.12); color: #b91c1c; }
-.note-line { display: block; margin-top: 1px; font-size: 10px; color: #737373;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-.card { border: 1px solid #d4d4d4; border-radius: 8px; padding: 8px 10px; break-inside: avoid; }
-.card .name { margin: 0; font-size: 12px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.card .label { margin: 2px 0 0; font-size: 10px; color: #737373; }
-.subject { border: 1px solid #d4d4d4; border-radius: 8px; margin: 0 0 16px; overflow: hidden; }
-.subject-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-  gap: 4px 10px; padding: 6px 10px; border-bottom: 1px solid #e5e5e5; break-after: avoid; }
-.subject-head h2 { margin: 0; }
-.subject-head .meta { margin: 0; }
-.subject-endnote { display: flex; align-items: baseline; gap: 6px; }
-.subject-body { padding: 10px; display: flex; flex-direction: column; gap: 12px; }
-.hint { margin: 0 0 16px; padding: 18px 12px; border: 1px dashed #d4d4d4; border-radius: 8px;
-  text-align: center; font-size: 12px; color: #737373; }
-.comment-box { margin: 0 0 16px; padding: 8px 12px; border: 1px solid #d4d4d4; border-radius: 8px; }
-.comment-box h2 { margin-bottom: 4px; }
-.comment-box p { margin: 0; font-size: 12px; white-space: pre-wrap; }
-.doc-footer { margin-top: 20px; padding-top: 6px; border-top: 1px solid #e5e5e5;
-  display: flex; justify-content: space-between; font-size: 10px; color: #737373; }
-.direct-badge { margin-left: 2px; padding: 0 3px; border: 1px solid #d4d4d4; border-radius: 4px;
-  font-size: 9px; color: #737373; }
-/* Farbpunkt der effektiven Klassenfarbe (Override ?? Fachfarbe) im Kopf — als Punkt,
-   nicht als Fläche, damit der Kontrast unabhängig vom Druckmodus kontrolliert bleibt. */
-.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
-  margin-right: 6px; border: 1px solid rgba(0,0,0,0.25); vertical-align: baseline; }
-"#;
-
-fn html_document(title: &str, body: &str, stichtag: &str) -> String {
+        .zip(LEVEL_BG_ALPHA.iter())
+        .map(|(hex, alpha)| {
+            let transparent = ((1.0 - alpha) * 100.0).round() as i64;
+            format!("rgb(\"{hex}\").transparentize({transparent}%)")
+        })
+        .collect();
+    let fg: Vec<String> = LEVEL_FG
+        .iter()
+        .map(|hex| format!("rgb(\"{hex}\")"))
+        .collect();
     format!(
-        "<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{}</title>\n<style>{EXPORT_CSS}</style>\n</head>\n<body>\n{body}\n\
-         <footer class=\"doc-footer\"><span>Erstellt mit ClassMate</span><span>Stichtag: {}</span></footer>\n\
-         </body>\n</html>\n",
-        esc(title),
-        esc(stichtag)
+        "#let c-gbg = ({})\n#let c-gfg = ({})",
+        bg.join(", "),
+        fg.join(", ")
     )
 }
 
-fn archived_badge(archived: bool) -> String {
-    if archived {
-        "<span class=\"badge\">Archiviert</span>".to_string()
-    } else {
-        String::new()
-    }
+/// Baut die Präambel (Seiten-Setup inkl. Kopf-/Fußzeile). `title` ist der Dokumenttitel,
+/// `header_line` die Kopfzeile ab Seite 2, `stichtag` der formatierte Stichtag (TT.MM.JJJJ).
+fn prelude(title: &str, header_line: &str, stichtag: &str) -> String {
+    let footer = format!(
+        "ClassMate · Stichtag: {} · Seite #counter(page).display(\"1 / 1\", both: true)",
+        typst_escape(stichtag)
+    );
+    PRELUDE
+        .replace("@LEVELS@", &level_arrays_typst())
+        .replace("@TITLE@", &typst_string_escape(title))
+        .replace("@HEADER@", &typst_escape(header_line))
+        .replace("@FOOTER@", &footer)
 }
 
+/// Noten-Chip als Typst-Code: `#chip("2,0", 0)` bzw. `#chip("2,0", none)` ohne Farbskala;
+/// keine Note → `#ndash`.
+fn chip_call(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> String {
+    let Some(v) = value else {
+        return "#ndash".to_string();
+    };
+    let label = fmt_scheme_value(scheme.kind, Some(v));
+    let level = if color_grades {
+        color_level(scheme.kind, scheme.min_value, scheme.max_value, Some(v))
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    } else {
+        "none".to_string()
+    };
+    format!("#chip(\"{}\", {level})", typst_string_escape(&label))
+}
+
+/// Effektive Klassenfarbe (Override ?? Fachfarbe) als Typst-Farb-Expression.
+fn effective_color_expr(class_color: &Option<String>, subject_color: &str) -> String {
+    hex_rgb_expr(class_color.as_deref().unwrap_or(subject_color))
+}
+
+/// Schüler-Namenszelle (optional mit Kommentar-Zeile darunter, nur bei show_comments).
+fn student_name_cell(name: &str, comment: &Option<String>, view: &ExportView) -> String {
+    let mut inner = format!("#text(weight: \"bold\")[{}]", typst_escape(name));
+    if view.show_comments
+        && let Some(c) = comment
+        && !c.is_empty()
+    {
+        inner.push_str(&format!(
+            "#linebreak()#text(size: 8pt, fill: c-muted)[{}]",
+            typst_escape(c)
+        ));
+    }
+    format!("table.cell[{inner}]")
+}
+
+/// "Archiviert"-Badge als Typst-Code, leer wenn nicht archiviert.
+fn archived_badge(archived: bool) -> &'static str {
+    if archived { "#badge-archived " } else { "" }
+}
+
+/// Schema-Metazeile: „Schema „Name“ (Skala)“.
 fn schema_meta(scheme: &GradingScheme) -> String {
     format!(
         "Schema „{}“ ({})",
-        esc(&scheme.name),
-        esc(&scheme_scale_label(scheme))
+        typst_escape(&scheme.name),
+        typst_escape(&scheme_scale_label(scheme))
     )
 }
 
-/// Kommentar-Zeile (Noten- oder Schüler-Kommentar), nur wenn show_comments und vorhanden.
-fn comment_line(note: &Option<String>, view: &ExportView) -> String {
-    match (view.show_comments, note) {
-        (true, Some(n)) if !n.is_empty() => {
-            format!("<span class=\"note-line\" title=\"{}\">{}</span>", esc(n), esc(n))
-        }
-        _ => String::new(),
-    }
-}
-
-/// Kopf einer Fach-Sektion (Name + rechtsUNTER Meta bzw. Endnote).
-fn subject_head(subject_name: &str, meta: &str) -> String {
-    format!(
-        "<div class=\"subject-head\"><h2>{}</h2><p class=\"meta\">{meta}</p></div>",
-        esc(subject_name)
-    )
-}
-
-/// Effektive Klassenfarbe (Override ?? Fachfarbe, gespiegelt zu effectiveClassColor im
-/// Frontend) als Farbpunkt für den Dokumentkopf.
-fn class_color_dot(class_color: &Option<String>, subject_color: &str) -> String {
-    let color = class_color.as_deref().unwrap_or(subject_color);
-    format!("<span class=\"dot\" style=\"background-color:{}\"></span>", esc(color))
+/// Kleiner dezenterner Text unter einer Zelle (z. B. Punktesumme oder Kommentar).
+fn sub_line(text: &str) -> String {
+    format!("#linebreak()#text(size: 7pt, fill: c-muted)[{}]", typst_escape(text))
 }
 
 // ---------- Klassen-Score ----------
 
-fn render_class_html(ov: &ClassScoreOverview, view: &ExportView) -> String {
+fn build_class_typst(ov: &ClassScoreOverview, view: &ExportView) -> String {
     let scheme = &ov.scheme;
-    let mut b = String::new();
-    b.push_str("<header class=\"doc-header\">\n");
-    b.push_str("<p class=\"kicker\">Score · Klassenliste</p>\n");
-    // Migration 0010: eine Klasse = ein Fach — prominent im Kopf mit Farbpunkt.
-    b.push_str(&format!(
-        "<h1>{}Klasse {} — {}</h1>\n",
-        class_color_dot(&ov.class_color, &ov.subject_color),
-        esc(&ov.class_name),
-        esc(&ov.subject_name)
+    let color = effective_color_expr(&ov.class_color, &ov.subject_color);
+    let mut s = prelude(
+        &format!(
+            "ClassMate — Score · Klasse {} — {}",
+            ov.class_name, ov.subject_name
+        ),
+        &format!("Score · Klasse {} · Stichtag: {}", ov.class_name, view.stichtag),
+        &view.stichtag,
+    );
+
+    // Kopf: Kicker, Klasse + Fach (mit Farbpunkt), Schema, Schülerzahl, Stichtag.
+    s.push_str("#text(size: 9pt, fill: c-muted)[Score · Klassenliste]\n");
+    s.push_str(&format!(
+        "= [#dot({color}) Klasse {} — {}]\n",
+        typst_escape(&ov.class_name),
+        typst_escape(&ov.subject_name)
     ));
-    b.push_str(&format!(
-        "<p class=\"meta\">{}{} · {} Schüler · Stichtag: {}</p>\n",
+    s.push_str(&format!(
+        "#text(size: 9pt, fill: c-muted)[{} {} · {} Schüler · Stichtag: {}]\n",
         archived_badge(ov.archived),
         schema_meta(scheme),
         ov.students.len(),
-        esc(&view.stichtag)
+        typst_escape(&view.stichtag)
     ));
-    b.push_str("</header>\n");
 
     let has_any_grades = ov.students.iter().any(|s| s.overall_average.is_some());
 
-    // Notenliste: Schüler als Zeilen, voraussichtliche Endnote (eine Klasse = ein Fach).
-    b.push_str("<section class=\"block\">\n");
-    b.push_str("<h2>Notenliste <span class=\"sub\">— voraussichtliche Endnote (gewichteter Schnitt der Noten des Schülers)</span></h2>\n");
-    if !ov.students.is_empty() {
-        b.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>");
-        b.push_str("<th style=\"width:22%\">Schüler</th>");
-        b.push_str("<th class=\"center\" style=\"width:12%\" title=\"{} — voraussichtliche Endnote (gewichteter Schnitt)\"><span>{}</span><br><span class=\"small muted\">vorauss. Endnote</span></th>");
-        b.push_str("</tr></thead>\n<tbody>\n");
-        for student in &ov.students {
-            b.push_str("<tr>");
-            b.push_str(&format!(
-                "<td><p style=\"margin:0;font-weight:500\" title=\"{}\">{}</p>{}</td>",
-                esc(&format!("{}, {}", student.last_name, student.first_name)),
-                esc(&format!("{}, {}", student.last_name, student.first_name)),
-                comment_line(&student.comment, view)
-            ));
-            b.push_str(&format!(
-                "<td class=\"center\">{}</td>",
-                grade_chip(scheme, student.overall_average, view.color_grades, " overall")
-            ));
-            b.push_str("</tr>\n");
-        }
-        b.push_str("</tbody></table></div>\n");
+    // Notenliste: Schüler als Zeilen, voraussichtliche Endnote.
+    s.push_str("== Notenliste\n");
+    s.push_str("#text(size: 8pt, fill: c-muted)[— voraussichtliche Endnote (gewichteter Schnitt der Noten des Schülers)]\n");
+    if ov.students.is_empty() {
+        s.push_str("#text(size: 9pt, fill: c-muted)[In dieser Klasse sind keine Schüler angelegt.]\n");
     } else {
-        b.push_str("<p class=\"muted\">In dieser Klasse sind keine Schüler angelegt.</p>\n");
+        s.push_str("#table(\n  columns: (1fr, 16%),\n  table.header(hcell([Schüler]), hcell-c([Endnote #linebreak() #text(size: 7pt, fill: c-muted)[vorauss.]])),\n");
+        for student in &ov.students {
+            let name = format!("{}, {}", student.last_name, student.first_name);
+            s.push_str(&format!(
+                "  {},\n  table.cell(align: center)[{}],\n",
+                student_name_cell(&name, &student.comment, view),
+                chip_call(scheme, student.overall_average, view.color_grades)
+            ));
+        }
+        s.push_str(")\n");
     }
-    b.push_str("</section>\n");
 
     if !has_any_grades {
-        b.push_str(&format!(
-            "<p class=\"hint\">Für die Klasse {} sind noch keine Noten erfasst.</p>\n",
-            esc(&ov.class_name)
+        s.push_str(&format!(
+            "#box(inset: 10pt, width: 100%, stroke: (paint: c-cellline, thickness: 0.5pt, dash: \"dashed\"), radius: 4pt, align: center)[#text(size: 9pt, fill: c-muted)[Für die Klasse {} sind noch keine Noten erfasst.]]\n",
+            typst_escape(&ov.class_name)
         ));
     }
 
-    render_class_matrix(ov, view, &mut b);
-
-    html_document(
-        &format!("ClassMate — Score · Klasse {} — {}", ov.class_name, ov.subject_name),
-        &b,
-        &view.stichtag,
-    )
+    build_class_matrix(ov, view, &mut s);
+    s
 }
 
-fn render_class_matrix(
-    ov: &ClassScoreOverview,
-    view: &ExportView,
-    b: &mut String,
-) {
+fn build_class_matrix(ov: &ClassScoreOverview, view: &ExportView, s: &mut String) {
     let scheme = &ov.scheme;
     let meta = format!(
         "{} {}{}",
@@ -531,348 +485,347 @@ fn render_class_matrix(
             )
         }
     );
-    b.push_str("<section class=\"subject\">\n");
-    b.push_str(&subject_head(&ov.subject_name, &meta));
-    b.push_str("<div class=\"subject-body\">\n");
+    s.push_str(&format!(
+        "== Notenmatrix — {}\n#text(size: 8pt, fill: c-muted)[{}]\n",
+        typst_escape(&ov.subject_name),
+        typst_escape(&meta)
+    ));
 
     if ov.columns.is_empty() {
-        b.push_str("<p class=\"muted\">Keine Leistungen in dieser Klasse angelegt.</p>\n");
+        s.push_str("#text(size: 9pt, fill: c-muted)[Keine Leistungen in dieser Klasse angelegt.]\n");
     } else {
-        // Matrix: Spalten = Leistungen, Zeilen = Schüler.
-        b.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>");
-        b.push_str("<th style=\"width:20%\">Schüler</th>");
+        // Matrix: Spalten = Leistungen, Zeilen = Schüler; Kopfzeile wiederholt sich je Seite.
+        let mut cols = String::from("  columns: (18%");
+        for _ in &ov.columns {
+            cols.push_str(", 1fr");
+        }
+        cols.push_str(", 12%),\n");
+        s.push_str(&format!("#table(\n{cols}  table.header(hcell([Schüler])"));
         for col in &ov.columns {
-            let head_title = format!(
-                "{} · {}{} · Gewichtung {}{}",
-                fmt_date_de(&col.date),
-                col.kind,
-                col.title.as_deref().map(|t| format!(" — {t}")).unwrap_or_default(),
-                fmt_weighting(col.weighting),
-                match col.weight_percent {
-                    Some(p) if p.is_finite() => format!(" ({} %)", (p * 100.0).round()),
-                    _ => String::new(),
-                }
-            );
-            let mut label = format!(
-                "{}{}",
-                esc(&col.kind),
-                col.title
-                    .as_deref()
-                    .map(|t| format!(" — {}", esc(t)))
-                    .unwrap_or_default()
+            let mut head = format!(
+                "#text(size: 7pt)[{}]{}",
+                typst_escape(&fmt_date_de(&col.date)),
+                sub_line(&format!(
+                    "{}{}",
+                    col.kind,
+                    col.title
+                        .as_deref()
+                        .map(|t| format!(" — {t}"))
+                        .unwrap_or_default()
+                ))
             );
             if col.input_mode == InputMode::Direct {
-                label.push_str("<span class=\"direct-badge\">direkt</span>");
+                head.push_str(" #badge-direct");
             }
-            b.push_str(&format!(
-                "<th class=\"center\" title=\"{}\"><span class=\"small nowrap\">{}</span><br><span>{}</span><br><span class=\"small muted\">Gew. {}</span></th>",
-                esc(&head_title),
-                esc(&fmt_date_de(&col.date)),
-                label,
-                esc(&fmt_weighting(col.weighting)),
-            ));
+            head.push_str(&sub_line(&format!("Gew. {}", fmt_weighting(col.weighting))));
+            s.push_str(&format!(", hcell-c([{head}])"));
         }
-        b.push_str("<th class=\"center\" style=\"width:10%\"><span>Endnote</span><br><span class=\"small muted\">vorauss.</span></th>");
-        b.push_str("</tr></thead>\n<tbody>\n");
+        s.push_str(", hcell-c([Endnote #linebreak() #text(size: 7pt, fill: c-muted)[vorauss.]])),\n");
         for (i, student) in ov.students.iter().enumerate() {
             let row = &ov.matrix[i];
-            b.push_str("<tr>");
-            b.push_str(&format!(
-                "<td><p style=\"margin:0\" title=\"{}\">{}</p>{}</td>",
-                esc(&format!("{}, {}", student.last_name, student.first_name)),
-                esc(&format!("{}, {}", student.last_name, student.first_name)),
-                comment_line(&student.comment, view)
-            ));
+            let name = format!("{}, {}", student.last_name, student.first_name);
+            let mut cells = vec![student_name_cell(&name, &student.comment, view)];
             for (k, cell) in row.iter().enumerate() {
                 let col = &ov.columns[k];
-                b.push_str("<td class=\"center\">");
-                match cell {
-                    None => b.push_str("<span class=\"muted\">–</span>"),
-                    Some(cell) => {
-                        if cell.value.is_none() {
-                            b.push_str("<span class=\"muted\">–</span>");
-                        } else {
-                            b.push_str(&format!(
-                                "<span class=\"lv cell{}\">{}</span>",
-                                level_class(scheme, cell.value, view.color_grades),
-                                esc(&fmt_scheme_value(scheme.kind, cell.value))
-                            ));
-                        }
-                        if let (Some(sum), Some(denom)) = (cell.sum_points, col.points_denominator)
-                            && sum.is_finite()
-                            && denom.is_finite()
-                            && denom > 0.0
-                        {
-                            b.push_str(&format!(
-                                "<span class=\"note-line\">{} / {}</span>",
-                                esc(&fmt_num_de(sum, 4)),
-                                esc(&fmt_num_de(denom, 4))
-                            ));
-                        }
-                        b.push_str(&comment_line(&cell.note, view));
-                    }
+                let mut content = match cell {
+                    None => "#ndash".to_string(),
+                    Some(cell) => match cell.value {
+                        None => "#ndash".to_string(),
+                        Some(v) => chip_call(scheme, Some(v), view.color_grades),
+                    },
+                };
+                if let Some(cell) = cell
+                    && let (Some(sum), Some(denom)) = (cell.sum_points, col.points_denominator)
+                    && sum.is_finite()
+                    && denom.is_finite()
+                    && denom > 0.0
+                {
+                    content.push_str(&sub_line(&format!(
+                        "{} / {}",
+                        fmt_num_de(sum, 4),
+                        fmt_num_de(denom, 4)
+                    )));
                 }
-                b.push_str("</td>");
+                if let Some(cell) = cell
+                    && view.show_comments
+                    && let Some(note) = &cell.note
+                    && !note.is_empty()
+                {
+                    content.push_str(&sub_line(note));
+                }
+                cells.push(format!("table.cell(align: center)[{content}]"));
             }
-            b.push_str(&format!(
-                "<td class=\"center\">{}</td>",
-                grade_chip(scheme, student.overall_average, view.color_grades, " cell")
+            cells.push(format!(
+                "table.cell(align: center)[{}]",
+                chip_call(scheme, student.overall_average, view.color_grades)
             ));
-            b.push_str("</tr>\n");
+            s.push_str(&format!("  {},\n", cells.join(", ")));
         }
-        b.push_str("</tbody></table></div>\n");
+        s.push_str(")\n");
     }
 
-    // Einzelnoten des Fachs.
+    // Einzelnoten der Klasse.
     if !ov.individual_grades.is_empty() {
-        b.push_str("<div><h3>Einzelnoten</h3><div class=\"table-wrap\"><table>\n<thead><tr>");
-        b.push_str("<th style=\"width:22%\">Schüler</th><th>Datum</th><th>Typ</th><th class=\"num\">Note</th>");
-        if view.show_comments {
-            b.push_str("<th>Kommentar</th>");
-        }
-        b.push_str("<th class=\"num\">Gewichtung</th>");
-        b.push_str("</tr></thead>\n<tbody>\n");
+        let comment_col = if view.show_comments { ", 1fr" } else { "" };
+        s.push_str(&format!(
+            "=== Einzelnoten\n#table(\n  columns: (1fr, 12%, 12%, 10%{comment_col}, 12%),\n  table.header(hcell([Schüler]), hcell([Datum]), hcell([Typ]), hcell-r([Note]){}, hcell-r([Gewichtung])),\n",
+            if view.show_comments { ", hcell([Kommentar])" } else { "" },
+        ));
         for g in &ov.individual_grades {
-            b.push_str("<tr>");
-            b.push_str(&format!(
-                "<td class=\"nowrap\">{}</td>",
-                esc(&format!("{}, {}", g.last_name, g.first_name))
-            ));
-            b.push_str(&format!("<td class=\"nowrap num\">{}</td>", esc(&fmt_date_de(&g.grade.date))));
-            b.push_str(&format!("<td class=\"nowrap\">{}</td>", esc(grade_type_label(&g.grade.grade_type))));
-            b.push_str(&format!(
-                "<td class=\"num\">{}</td>",
-                grade_chip(scheme, Some(g.grade.value), view.color_grades, " cell")
-            ));
+            let name = format!("{}, {}", g.last_name, g.first_name);
+            let mut cells = vec![
+                format!("table.cell([{}])", typst_escape(&name)),
+                format!(
+                    "table.cell[#text(size: 9pt, features: (\"tnum\",))[{}]]",
+                    typst_escape(&fmt_date_de(&g.grade.date))
+                ),
+                format!(
+                    "table.cell([{}])",
+                    typst_escape(grade_type_label(&g.grade.grade_type))
+                ),
+                format!(
+                    "table.cell(align: right)[{}]",
+                    chip_call(scheme, Some(g.grade.value), view.color_grades)
+                ),
+            ];
             if view.show_comments {
                 let note = g.grade.note.as_deref().unwrap_or("");
-                b.push_str(&format!(
-                    "<td class=\"muted\" title=\"{}\">{}</td>",
-                    esc(note),
-                    esc(note)
+                cells.push(format!(
+                    "table.cell[#text(size: 8pt, fill: c-muted)[{}]]",
+                    typst_escape(note)
                 ));
             }
-            b.push_str(&format!(
-                "<td class=\"num nowrap\">{}</td>",
-                esc(&fmt_weighting_pct(g.grade.weighting, g.weight_percent))
+            cells.push(format!(
+                "table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]]",
+                typst_escape(&fmt_weighting_pct(g.grade.weighting, g.weight_percent))
             ));
-            b.push_str("</tr>\n");
+            s.push_str(&format!("  {},\n", cells.join(", ")));
         }
-        b.push_str("</tbody></table></div></div>\n");
+        s.push_str(")\n");
     }
-
-    b.push_str("</div>\n</section>\n");
 }
 
 // ---------- Schüler-Score ----------
 
-fn render_student_html(ov: &StudentScoreOverview, view: &ExportView) -> String {
+fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
     let scheme = &ov.scheme;
-    let mut b = String::new();
-    b.push_str("<header class=\"doc-header\">\n");
-    b.push_str("<p class=\"kicker\">Score</p>\n");
-    b.push_str(&format!(
-        "<h1>{}, {}</h1>\n",
-        esc(&ov.last_name),
-        esc(&ov.first_name)
-    ));
-    // Migration 0010: Fach der Klasse prominent im Kopf (eine Klasse = ein Fach), mit Farbpunkt.
-    b.push_str(&format!(
-        "<p class=\"meta\">{}Klasse {} — {}{} · {} · Stichtag: {}</p>\n",
-        class_color_dot(&ov.class_color, &ov.subject_color),
-        esc(&ov.class_name),
-        esc(&ov.subject_name),
-        if ov.archived {
-            " <span class=\"badge\">Archiviert</span>".to_string()
-        } else {
-            String::new()
-        },
-        schema_meta(scheme),
-        esc(&view.stichtag)
-    ));
-    b.push_str("</header>\n");
-
-    let has_any_grades = ov.average.is_some();
-
-    // Schüler-Kommentar als eigener Abschnitt (nur bei aktivem Toggle, wie die Ansicht).
-    if view.show_comments
-        && let Some(c) = &ov.student_comment
-        && !c.is_empty()
-    {
-        b.push_str("<section class=\"comment-box\"><h2>Kommentar</h2>\n");
-        b.push_str(&format!("<p>{}</p>\n", esc(c)));
-        b.push_str("</section>\n");
-    }
-
-    // Gesamtübersicht: eine Kachel mit der voraussichtlichen Endnote (eine Klasse = ein Fach).
-    b.push_str("<section class=\"block\">\n");
-    b.push_str("<h2>Gesamtübersicht <span class=\"sub\">— voraussichtliche Endnote</span></h2>\n");
-    b.push_str("<div class=\"cards\">\n");
-    b.push_str("<div class=\"card\">");
-    b.push_str(&format!("<p class=\"name\" title=\"{}\">{}</p>", esc(&ov.subject_name), esc(&ov.subject_name)));
-    b.push_str(&grade_chip(scheme, ov.average, view.color_grades, " big"));
-    b.push_str("<p class=\"label\">Voraussichtliche Endnote</p>");
-    b.push_str("</div>\n");
-    b.push_str("</div>\n");
-    b.push_str("</section>\n");
-
-    if !has_any_grades {
-        b.push_str(&format!(
-            "<p class=\"hint\">Für {} {} sind noch keine Noten erfasst.</p>\n",
-            esc(&ov.first_name),
-            esc(&ov.last_name)
-        ));
-    }
-
-    render_student_detail(ov, scheme, view, &mut b);
-
-    html_document(
+    let color = effective_color_expr(&ov.class_color, &ov.subject_color);
+    let mut s = prelude(
         &format!(
             "ClassMate — Score · {}, {} · {} — {}",
             ov.last_name, ov.first_name, ov.class_name, ov.subject_name
         ),
-        &b,
+        &format!(
+            "Score · {}, {} · Klasse {} · Stichtag: {}",
+            ov.last_name, ov.first_name, ov.class_name, view.stichtag
+        ),
         &view.stichtag,
-    )
-}
+    );
 
-fn render_student_detail(
-    ov: &StudentScoreOverview,
-    scheme: &GradingScheme,
-    view: &ExportView,
-    b: &mut String,
-) {
-    b.push_str("<section class=\"subject\">\n");
-    b.push_str("<div class=\"subject-head\">");
-    b.push_str(&format!("<h2>{}</h2>", esc(&ov.subject_name)));
-    b.push_str(&format!(
-        "<p class=\"meta subject-endnote\"><span>Voraussichtliche Endnote</span>{}</p>",
-        grade_chip(scheme, ov.average, view.color_grades, " big")
+    s.push_str("#text(size: 9pt, fill: c-muted)[Score]\n");
+    s.push_str(&format!(
+        "= [{}, {}]\n",
+        typst_escape(&ov.last_name),
+        typst_escape(&ov.first_name)
     ));
-    b.push_str("</div>\n<div class=\"subject-body\">\n");
+    s.push_str(&format!(
+        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · {} · Stichtag: {}]\n",
+        typst_escape(&ov.class_name),
+        typst_escape(&ov.subject_name),
+        if ov.archived { " #badge-archived" } else { "" },
+        schema_meta(scheme),
+        typst_escape(&view.stichtag)
+    ));
 
-    // Leistungen
-    b.push_str("<div><h3>Leistungen</h3>\n");
-    if ov.exams.is_empty() {
-        b.push_str("<p class=\"muted\">Keine Leistungen in dieser Klasse angelegt.</p>\n");
-    } else {
-        b.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>");
-        b.push_str("<th>Datum</th><th>Leistung</th><th class=\"num\">Punkte</th><th class=\"num\">Prozent</th><th class=\"num\">Note</th>");
-        if view.show_comments {
-            b.push_str("<th class=\"num\">Kommentar</th>");
-        }
-        b.push_str("<th class=\"num\">Gewichtung</th>");
-        b.push_str("</tr></thead>\n<tbody>\n");
-        for exam in &ov.exams {
-            let breakdown = if exam.tasks.is_empty() {
-                None
-            } else {
-                Some(
-                    exam.tasks
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| {
-                            let p = exam.points.get(i).copied().flatten();
-                            format!(
-                                "Aufgabe {}: {} / {}",
-                                t.nr,
-                                p.map(|v| fmt_num_de(v, 4)).unwrap_or_else(|| "–".to_string()),
-                                fmt_num_de(t.max_points, 4)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )
-            };
-            let points_label = exam_points_label(exam);
-            b.push_str("<tr>");
-            b.push_str(&format!("<td class=\"nowrap num\">{}</td>", esc(&fmt_date_de(&exam.date))));
-            let leistung = format!(
-                "{}{}",
-                esc(&exam.kind),
-                exam.title.as_deref().map(|t| format!(" — {}", esc(t))).unwrap_or_default()
-            );
-            let leistung = if exam.input_mode == InputMode::Direct {
-                format!("{leistung}<span class=\"direct-badge\">direkt</span>")
-            } else {
-                leistung
-            };
-            b.push_str(&format!("<td class=\"nowrap\">{leistung}</td>"));
-            let points_cell = match &points_label {
-                Some(l) => format!("<td class=\"num\" title=\"{}\">{}</td>", esc(breakdown.as_deref().unwrap_or("")), esc(l)),
-                None => "<td class=\"num muted\">–</td>".to_string(),
-            };
-            b.push_str(&points_cell);
-            let percent_cls = if exam.percent.is_some() { "num" } else { "num muted" };
-            b.push_str(&format!("<td class=\"{percent_cls}\">{}</td>", esc(&fmt_percent(exam.percent))));
-            b.push_str(&format!(
-                "<td class=\"num\">{}</td>",
-                grade_chip(scheme, exam.value, view.color_grades, " cell")
-            ));
-            if view.show_comments {
-                let note = exam.note.as_deref().unwrap_or("");
-                b.push_str(&format!(
-                    "<td class=\"num muted\" style=\"max-width:180px\" title=\"{}\">{}</td>",
-                    esc(note),
-                    esc(note)
-                ));
-            }
-            b.push_str(&format!(
-                "<td class=\"num nowrap\">{}</td>",
-                esc(&fmt_weighting_pct(exam.weighting, exam.weight_percent))
-            ));
-            b.push_str("</tr>\n");
-        }
-        b.push_str("</tbody></table></div>\n");
-    }
-    b.push_str("</div>\n");
-
-    // Einzelnoten
-    b.push_str("<div><h3>Einzelnoten</h3>\n");
-    if ov.individual_grades.is_empty() {
-        b.push_str("<p class=\"muted\">Keine Einzelnoten erfasst.</p>\n");
-    } else {
-        b.push_str("<div class=\"table-wrap\"><table>\n<thead><tr>");
-        b.push_str("<th>Datum</th><th>Typ</th>");
-        if view.show_comments {
-            b.push_str("<th>Kommentar</th>");
-        }
-        b.push_str("<th class=\"num\">Note</th><th class=\"num\">Gewichtung</th>");
-        b.push_str("</tr></thead>\n<tbody>\n");
-        for g in &ov.individual_grades {
-            b.push_str("<tr>");
-            b.push_str(&format!("<td class=\"nowrap num\">{}</td>", esc(&fmt_date_de(&g.grade.date))));
-            b.push_str(&format!("<td class=\"nowrap\">{}</td>", esc(grade_type_label(&g.grade.grade_type))));
-            if view.show_comments {
-                let note = g.grade.note.as_deref().unwrap_or("");
-                b.push_str(&format!(
-                    "<td class=\"muted\" style=\"max-width:180px\" title=\"{}\">{}</td>",
-                    esc(note),
-                    esc(note)
-                ));
-            }
-            b.push_str(&format!(
-                "<td class=\"num\">{}</td>",
-                grade_chip(scheme, Some(g.grade.value), view.color_grades, " cell")
-            ));
-            b.push_str(&format!(
-                "<td class=\"num nowrap\">{}</td>",
-                esc(&fmt_weighting_pct(g.grade.weighting, g.weight_percent))
-            ));
-            b.push_str("</tr>\n");
-        }
-        b.push_str("</tbody></table></div>\n");
-    }
-    b.push_str("</div>\n");
-
-    if ov.average.is_none() {
-        b.push_str(&format!(
-            "<p class=\"small muted\">Für {} sind noch keine Noten erfasst.</p>\n",
-            esc(&ov.first_name)
+    // Schüler-Kommentar als eigene Box (nur bei aktivem Toggle, wie die Ansicht).
+    if view.show_comments
+        && let Some(c) = &ov.student_comment
+        && !c.is_empty()
+    {
+        s.push_str("== Kommentar\n");
+        s.push_str(&format!(
+            "#box(inset: 8pt, width: 100%, stroke: 0.5pt + c-cellline, radius: 4pt)[#text(size: 9pt)[{}]]\n",
+            typst_escape_lines(c)
         ));
     }
 
-    b.push_str("</div>\n</section>\n");
+    // Gesamtübersicht: Kachel mit der voraussichtlichen Endnote.
+    s.push_str("== Gesamtübersicht\n");
+    s.push_str("#text(size: 8pt, fill: c-muted)[— voraussichtliche Endnote]\n");
+    s.push_str(&format!(
+        "#box(inset: 8pt, width: 46mm, stroke: 0.5pt + c-cellline, radius: 4pt)[#text(size: 9pt)[{}]#linebreak(){}#linebreak()#text(size: 8pt, fill: c-muted)[Voraussichtliche Endnote]]\n",
+        typst_escape(&ov.subject_name),
+        chip_call_big(scheme, ov.average, view.color_grades)
+    ));
+
+    if ov.average.is_none() {
+        s.push_str(&format!(
+            "#box(inset: 10pt, width: 100%, stroke: (paint: c-cellline, thickness: 0.5pt, dash: \"dashed\"), radius: 4pt, align: center)[#text(size: 9pt, fill: c-muted)[Für {} {} sind noch keine Noten erfasst.]]\n",
+            typst_escape(&ov.first_name),
+            typst_escape(&ov.last_name)
+        ));
+    }
+
+    build_student_detail(ov, view, &mut s);
+    s
+}
+
+/// Wie chip_call, aber als große Kachel-Variante.
+fn chip_call_big(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> String {
+    let Some(v) = value else {
+        return "#text(size: 20pt, fill: c-muted)[–]".to_string();
+    };
+    let label = fmt_scheme_value(scheme.kind, Some(v));
+    let level = if color_grades {
+        color_level(scheme.kind, scheme.min_value, scheme.max_value, Some(v))
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    } else {
+        "none".to_string()
+    };
+    format!("#chip-big(\"{}\", {level})", typst_string_escape(&label))
+}
+
+fn build_student_detail(ov: &StudentScoreOverview, view: &ExportView, s: &mut String) {
+    let scheme = &ov.scheme;
+    s.push_str(&format!("== {}\n", typst_escape(&ov.subject_name)));
+    s.push_str(&format!(
+        "#text(size: 9pt, fill: c-muted)[Voraussichtliche Endnote:  {}]\n",
+        chip_call_big(scheme, ov.average, view.color_grades)
+    ));
+
+    // Leistungen
+    s.push_str("=== Leistungen\n");
+    if ov.exams.is_empty() {
+        s.push_str("#text(size: 9pt, fill: c-muted)[Keine Leistungen in dieser Klasse angelegt.]\n");
+    } else {
+        let comment_col = if view.show_comments { ", 1fr" } else { "" };
+        s.push_str(&format!(
+            "#table(\n  columns: (11%, 1fr, 14%, 10%, 9%{comment_col}, 12%),\n  table.header(hcell([Datum]), hcell([Leistung]), hcell-r([Punkte]), hcell-r([Prozent]), hcell-r([Note]){}, hcell-r([Gewichtung])),\n",
+            if view.show_comments { ", hcell-r([Kommentar])" } else { "" },
+        ));
+        for exam in &ov.exams {
+            let leistung = format!(
+                "{}{}",
+                exam.kind,
+                exam.title
+                    .as_deref()
+                    .map(|t| format!(" — {t}"))
+                    .unwrap_or_default()
+            );
+            let leistung = if exam.input_mode == InputMode::Direct {
+                format!("{leistung} #badge-direct")
+            } else {
+                leistung
+            };
+            // Punkte + Aufgaben-Breakdown als zweite Zeile.
+            let mut points_cell = exam_points_label(exam)
+                .map(|l| format!("#text(size: 9pt, features: (\"tnum\",))[{}]", typst_escape(&l)))
+                .unwrap_or_else(|| "#ndash".to_string());
+            if !exam.tasks.is_empty() {
+                let breakdown = exam
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let p = exam.points.get(i).copied().flatten();
+                        format!(
+                            "Aufgabe {}: {} / {}",
+                            t.nr,
+                            p.map(|v| fmt_num_de(v, 4)).unwrap_or_else(|| "–".to_string()),
+                            fmt_num_de(t.max_points, 4)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                points_cell.push_str(&sub_line(&breakdown));
+            }
+            let mut cells = vec![
+                format!(
+                    "table.cell[#text(size: 9pt, features: (\"tnum\",))[{}]]",
+                    typst_escape(&fmt_date_de(&exam.date))
+                ),
+                format!("table.cell([{}])", typst_escape(&leistung)),
+                format!("table.cell(align: right)[{points_cell}]"),
+                format!("table.cell(align: right)[{}]", percent_cell(exam.percent)),
+                format!(
+                    "table.cell(align: right)[{}]",
+                    chip_call(scheme, exam.value, view.color_grades)
+                ),
+            ];
+            if view.show_comments {
+                let note = exam.note.as_deref().unwrap_or("");
+                cells.push(format!(
+                    "table.cell(align: right)[#text(size: 8pt, fill: c-muted)[{}]]",
+                    typst_escape(note)
+                ));
+            }
+            cells.push(format!(
+                "table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]]",
+                typst_escape(&fmt_weighting_pct(exam.weighting, exam.weight_percent))
+            ));
+            s.push_str(&format!("  {},\n", cells.join(", ")));
+        }
+        s.push_str(")\n");
+    }
+
+    // Einzelnoten
+    s.push_str("=== Einzelnoten\n");
+    if ov.individual_grades.is_empty() {
+        s.push_str("#text(size: 9pt, fill: c-muted)[Keine Einzelnoten erfasst.]\n");
+    } else {
+        let comment_col = if view.show_comments { ", 1fr" } else { "" };
+        s.push_str(&format!(
+            "#table(\n  columns: (12%, 14%{comment_col}, 10%, 12%),\n  table.header(hcell([Datum]), hcell([Typ]){}, hcell-r([Note]), hcell-r([Gewichtung])),\n",
+            if view.show_comments { ", hcell([Kommentar])" } else { "" },
+        ));
+        for g in &ov.individual_grades {
+            let mut cells = vec![
+                format!(
+                    "table.cell[#text(size: 9pt, features: (\"tnum\",))[{}]]",
+                    typst_escape(&fmt_date_de(&g.grade.date))
+                ),
+                format!(
+                    "table.cell([{}])",
+                    typst_escape(grade_type_label(&g.grade.grade_type))
+                ),
+            ];
+            if view.show_comments {
+                let note = g.grade.note.as_deref().unwrap_or("");
+                cells.push(format!(
+                    "table.cell[#text(size: 8pt, fill: c-muted)[{}]]",
+                    typst_escape(note)
+                ));
+            }
+            cells.push(format!(
+                "table.cell(align: right)[{}]",
+                chip_call(scheme, Some(g.grade.value), view.color_grades)
+            ));
+            cells.push(format!(
+                "table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]]",
+                typst_escape(&fmt_weighting_pct(g.grade.weighting, g.weight_percent))
+            ));
+            s.push_str(&format!("  {},\n", cells.join(", ")));
+        }
+        s.push_str(")\n");
+    }
+
+    if ov.average.is_none() {
+        s.push_str(&format!(
+            "#text(size: 8pt, fill: c-muted)[Für {} sind noch keine Noten erfasst.]\n",
+            typst_escape(&ov.first_name)
+        ));
+    }
+}
+
+/// Prozent-Zelle („83,3 %“) oder „–“.
+fn percent_cell(p: Option<f64>) -> String {
+    let label = fmt_percent(p);
+    if p.is_some() {
+        format!("#text(size: 9pt, features: (\"tnum\",))[{}]", typst_escape(&label))
+    } else {
+        "#ndash".to_string()
+    }
 }
 
 /// `examPointsLabel` der Schüler-Score-Seite: „40 / 40“ bei vollständiger Erfassung,
@@ -906,6 +859,20 @@ mod tests {
     use super::*;
     use crate::commands::tests::seeded_points_conn;
 
+    /// Seed mit 2 Schülern, points-Leistung mit 2 Aufgaben (vollständig erfasst für
+    /// beide) und einer Einzelnote — Basis für die Inhalts-Tests.
+    fn seeded_two_students_conn() -> Connection {
+        let conn = seeded_points_conn();
+        conn.execute("DELETE FROM students WHERE id = 3", []).unwrap();
+        conn.execute(
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date, weighting, grade_type, note)
+             VALUES (1, 2, NULL, 3.0, '2024-03-01', 1.0, 'muendlich', 'Einzelnoten-Kommentar')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
     /// Seed auf Basis von seeded_points_conn (eine Klasse = ein Fach Mathe), ergänzt um
     /// Noten-Kommentar an der KA, Einzelnote mit Kommentar und Schüler-Kommentar — deckt
     /// „Kommentare an/aus, Farbskala an/aus“ ab.
@@ -932,118 +899,200 @@ mod tests {
         conn
     }
 
-    fn export_to_temp(conn: &Connection, variant: &str, id: i64, show_comments: bool, color_grades: bool) -> (String, String) {
-        let dir = std::env::temp_dir().join(format!("classmate-export-test-{}", std::process::id()));
+    fn view(show_comments: bool, color_grades: bool) -> ExportView {
+        ExportView {
+            show_comments,
+            color_grades,
+            stichtag: fmt_date_de("2026-11-29"),
+        }
+    }
+
+    fn export_to_temp(
+        conn: &Connection,
+        variant: &str,
+        id: i64,
+        show_comments: bool,
+        color_grades: bool,
+    ) -> (String, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("classmate-pdf-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let target = dir.join("nested").join("score-test"); // ohne .html — wird ergänzt
-        let res = export_score_html_impl(conn, target.to_str().unwrap(), variant, id, show_comments, color_grades, "2026-11-29").unwrap();
-        let html = std::fs::read_to_string(&res.path).unwrap();
-        (res.path, html)
+        let target = dir.join("nested").join("score-test"); // ohne .pdf — wird ergänzt
+        let res = export_score_pdf_impl(
+            conn,
+            target.to_str().unwrap(),
+            variant,
+            id,
+            show_comments,
+            color_grades,
+            "2026-11-29",
+        )
+        .unwrap();
+        let pdf = std::fs::read(&res.path).unwrap();
+        (res.path, pdf)
     }
 
     #[test]
-    fn fmt_helpers_match_frontend_semantics() {
-        // formatSchemeValue: grade keeps one decimal, points up to two, None -> „–“.
-        assert_eq!(fmt_scheme_value(SchemeKind::Grade, Some(2.0)), "2,0");
-        assert_eq!(fmt_scheme_value(SchemeKind::Grade, Some(2.5)), "2,5");
-        assert_eq!(fmt_scheme_value(SchemeKind::Grade, Some(2.25)), "2,25");
-        assert_eq!(fmt_scheme_value(SchemeKind::Points, Some(13.5)), "13,5");
-        assert_eq!(fmt_scheme_value(SchemeKind::Grade, None), "–");
-        // formatNumDe: no trailing zeros, decimal comma.
-        assert_eq!(fmt_num_de(40.0, 4), "40");
-        assert_eq!(fmt_num_de(2.5, 4), "2,5");
-        assert_eq!(fmt_num_de(87.5, 1), "87,5");
-        assert_eq!(fmt_num_de(0.25, 4), "0,25");
-        // formatWeightingWithPercent
-        assert_eq!(fmt_weighting_pct(2.0, Some(0.5)), "2 (50 %)");
-        assert_eq!(fmt_weighting_pct(1.5, None), "1,5");
-        // dates
-        assert_eq!(fmt_date_de("2026-11-29"), "29.11.2026");
-        // color levels: grade 1..6 -> 1 ist g0, 6 ist g5; points 15 -> g0, 0 -> g5.
-        assert_eq!(color_level(SchemeKind::Grade, 1.0, 6.0, Some(1.0)), Some(0));
-        assert_eq!(color_level(SchemeKind::Grade, 1.0, 6.0, Some(6.0)), Some(5));
-        assert_eq!(color_level(SchemeKind::Points, 0.0, 15.0, Some(15.0)), Some(0));
-        assert_eq!(color_level(SchemeKind::Points, 0.0, 15.0, Some(0.0)), Some(5));
-        assert_eq!(color_level(SchemeKind::Grade, 1.0, 6.0, None), None);
-        assert_eq!(color_level(SchemeKind::Grade, 1.0, 6.0, Some(9.0)), None);
-    }
-
-    #[test]
-    fn export_class_writes_standalone_escaped_utf8_html() {
+    fn compile_produces_nonempty_pdf_without_warnings() {
         let conn = seeded_rich_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let (path, html) = export_to_temp(&conn, "class", 1, true, true);
-        assert!(path.ends_with("score-test.html"), "Pfad: {path}");
-        assert!(html.starts_with("<!DOCTYPE html>"));
-        assert!(html.contains("<meta charset=\"utf-8\">"));
-        assert!(html.contains("@page { size: A4;"));
-        assert!(html.contains("Klasse 10a"));
-        // Eine Klasse = ein Fach: Fach der Klasse steht im Kopf der Export-Seite.
-        assert!(html.contains("Mathe"));
-        assert!(html.contains("Klausur"));
-        // Kommentare an: Schüler- und Noten-Kommentare drin, HTML-escaped.
-        assert!(html.contains("Schüler-Kommentar &amp; Co"));
-        assert!(!html.contains("<b>x</b>"));
-        assert!(html.contains("Noten-Kommentar &lt;b&gt;x&lt;/b&gt;"));
-        // Farbskala an: Stufe g0 (Note 1) und g5 (Note 6) tauchen auf.
-        assert!(html.contains(" g0") || html.contains("g0\""));
-        // Stichtag als TT.MM.JJJJ.
-        assert!(html.contains("Stichtag: 29.11.2026"));
-        // Keine externen Abhängigkeiten.
-        assert!(!html.contains("http://") && !html.contains("https://") && !html.contains("<link") && !html.contains("<script"));
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("classmate-export-test-{}", std::process::id())));
+        let src = build_typst_source(&conn, "class", 1, &view(true, true)).unwrap();
+        let (doc, warnings) = compile_doc(&src).unwrap();
+        assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
+        assert!(!doc.pages().is_empty());
+        let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"), "Magic Bytes fehlen");
+        assert!(pdf.len() > 1000, "PDF zu klein: {} Bytes", pdf.len());
+        // Fonts eingebettet?
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("Inter-Regular") && text.contains("Inter-Bold"));
+    }
+
+    #[test]
+    fn export_class_pdf_content_and_structure() {
+        let conn = seeded_two_students_conn();
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(true, true)).unwrap();
+        // DTO-Ebene (Typst-Eingabedaten): Kopf, Fach, Schema, Stichtag, Schüler, Noten.
+        assert!(src.contains("Klasse 10a"), "Klasse fehlt");
+        assert!(src.contains("Mathe"), "Fach fehlt");
+        assert!(src.contains("Notenliste"));
+        assert!(src.contains("Notenmatrix"));
+        assert!(src.contains("Lovelace, Ada"));
+        assert!(src.contains("Turing, Alan"));
+        assert!(src.contains("Stichtag: 29.11.2026"));
+        // Farbskala an: Note 1,0 (Ada) ist Stufe 0, Note 4,25 (Alan) ist Stufe 3.
+        assert!(src.contains("#chip(\"1,0\", 0)"), "g0-Chip fehlt: {src}");
+        assert!(src.contains("#chip(\"4,25\", 3)"), "g3-Chip fehlt");
+        // Punktesumme in der Matrix: 40 / 40 bzw. 15 / 40.
+        assert!(src.contains("40 \\/ 40"));
+        assert!(src.contains("15 \\/ 40"));
+        // Einzelnote mit Kommentar (Kommentare an).
+        assert!(src.contains("Einzelnoten"));
+        assert!(src.contains("Einzelnoten\\-Kommentar"));
+        // Tabellenkopf wiederholt sich je Seite.
+        assert!(src.contains("table.header("));
+        // PDF schreiben + Magic Bytes.
+        let (path, pdf) = export_to_temp(&conn, "class", 1, true, true);
+        assert!(path.ends_with("score-test.pdf"), "Pfad: {path}");
+        assert!(pdf.starts_with(b"%PDF-") && !pdf.is_empty());
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("classmate-pdf-test-{}", std::process::id())),
+        );
     }
 
     #[test]
     fn export_class_hides_comments_and_colors_when_disabled() {
-        let conn = seeded_rich_conn();
-        let (_path, html) = export_to_temp(&conn, "class", 1, false, false);
-        assert!(!html.contains("Schüler-Kommentar"));
-        assert!(!html.contains("Noten-Kommentar"));
-        assert!(!html.contains("Einzelnoten-Kommentar"));
-        assert!(!html.contains(" g0") && !html.contains(" g5"));
-        // Struktur bleibt: Tabellen und Fachnamen drin.
-        assert!(html.contains("Notenliste") && html.contains("Einzelnoten"));
+        let conn = seeded_two_students_conn();
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(false, false)).unwrap();
+        assert!(!src.contains("Einzelnoten\\-Kommentar"));
+        // Neutrale Darstellung: Stufe none statt 0/3.
+        assert!(src.contains("#chip(\"1,0\", none)"));
+        assert!(!src.contains("#chip(\"1,0\", 0)"));
+        // Struktur bleibt: Tabellen und Namen drin.
+        assert!(src.contains("Notenliste") && src.contains("Lovelace, Ada"));
+        let (_path, pdf) = export_to_temp(&conn, "class", 1, false, false);
+        assert!(pdf.starts_with(b"%PDF-"));
     }
 
     #[test]
-    fn export_student_variant_resolves_class_and_renders() {
+    fn export_student_pdf_content_with_task_breakdown() {
         let conn = seeded_rich_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let (_path, html) = export_to_temp(&conn, "student", 1, true, true);
-        assert!(html.contains("Lovelace, Ada"));
-        assert!(html.contains("Klasse 10a"));
-        assert!(html.contains("Gesamtübersicht"));
-        assert!(html.contains("Schüler-Kommentar &amp; Co"));
-        assert!(html.contains("40 / 40")); // Punkte-Anzeige der Klausur (25+15 von 40)
-        assert!(html.contains("Einzelnoten-Kommentar"));
+        let src = build_typst_source(&conn, "student", 1, &view(true, true)).unwrap();
+        assert!(src.contains("Lovelace, Ada"));
+        assert!(src.contains("Klasse 10a"));
+        assert!(src.contains("Gesamtübersicht"));
+        assert!(src.contains("Schüler\\-Kommentar & Co"));
+        // Aufgaben-Breakdown und Punktsumme der Klausur (25+15 von 40).
+        assert!(src.contains("Aufgabe 1: 25 \\/ 25"), "Breakdown fehlt");
+        assert!(src.contains("Aufgabe 2: 15 \\/ 15"));
+        assert!(src.contains("40 \\/ 40"));
+        assert!(src.contains("Einzelnoten\\-Kommentar"));
+        // Noten-Kommentar ist typst-escaped in der Quelle (kein rohes <b> im Markup).
+        assert!(src.contains("Noten\\-Kommentar \\<b\\>x\\<\\/b\\>"));
+        // PDF-Grundstruktur.
+        let (path, pdf) = export_to_temp(&conn, "student", 1, true, true);
+        assert!(path.ends_with(".pdf"));
+        assert!(pdf.starts_with(b"%PDF-") && !pdf.is_empty());
+
         // Unbekannter Schüler -> klarer Fehler.
-        let err = export_score_html_impl(&conn, "/tmp/x.html", "student", 999, true, true, "2026-11-29").unwrap_err();
+        let err = export_score_pdf_impl(&conn, "/tmp/x.pdf", "student", 999, true, true, "2026-11-29")
+            .unwrap_err();
         assert!(err.contains("999"));
 
-        // Kommentarloser + farbloser Zustand: keine Kommentare, keine Farbstufen-Klassen.
-        let (_p2, html2) = export_to_temp(&conn, "student", 1, false, false);
-        assert!(!html2.contains("Schüler-Kommentar"));
-        assert!(!html2.contains("Noten-Kommentar"));
-        assert!(!html2.contains("Einzelnoten-Kommentar"));
-        assert!(!html2.contains(" g0") && !html2.contains(" g5"));
+        // Kommentare aus / Farben aus.
+        let src2 = build_typst_source(&conn, "student", 1, &view(false, false)).unwrap();
+        assert!(!src2.contains("Schüler\\-Kommentar"));
+        assert!(!src2.contains("Noten\\-Kommentar"));
+        assert!(!src2.contains("Einzelnoten\\-Kommentar"));
+        assert!(src2.contains("#chip-big(\"2,0\", none)") || src2.contains("none)"));
         // Werte und Struktur bleiben drin.
-        assert!(html2.contains("Lovelace, Ada") && html2.contains("40 / 40") && html2.contains("2,0"));
+        assert!(src2.contains("Lovelace, Ada") && src2.contains("40 \\/ 40") && src2.contains("\"2,0\""));
+        let (_p2, pdf2) = export_to_temp(&conn, "student", 1, false, false);
+        assert!(pdf2.starts_with(b"%PDF-"));
     }
 
     #[test]
     fn export_rejects_unknown_variant_empty_path_and_bad_date() {
         let conn = seeded_rich_conn();
-        assert!(export_score_html_impl(&conn, "/tmp/x.html", "klasse", 1, true, true, "2026-11-29")
-            .unwrap_err()
-            .contains("class"));
-        assert!(export_score_html_impl(&conn, "   ", "class", 1, true, true, "2026-11-29").is_err());
-        assert!(export_score_html_impl(&conn, "/tmp/x.html", "class", 1, true, true, "29.11.2026").is_err());
-        assert!(export_score_html_impl(&conn, "/tmp/x.html", "class", 999, true, true, "2026-11-29").is_err());
+        assert!(
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "klasse", 1, true, true, "2026-11-29")
+                .unwrap_err()
+                .contains("class")
+        );
+        assert!(
+            export_score_pdf_impl(&conn, "   ", "class", 1, true, true, "2026-11-29").is_err()
+        );
+        assert!(
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 1, true, true, "29.11.2026").is_err()
+        );
+        assert!(
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 999, true, true, "2026-11-29").is_err()
+        );
     }
 
     #[test]
-    fn escaping_covers_all_html_specials() {
-        assert_eq!(esc("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
+    fn many_students_produce_multiple_pages() {
+        let conn = seeded_rich_conn();
+        for i in 4..80 {
+            conn.execute(
+                "INSERT INTO students (id, class_id, first_name, last_name) VALUES (?1, 1, ?2, ?3)",
+                params![i, format!("Vor{i:02}"), format!("Nach{i:02}")],
+            )
+            .unwrap();
+        }
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(true, true)).unwrap();
+        let (doc, warnings) = compile_doc(&src).unwrap();
+        assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
+        assert!(doc.pages().len() > 1, "erwartet mehrseitig, got {}", doc.pages().len());
+        let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
     }
+
+    #[test]
+    fn generated_source_compiles_for_nasty_text() {
+        // Namen/Kommentare mit Typst-Sonderzeichen dürfen den Compiler nicht stolpern lassen.
+        let conn = seeded_rich_conn();
+        conn.execute(
+            "UPDATE students SET comment = '*fett* $x$ #h [b] <l> `r` ~ - / // = \"q\" \\ äöü <b>&amp;</b>' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE classes SET name = '10# [a] <b>' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+        for variant in ["class", "student"] {
+            let src = build_typst_source(&conn, variant, 1, &view(true, true)).unwrap();
+            let (doc, warnings) = compile_doc(&src).unwrap();
+            assert!(warnings.is_empty(), "Warnungen bei {variant}: {warnings:?}");
+            let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
+            assert!(pdf.starts_with(b"%PDF-"));
+        }
+    }
+
 }

@@ -16,7 +16,8 @@ pub use backup::{
     create_backup, delete_entity, deletion_preview, export_csv, reset_database, restore_backup,
 };
 mod score_export;
-pub use score_export::export_score_html;
+mod score_format;
+pub use score_export::export_score_pdf;
 
 const MAX_CLASS_NAME_LEN: usize = 100;
 const MAX_SUBJECT_NAME_LEN: usize = 100;

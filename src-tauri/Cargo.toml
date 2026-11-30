@@ -28,6 +28,13 @@ serde_json = "1"
 rusqlite = { version = "0.38", features = ["bundled", "backup"] }
 rusqlite_migration = "2.4"
 log = "0.4"
+# Direkter PDF-Export der Score-Seiten: Typst als Library (World-Impl mit eingebetteten
+# Fonts, siehe commands/score_export.rs) + offizieller PDF-Export. typst-layout wird für
+# den PagedDocument-Typ der compile()-Rückgabe benötigt. Versionen siehe crates.io
+# (0.15.1 ist die neueste stabile Reihe; API gemäß deren Dokumentation).
+typst = "0.15.1"
+typst-pdf = "0.15.1"
+typst-layout = "0.15.1"
 
 [dev-dependencies]
 tempfile = "3"

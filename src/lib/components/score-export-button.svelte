@@ -8,9 +8,9 @@
   } from "$lib/score-export.js";
 
   /**
-   * Button „PDF exportieren“ für die Score-Seiten. Wählt automatisch den verfügbaren
-   * Pfad (Druckdialog unter WebView2/Windows, sonst HTML-Datei-Export + Browser —
-   * siehe $lib/score-export.ts). `status` ist bindable, damit die Seite die Inline-
+   * Button „PDF exportieren“ für die Score-Seiten: save()-Dialog → Rust-Command
+   * export_score_pdf (Typst rendert in-process direkt zu PDF — siehe
+   * $lib/score-export.ts). `status` ist bindable, damit die Seite die Inline-
    * Meldung (Erfolg mit Pfad / Fehler) wie ihre übrigen Fehlermeldungen rendern kann.
    */
   let {
@@ -50,8 +50,8 @@
   disabled={busy}
   onclick={() => void handle()}
   title={variant === "class"
-    ? "Klassen-Score als PDF drucken bzw. als HTML exportieren"
-    : "Schüler-Score als PDF drucken bzw. als HTML exportieren"}
+    ? "Klassen-Score als PDF exportieren"
+    : "Schüler-Score als PDF exportieren"}
 >
   <PrinterIcon />
   PDF exportieren
