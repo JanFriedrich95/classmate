@@ -79,6 +79,7 @@ export interface Subject {
 
 export interface Exam {
   id: number;
+  /** Fach der Leistung — vom Backend aus classes.subject_id befüllt (Migration 0010/0011). */
   subject_id: number;
   class_id: number;
   date: string;
@@ -148,10 +149,9 @@ export interface ExamPointOverview {
 /** Feste Notentypen für Einzelnoten (CHECK-Constraint in Migration 0004). */
 export type GradeType = "muendlich" | "heft" | "sonstige";
 
-/** Eine Note. `exam_id` ist null bei Einzelnoten; `weighting`/`grade_type` sind nur dort relevant. */
+/** Eine Note. `exam_id` ist null bei Einzelnoten; `weighting`/`grade_type` sind nur dort relevant. Das Fach läuft über die Klasse (classes.subject_id, Migration 0011 entfernt die Legacy-Spalte grades.subject_id). */
 export interface Grade {
   id: number;
-  subject_id: number;
   class_id: number;
   student_id: number;
   exam_id: number | null;
@@ -163,10 +163,9 @@ export interface Grade {
   grade_type: GradeType;
 }
 
-/** Eine Einzelnote (exam_id null) inkl. Fachname für die Anzeige im Dialog. */
+/** Eine Einzelnote (exam_id null) inkl. Fachname für die Anzeige im Dialog. Das Fach wird über die Klasse aufgelöst (classes.subject_id, Migration 0011). */
 export interface IndividualGrade {
   id: number;
-  subject_id: number;
   subject_name: string;
   class_id: number;
   student_id: number;

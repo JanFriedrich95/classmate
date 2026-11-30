@@ -195,9 +195,8 @@ pub struct Subject {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Exam {
     pub id: i64,
-    /// Fach der Leistung — ab Migration 0010 gelesen aus `classes.subject_id` (eine
-    /// Klasse = ein Fach). Die Spalte `exams.subject_id` bleibt aus NOT-NULL-Gründen
-    /// bestehen und wird mit dem Klassenfach geschrieben, wird aber nicht mehr gelesen.
+    /// Fach der Leistung — gelesen aus `classes.subject_id` (Migration 0010: eine Klasse
+    /// = ein Fach; die Legacy-Spalte `exams.subject_id` wurde in Migration 0011 entfernt).
     pub subject_id: i64,
     pub class_id: i64,
     pub date: String,
@@ -219,7 +218,6 @@ pub struct Exam {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Grade {
     pub id: i64,
-    pub subject_id: i64,
     pub class_id: i64,
     pub student_id: i64,
     pub exam_id: Option<i64>,
@@ -237,7 +235,6 @@ pub struct Grade {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndividualGrade {
     pub id: i64,
-    pub subject_id: i64,
     pub subject_name: String,
     pub class_id: i64,
     pub student_id: i64,
@@ -755,36 +752,36 @@ fn map_exam(row: &Row<'_>) -> rusqlite::Result<Exam> {
 fn map_grade(row: &Row<'_>) -> rusqlite::Result<Grade> {
     Ok(Grade {
         id: row.get(0)?,
-        subject_id: row.get(1)?,
-        class_id: row.get(2)?,
-        student_id: row.get(3)?,
-        exam_id: row.get(4)?,
-        value: row.get(5)?,
-        date: row.get(6)?,
-        note: row.get(7)?,
-        weighting: row.get(8)?,
-        grade_type: row.get(9)?,
+        class_id: row.get(1)?,
+        student_id: row.get(2)?,
+        exam_id: row.get(3)?,
+        value: row.get(4)?,
+        date: row.get(5)?,
+        note: row.get(6)?,
+        weighting: row.get(7)?,
+        grade_type: row.get(8)?,
     })
 }
 
 fn map_individual_grade(row: &Row<'_>) -> rusqlite::Result<IndividualGrade> {
     Ok(IndividualGrade {
         id: row.get(0)?,
-        subject_id: row.get(1)?,
-        subject_name: row.get(2)?,
-        class_id: row.get(3)?,
-        student_id: row.get(4)?,
-        value: row.get(5)?,
-        weighting: row.get(6)?,
-        grade_type: row.get(7)?,
-        date: row.get(8)?,
-        note: row.get(9)?,
+        subject_name: row.get(1)?,
+        class_id: row.get(2)?,
+        student_id: row.get(3)?,
+        value: row.get(4)?,
+        weighting: row.get(5)?,
+        grade_type: row.get(6)?,
+        date: row.get(7)?,
+        note: row.get(8)?,
     })
 }
 
-/// Spaltenliste für SELECTs auf `grades`, passend zu map_grade.
+/// Spaltenliste für SELECTs auf `grades`, passend zu map_grade. Das Fach läuft nicht mehr
+/// über die Legacy-Spalte grades.subject_id (Migration 0011 entfernt), sondern über die
+/// Klasse (classes.subject_id, per Join aufgelöst, siehe IndividualGrade).
 const GRADE_COLUMNS: &str =
-    "id, subject_id, class_id, student_id, exam_id, value, date, note, weighting, grade_type";
+    "id, class_id, student_id, exam_id, value, date, note, weighting, grade_type";
 
 fn map_exam_task(row: &Row<'_>) -> rusqlite::Result<ExamTask> {
     Ok(ExamTask {
@@ -1125,15 +1122,13 @@ fn valid_task_points(points: f64, max_points: f64) -> Result<f64, String> {
     Ok(points)
 }
 
-/// Notenwert einer Leistung aus der Punktsumme über das Notenschema der Klasse:
-/// Prozentanteil = Punktsumme / Nenner * 100, dann Schwellentabelle des Schemas.
-/// Nenner ist `exams.max_points`, hilfsweise die Summe der Aufgaben-Maxima.
-/// Liefert `None`, wenn kein Nenner bestimmbar ist (dann bleibt eine ggf. vorhandene
-/// manuelle Note unangetastet).
 /// Notenwert einer Leistung aus der Punktsumme über das Notenschema der Klasse, mit
 /// expliziter Schwellentabelle — für Leistungen mit pro-Leistungs-Overrides
 /// (`exam_effective_thresholds`); ohne Override ist die Tabelle identisch zu
-/// `scheme.thresholds`.
+/// `scheme.thresholds`. Prozentanteil = Punktsumme / Nenner * 100, dann Schwellentabelle
+/// des Schemas. Nenner ist `exams.max_points`, hilfsweise die Summe der Aufgaben-Maxima.
+/// Liefert `None`, wenn kein Nenner bestimmbar ist (dann bleibt eine ggf. vorhandene
+/// manuelle Note unangetastet).
 fn scheme_value_for_sum_thresholds(
     scheme: &LoadedScheme,
     thresholds: &[(f64, f64)],
@@ -1172,23 +1167,22 @@ fn scheme_value_for_sum_thresholds(
 /// bleiben in der DB, werden aber nicht mehr verwendet.
 /// Läuft innerhalb der übergebenen Connection/Transaction.
 fn recompute_exam_grade(conn: &Connection, exam_id: i64, student_id: i64) -> Result<(), String> {
-    // Fach der Klasse (Migration 0010): exams.subject_id ist Legacy, gelesen wird
-    // classes.subject_id; beide sind auf dasselbe Fach gesetzt (siehe add_exam/update_exam).
-    let (subject_id, class_id, date, max_points, input_mode_raw, grade1_from, grade6_upto) = conn
+    // Klasse der Leistung; das Fach ergibt sich über classes.subject_id (Migration 0010,
+    // die Legacy-Spalten exams.subject_id/grades.subject_id entfallen in Migration 0011).
+    let (class_id, date, max_points, input_mode_raw, grade1_from, grade6_upto) = conn
         .query_row(
-            "SELECT c.subject_id, e.class_id, e.date, e.max_points, e.input_mode, e.grade1_from, e.grade6_upto
-             FROM exams e JOIN classes c ON c.id = e.class_id
+            "SELECT e.class_id, e.date, e.max_points, e.input_mode, e.grade1_from, e.grade6_upto
+             FROM exams e
              WHERE e.id = ?1",
             params![exam_id],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<f64>>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
                     row.get::<_, Option<f64>>(5)?,
-                    row.get::<_, Option<f64>>(6)?,
                 ))
             },
         )
@@ -1260,16 +1254,16 @@ fn recompute_exam_grade(conn: &Connection, exam_id: i64, student_id: i64) -> Res
     match (grade, existing_grade_id) {
         (Some(value), Some(grade_id)) => {
             conn.execute(
-                "UPDATE grades SET subject_id = ?1, class_id = ?2, value = ?3, date = ?4 WHERE id = ?5",
-                params![subject_id, class_id, value, date, grade_id],
+                "UPDATE grades SET class_id = ?1, value = ?2, date = ?3 WHERE id = ?4",
+                params![class_id, value, date, grade_id],
             )
             .map_err(db_err(DbContext::Grade))?;
         }
         (Some(value), None) => {
             conn.execute(
-                "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-                params![subject_id, class_id, student_id, exam_id, value, date],
+                "INSERT INTO grades (class_id, student_id, exam_id, value, date, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![class_id, student_id, exam_id, value, date],
             )
             .map_err(db_err(DbContext::Grade))?;
         }
@@ -2201,12 +2195,18 @@ fn update_subject_impl(
 #[tauri::command]
 pub fn delete_subject(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let mut conn = lock_conn(&state)?;
-    if !subject_exists(&conn, id)? {
+    delete_subject_impl(&mut conn, id)
+}
+
+fn delete_subject_impl(conn: &mut Connection, id: i64) -> Result<(), String> {
+    if !subject_exists(conn, id)? {
         return Err(format!("Kein Fach mit der ID {id} gefunden."));
     }
-    // In-Use-Prüfung (Migration 0010): solange KLASSEN das Fach verwenden
-    // (classes.subject_id NOT NULL + FK), ist Löschen verboten — eine Klasse ohne
-    // Fach ist fachlich nicht zulässig.
+    // In-Use-Prüfung (Migration 0010, seit 0011 die einzige): solange KLASSEN das Fach
+    // verwenden (classes.subject_id NOT NULL + FK), ist Löschen verboten — eine Klasse
+    // ohne Fach ist fachlich nicht zulässig. Leistungen/Noten hängen an der Klasse, nicht
+    // mehr am Fach (die Legacy-Spalten exams.subject_id/grades.subject_id wurden in
+    // Migration 0011 entfernt).
     let class_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM classes WHERE subject_id = ?1",
@@ -2222,31 +2222,6 @@ pub fn delete_subject(state: State<'_, AppState>, id: i64) -> Result<(), String>
                 "Fach kann nicht gelöscht werden: {class_count} Klassen verwenden dieses Fach."
             )
         });
-    }
-    // In-Use-Prüfung (Legacy): solange Leistungen/Noten das Fach verwenden (Spalten
-    // exams.subject_id/grades.subject_id bleiben bis zu einer späteren Migration bestehen).
-    let exam_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM exams WHERE subject_id = ?1",
-            params![id],
-            |row| row.get(0),
-        )
-        .map_err(to_err)?;
-    if exam_count > 0 {
-        return Err(if exam_count == 1 {
-            "Fach kann nicht gelöscht werden: 1 Klassenarbeit verwendet dieses Fach.".to_string()
-        } else {
-            format!(
-                "Fach kann nicht gelöscht werden: {exam_count} Klassenarbeiten verwenden dieses Fach."
-            )
-        });
-    }
-    if row_exists(
-        &conn,
-        "SELECT EXISTS(SELECT 1 FROM grades WHERE subject_id = ?1)",
-        params![id],
-    )? {
-        return Err("Fach kann nicht gelöscht werden, solange Noten zugeordnet sind.".to_string());
     }
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute("DELETE FROM subjects WHERE id = ?1", params![id])
@@ -2454,7 +2429,7 @@ fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview
     // Sie sind keine Raster-Spalten, fließen aber gewichtet in den Schüler-Schnitt ein.
     let mut stmt = conn
         .prepare(
-            "SELECT g.id, g.subject_id, s.name, g.class_id, g.student_id, g.value,
+            "SELECT g.id, s.name, g.class_id, g.student_id, g.value,
                     g.weighting, g.grade_type, g.date, g.note
              FROM grades g
              JOIN classes c ON c.id = g.class_id
@@ -2537,8 +2512,8 @@ fn list_exams_impl(
     subject_id: Option<i64>,
     include_archived: bool,
 ) -> Result<Vec<Exam>, String> {
-    // Migration 0010: Fach-Filter und subject_id laufen über classes.subject_id
-    // (eine Klasse = ein Fach); exams.subject_id bleibt als Legacy-Spalte ungelesen.
+    // Migration 0010: Fach-Filter und Exam.subject_id laufen über classes.subject_id
+    // (eine Klasse = ein Fach); die Legacy-Spalte exams.subject_id wurde in 0011 entfernt.
     let mut stmt = conn
         .prepare(
             "SELECT e.id, c.subject_id, e.class_id, e.date, e.kind, e.title, e.weighting, e.max_points,
@@ -2559,8 +2534,8 @@ fn list_exams_impl(
 
 /// Legt eine Leistung an. Das Fach ergibt sich ab Migration 0010 aus der Klasse
 /// (`classes.subject_id`, eine Klasse = ein Fach) — es gibt kein subject_id-Argument
-/// mehr. Die Legacy-Spalte `exams.subject_id` (NOT NULL) wird mit dem Fach der Klasse
-/// beschrieben, aber nicht mehr gelesen.
+/// mehr und keine Fach-Spalte mehr an der Leistung (Migration 0011 entfernt
+/// `exams.subject_id`); das Fach der Klasse landet nur im Rückgabe-DTO.
 /// `max_points` ist der Nenner für den Prozentwert im Punktesystem;
 /// die Umrechnung in den Notenwert läuft über das Notenschema der Klasse (nicht mehr pro Arbeit).
 /// `input_mode` (Migration 0008): 'points' (Default, berechnet aus Punkten) oder 'direct'
@@ -2590,7 +2565,8 @@ pub fn add_exam(
     if !class_exists(&conn, class_id)? {
         return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
     }
-    // Fach der Klasse (Migration 0010) — auch für die Legacy-Spalte exams.subject_id.
+    // Fach der Klasse (Migration 0010) — landet nur im Rückgabe-DTO (Exam.subject_id),
+    // nicht mehr in der DB (exams.subject_id entfällt in Migration 0011).
     let subject_id: i64 = conn
         .query_row(
             "SELECT subject_id FROM classes WHERE id = ?1",
@@ -2609,11 +2585,10 @@ pub fn add_exam(
         valid_exam_thresholds(&scheme, input_mode, grade1_from, grade6_upto)?;
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
-        "INSERT INTO exams (subject_id, class_id, date, kind, title, weighting, max_points,
+        "INSERT INTO exams (class_id, date, kind, title, weighting, max_points,
                             input_mode, grade1_from, grade6_upto)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
-            subject_id,
             class_id,
             date,
             kind,
@@ -2644,9 +2619,10 @@ pub fn add_exam(
 }
 
 /// Aktualisiert eine Leistung. Das Fach folgt ab Migration 0010 der (ggf. gewechselten)
-/// Klasse — `update_exam` nimmt kein subject_id mehr entgegen; beim Klassenwechsel wird
-/// `exams.subject_id` (Legacy-Spalte) und `grades.subject_id` der mitgezogenen Noten auf
-/// das Fach der neuen Klasse gesetzt. Modus-Wechsel (input_mode) nachträglich sind erlaubt,
+/// Klasse — `update_exam` nimmt kein subject_id mehr entgegen und schreibt keins mehr
+/// (die Legacy-Spalten exams.subject_id/grades.subject_id entfallen in Migration 0011);
+/// beim Klassenwechsel werden nur noch class_id/date der mitgezogenen Noten gesetzt.
+/// Modus-Wechsel (input_mode) nachträglich sind erlaubt,
 /// aber mit Datenfolgen verbunden (Dokumentation, Migration 0008): Wechsel auf 'direct' —
 /// max_points und Schwellen werden auf NULL gesetzt, vorhandene exam_tasks/task_points
 /// bleiben in der DB erhalten, werden aber nicht mehr verwendet (recompute_exam_grade ist
@@ -2680,7 +2656,8 @@ pub fn update_exam(
     if !class_exists(&conn, class_id)? {
         return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
     }
-    // Fach der (neuen) Klasse — Legacy-Spalte exams.subject_id wird mitgeschrieben.
+    // Fach der (neuen) Klasse — landet nur im Rückgabe-DTO (Exam.subject_id), nicht mehr
+    // in der DB (exams.subject_id entfällt in Migration 0011).
     let subject_id: i64 = conn
         .query_row(
             "SELECT subject_id FROM classes WHERE id = ?1",
@@ -2699,11 +2676,10 @@ pub fn update_exam(
         valid_exam_thresholds(&scheme, input_mode, grade1_from, grade6_upto)?;
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
-        "UPDATE exams SET subject_id = ?1, class_id = ?2, date = ?3, kind = ?4, title = ?5, weighting = ?6,
-                        max_points = ?7, input_mode = ?8, grade1_from = ?9, grade6_upto = ?10
-         WHERE id = ?11",
+        "UPDATE exams SET class_id = ?1, date = ?2, kind = ?3, title = ?4, weighting = ?5,
+                        max_points = ?6, input_mode = ?7, grade1_from = ?8, grade6_upto = ?9
+         WHERE id = ?10",
         params![
-            subject_id,
             class_id,
             date,
             kind,
@@ -2717,10 +2693,10 @@ pub fn update_exam(
         ],
     )
     .map_err(db_err(DbContext::Exam))?;
-    // Bestehende Noten mitziehen, damit subject_id/class_id/date der Noten zur Leistung passen.
+    // Bestehende Noten mitziehen, damit class_id/date der Noten zur Leistung passen.
     tx.execute(
-        "UPDATE grades SET subject_id = ?1, class_id = ?2, date = ?3 WHERE exam_id = ?4",
-        params![subject_id, class_id, date, id],
+        "UPDATE grades SET class_id = ?1, date = ?2 WHERE exam_id = ?3",
+        params![class_id, date, id],
     )
     .map_err(db_err(DbContext::Grade))?;
     // Geänderte Klasse (anderes Schema/Fach), max_points (Nenner), Schwellen-Overrides oder
@@ -2832,18 +2808,18 @@ fn set_grade_impl(
     if !student_exists(conn, student_id)? {
         return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
     }
-    // Fach der Klasse der Leistung (Migration 0010, gelesen über classes.subject_id).
-    let (subject_id, exam_class_id, exam_date) = conn
+    // Klasse und Datum der Leistung (das Fach ergibt sich über classes.subject_id,
+    // Migration 0010; die Legacy-Spalte grades.subject_id entfällt in Migration 0011).
+    let (exam_class_id, exam_date) = conn
         .query_row(
-            "SELECT c.subject_id, e.class_id, e.date
-             FROM exams e JOIN classes c ON c.id = e.class_id
+            "SELECT e.class_id, e.date
+             FROM exams e
              WHERE e.id = ?1",
             params![exam_id],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(1)?,
                 ))
             },
         )
@@ -2894,9 +2870,9 @@ fn set_grade_impl(
             }
             None => {
                 tx.execute(
-                "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, note)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![subject_id, exam_class_id, student_id, exam_id, value, exam_date, note],
+                "INSERT INTO grades (class_id, student_id, exam_id, value, date, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![exam_class_id, student_id, exam_id, value, exam_date, note],
             )
             .map_err(db_err(DbContext::Grade))?;
                 tx.last_insert_rowid()
@@ -3119,9 +3095,9 @@ pub fn list_student_averages(
 // ---------- Einzelnoten (Noten ohne Klassenarbeitsbezug) ----------
 
 /// Legt eine Einzelnote an (exam_id = NULL). Das Fach ergibt sich ab Migration 0010 aus
-/// der Klasse (classes.subject_id) — es gibt kein subject_id-Argument mehr; die Legacy-
-/// Spalte grades.subject_id wird mit dem Klassenfach beschrieben. Validierung wie bei den
-/// anderen add-Commands: Notenwert gemäß dem Notenschema der Klasse (Wertebereich +
+/// der Klasse (classes.subject_id) — es gibt kein subject_id-Argument mehr und keine
+/// Fach-Spalte mehr an der Note (Migration 0011 entfernt grades.subject_id). Validierung
+/// wie bei den anderen add-Commands: Notenwert gemäß dem Notenschema der Klasse (Wertebereich +
 /// Schritt-Raster), Gewichtung positiv, Notentyp aus den festen Werten, gültiges ISO-Datum.
 /// Die Gewichtung liegt hier auf der Note selbst (grades.weighting), nicht auf einer Klassenarbeit.
 #[tauri::command]
@@ -3147,14 +3123,6 @@ pub fn add_individual_grade(
     if !student_exists(&conn, student_id)? {
         return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
     }
-    // Fach der Klasse (Migration 0010).
-    let subject_id: i64 = conn
-        .query_row(
-            "SELECT subject_id FROM classes WHERE id = ?1",
-            params![class_id],
-            |row| row.get(0),
-        )
-        .map_err(to_err)?;
     let student_class_id: i64 = conn
         .query_row(
             "SELECT class_id FROM students WHERE id = ?1",
@@ -3170,9 +3138,9 @@ pub fn add_individual_grade(
     let value = valid_grade_value(&scheme, value)?;
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
-        "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, note, weighting, grade_type)
-         VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
-        params![subject_id, class_id, student_id, value, date, note, weighting, grade_type],
+        "INSERT INTO grades (class_id, student_id, exam_id, value, date, note, weighting, grade_type)
+         VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7)",
+        params![class_id, student_id, value, date, note, weighting, grade_type],
     )
     .map_err(db_err(DbContext::Grade))?;
     let grade_id = tx.last_insert_rowid();
@@ -3201,7 +3169,7 @@ pub fn list_individual_grades(
     }
     let mut stmt = conn
         .prepare(
-            "SELECT g.id, g.subject_id, s.name, g.class_id, g.student_id, g.value,
+            "SELECT g.id, s.name, g.class_id, g.student_id, g.value,
                     g.weighting, g.grade_type, g.date, g.note
              FROM grades g
              JOIN classes c ON c.id = g.class_id
@@ -3252,8 +3220,8 @@ pub fn delete_individual_grade(state: State<'_, AppState>, grade_id: i64) -> Res
 
 /// Ändert eine Einzelnote nachträglich (Wert, Gewichtung, Typ, Datum, Notiz) —
 /// Klassenarbeitsnoten (exam_id NOT NULL) werden abgelehnt. Das Fach folgt ab Migration
-/// 0010 der Klasse (classes.subject_id); `grades.subject_id` (Legacy) wird mit dem
-/// Klassenfach mitgeschrieben. Damit sind Gewichte jederzeit über den bestehenden
+/// 0010 der Klasse (classes.subject_id); die Legacy-Spalte grades.subject_id entfällt
+/// in Migration 0011. Damit sind Gewichte jederzeit über den bestehenden
 /// Edit-Flow anpassbar; Endnote und Anzeigen ergeben sich rein reaktiv aus den Daten.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -3279,14 +3247,6 @@ pub fn update_individual_grade(
     if !student_exists(&conn, student_id)? {
         return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
     }
-    // Fach der Klasse (Migration 0010).
-    let subject_id: i64 = conn
-        .query_row(
-            "SELECT subject_id FROM classes WHERE id = ?1",
-            params![class_id],
-            |row| row.get(0),
-        )
-        .map_err(to_err)?;
     // Scheme-aware Validierung: erlaubter Wertebereich/Raster aus dem Schema der Klasse.
     let scheme = class_scheme(&conn, class_id)?;
     let value = valid_grade_value(&scheme, value)?;
@@ -3321,11 +3281,11 @@ pub fn update_individual_grade(
     }
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
-        "UPDATE grades SET subject_id = ?1, class_id = ?2, student_id = ?3, value = ?4,
-                            date = ?5, note = ?6, weighting = ?7, grade_type = ?8
-         WHERE id = ?9 AND exam_id IS NULL",
+        "UPDATE grades SET class_id = ?1, student_id = ?2, value = ?3,
+                            date = ?4, note = ?5, weighting = ?6, grade_type = ?7
+         WHERE id = ?8 AND exam_id IS NULL",
         params![
-            subject_id, class_id, student_id, value, date, note, weighting, grade_type, grade_id
+            class_id, student_id, value, date, note, weighting, grade_type, grade_id
         ],
     )
     .map_err(db_err(DbContext::Grade))?;
@@ -3970,14 +3930,16 @@ pub(crate) fn student_score_overview_impl(
         .map_err(to_err)?;
     let scheme = class_scheme(conn, class_id)?;
 
-    // Leistungen der Klasse (chronologisch aufsteigend) — fach-los, da ein Fach je Klasse.
+    // Leistungen der Klasse (chronologisch aufsteigend) — fach-los, da ein Fach je Klasse;
+    // Exam.subject_id wird über classes.subject_id per Join aufgelöst (Migration 0011).
     let mut stmt = conn
         .prepare(
-            "SELECT id, subject_id, class_id, date, kind, title, weighting, max_points,
-                    input_mode, grade1_from, grade6_upto
-             FROM exams
-             WHERE class_id = ?1
-             ORDER BY date, id",
+            "SELECT e.id, c.subject_id, e.class_id, e.date, e.kind, e.title, e.weighting, e.max_points,
+                    e.input_mode, e.grade1_from, e.grade6_upto
+             FROM exams e
+             JOIN classes c ON c.id = e.class_id
+             WHERE e.class_id = ?1
+             ORDER BY e.date, e.id",
         )
         .map_err(to_err)?;
     let exam_rows = stmt
@@ -4013,7 +3975,7 @@ pub(crate) fn student_score_overview_impl(
     // Klasse, Migration 0010).
     let mut stmt = conn
         .prepare(
-            "SELECT g.id, g.subject_id, s.name, g.class_id, g.student_id, g.value,
+            "SELECT g.id, s.name, g.class_id, g.student_id, g.value,
                     g.weighting, g.grade_type, g.date, g.note
              FROM grades g
              JOIN classes c ON c.id = g.class_id
@@ -4320,14 +4282,16 @@ pub(crate) fn class_score_overview_impl(
         .map_err(to_err)?;
     drop(stmt);
 
-    // Leistungen der Klasse (chronologisch aufsteigend) — fach-los, da ein Fach je Klasse.
+    // Leistungen der Klasse (chronologisch aufsteigend) — fach-los, da ein Fach je Klasse;
+    // Exam.subject_id wird über classes.subject_id per Join aufgelöst (Migration 0011).
     let mut stmt = conn
         .prepare(
-            "SELECT id, subject_id, class_id, date, kind, title, weighting, max_points,
-                    input_mode, grade1_from, grade6_upto
-             FROM exams
-             WHERE class_id = ?1
-             ORDER BY date, id",
+            "SELECT e.id, c.subject_id, e.class_id, e.date, e.kind, e.title, e.weighting, e.max_points,
+                    e.input_mode, e.grade1_from, e.grade6_upto
+             FROM exams e
+             JOIN classes c ON c.id = e.class_id
+             WHERE e.class_id = ?1
+             ORDER BY e.date, e.id",
         )
         .map_err(to_err)?;
     let exam_rows = stmt
@@ -4456,7 +4420,7 @@ pub(crate) fn class_score_overview_impl(
     // das Fach der Klasse (Migration 0010).
     let mut stmt = conn
         .prepare(
-            "SELECT g.id, g.subject_id, s.name, g.class_id, g.student_id, g.value,
+            "SELECT g.id, s.name, g.class_id, g.student_id, g.value,
                     g.weighting, g.grade_type, g.date, g.note,
                     st.first_name, st.last_name
              FROM grades g
@@ -4470,7 +4434,7 @@ pub(crate) fn class_score_overview_impl(
     let individual_rows = stmt
         .query_map(params![class_id], |row| {
             let grade = map_individual_grade(row)?;
-            Ok((grade, row.get::<_, String>(10)?, row.get::<_, String>(11)?))
+            Ok((grade, row.get::<_, String>(9)?, row.get::<_, String>(10)?))
         })
         .map_err(to_err)?;
     let mut individual_grades: Vec<ClassScoreIndividualGrade> = Vec::new();
@@ -4992,15 +4956,15 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0), (2, 1, 1, '2024-02-10', 'Test', 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 2.0), (2, 1, '2024-02-10', 'Test', 1.0)",
             [],
         )
         .unwrap();
         // Ada hat Noten in beiden Leistungen, Alan keine.
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 1, 2, 4.0, '2024-02-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 2, 4.0, '2024-02-10')",
             [],
         )
         .unwrap();
@@ -5052,21 +5016,21 @@ mod tests {
         .unwrap();
         // Klassenarbeit mit Gewichtung 2,0, Note 2,0 -> zählt einmal mit 2,0.
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 2.0)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.0, '2024-01-10')",
             [],
         )
         .unwrap();
         // Einzelnote mit eigener Gewichtung 0,5, Note 5,0.
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-             VALUES (2, 1, 1, 1, NULL, 5.0, '2024-02-01', 0.5, 'muendlich')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (2, 1, 1, NULL, 5.0, '2024-02-01', 0.5, 'muendlich')",
             [],
         )
         .unwrap();
@@ -5093,8 +5057,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-             VALUES (3, 2, 2, 2, NULL, 4.0, '2024-02-02', 2.0, 'heft')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (3, 2, 2, NULL, 4.0, '2024-02-02', 2.0, 'heft')",
             [],
         )
         .unwrap();
@@ -5441,8 +5405,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting, max_points)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
             [],
         )
         .unwrap();
@@ -5482,8 +5446,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, input_mode)
-             VALUES (1, 1, 1, '2024-01-10', 'Mündlich', 1.0, 'direct')",
+            "INSERT INTO exams (id, class_id, date, kind, weighting, input_mode)
+             VALUES (1, 1, '2024-01-10', 'Mündlich', 1.0, 'direct')",
             [],
         )
         .unwrap();
@@ -5565,15 +5529,15 @@ mod tests {
         .unwrap();
         // Leistung OHNE Aufgaben (und ohne max_points): keine Summe bildbar.
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0)",
             [],
         )
         .unwrap();
         // Manuell vergebene Note.
         conn.execute(
-            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 3.0, '2024-01-10')",
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 3.0, '2024-01-10')",
             [],
         )
         .unwrap();
@@ -5667,8 +5631,8 @@ mod tests {
         // Punkte-Leistung OHNE Aufgaben (exam 2, Default input_mode 'points'):
         // Die Ablehnung gilt für den Modus, nicht für den Aufgabenstand.
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
-             VALUES (2, 1, 1, '2024-01-11', 'Test', 1.0, 30.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting, max_points)
+             VALUES (2, 1, '2024-01-11', 'Test', 1.0, 30.0)",
             [],
         )
         .unwrap();
@@ -5784,8 +5748,8 @@ mod tests {
         update_student_comment_impl(&mut conn, 1, Some("Schüler-Kommentar".to_string())).unwrap();
         // Einzelnote in Mathe (Gewicht 1) — Klassen- und Einzelnoten gemischt in einer Klasse.
         conn.execute(
-            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-             VALUES (1, 1, 2, NULL, 3.0, '2024-03-01', 1.0, 'muendlich')",
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (1, 2, NULL, 3.0, '2024-03-01', 1.0, 'muendlich')",
             [],
         )
         .unwrap();
@@ -5932,14 +5896,14 @@ mod tests {
     /// dass delete_exam nur die gewählte Leistung samt Abhängigkeiten entfernt.
     fn add_exam2_and_individual_grade(conn: &Connection) {
         conn.execute(
-            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-             VALUES (1, 1, 1, NULL, 2.5, '2024-03-01', 0.5, 'heft')",
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (1, 1, NULL, 2.5, '2024-03-01', 0.5, 'heft')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
-             VALUES (2, 1, 1, '2024-02-01', 'Test', 1.0, 10.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting, max_points)
+             VALUES (2, 1, '2024-02-01', 'Test', 1.0, 10.0)",
             [],
         )
         .unwrap();
@@ -5954,8 +5918,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 2, 2, 3.0, '2024-02-01')",
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date)
+             VALUES (1, 2, 2, 3.0, '2024-02-01')",
             [],
         )
         .unwrap();
@@ -6090,6 +6054,33 @@ mod tests {
         assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM task_points"), 5);
     }
 
+    /// delete_subject: In-Use-Ablehnung läuft seit Migration 0011 ausschließlich über
+    /// classes.subject_id (die Legacy-Prüfungen auf exams/grades.subject_id entfallen).
+    #[test]
+    fn delete_subject_is_blocked_only_while_a_class_uses_it() {
+        let mut conn = seeded_points_conn();
+        // Fach 1 wird von Klasse 1 verwendet -> Löschen blockiert.
+        let err = delete_subject_impl(&mut conn, 1).unwrap_err();
+        assert!(
+            err.contains("1 Klasse verwendet dieses Fach"),
+            "unerwartete Meldung: {err}"
+        );
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM subjects"), 1);
+
+        // Unbekanntes Fach -> Fehler.
+        let err = delete_subject_impl(&mut conn, 999).unwrap_err();
+        assert!(err.contains("Kein Fach mit der ID 999"), "Meldung: {err}");
+
+        // Fach ohne Klasse (z. B. übrig geblieben) -> löschbar, auch wenn noch Leistungen
+        // existieren, die keiner Klasse mit diesem Fach gehören (fach-los ab 0010/0011).
+        conn.execute("INSERT INTO subjects (id, name) VALUES (2, 'Sport')", [])
+            .unwrap();
+        delete_subject_impl(&mut conn, 2).unwrap();
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM subjects"), 1);
+        // Leistungen/Noten der Klasse 1 bleiben unberührt.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 1);
+    }
+
     #[test]
     fn recompute_uses_task_max_sum_as_denominator_without_max_points() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -6108,8 +6099,8 @@ mod tests {
         .unwrap();
         // Leistung mit Aufgabe (25 P), aber OHNE max_points: Nenner = Aufgaben-Summe 25.
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0)",
             [],
         )
         .unwrap();
@@ -6191,8 +6182,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0, 100.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting, max_points)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0, 100.0)",
             [],
         )
         .unwrap();
@@ -6235,16 +6226,16 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0)",
             [],
         )
         .unwrap();
         // Drei Noten im alten Schema (1-6, 0,25-Raster): 2,0 und 5,5 und 7,0 (7,0 per Hand eingetragen).
         conn.execute(
-            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 2.0, '2024-01-10'), (1, 1, 1, 1, 5.5, '2024-01-11'),
-                    (1, 1, 1, NULL, 7.0, '2024-01-12')",
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 2.0, '2024-01-10'), (1, 1, 1, 5.5, '2024-01-11'),
+                    (1, 1, NULL, 7.0, '2024-01-12')",
             [],
         )
         .unwrap();
@@ -6365,21 +6356,21 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0), (2, 1, 1, '2024-02-10', 'Test', 2.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 2.0), (2, 1, '2024-02-10', 'Test', 2.0)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 1, 2, 4.0, '2024-02-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 2, 4.0, '2024-02-10')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-             VALUES (3, 1, 1, 1, NULL, 3.0, '2024-03-01', 1.0, 'muendlich'),
-                    (4, 1, 1, 1, NULL, 5.0, '2024-03-02', 1.0, 'heft')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (3, 1, 1, NULL, 3.0, '2024-03-01', 1.0, 'muendlich'),
+                    (4, 1, 1, NULL, 5.0, '2024-03-02', 1.0, 'heft')",
             [],
         )
         .unwrap();
@@ -6518,15 +6509,15 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 2.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 2.0)",
             [],
         )
         .unwrap();
         // Nur Ada hat eine Note (2,0); Alan keine.
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.0, '2024-01-10')",
             [],
         )
         .unwrap();
@@ -6570,24 +6561,24 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, title, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', NULL, 2.0),
-                    (2, 1, 1, '2024-06-10', 'Test', 'Bruchterme', 1.0),
-                    (3, 2, 2, '2024-06-20', 'Klausur', NULL, 1.0),
-                    (4, 2, 2, '2024-01-05', 'Test', NULL, 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, title, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', NULL, 2.0),
+                    (2, 1, '2024-06-10', 'Test', 'Bruchterme', 1.0),
+                    (3, 2, '2024-06-20', 'Klausur', NULL, 1.0),
+                    (4, 2, '2024-01-05', 'Test', NULL, 1.0)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 1, 2, 1, 4.0, '2024-01-10'),
-                    (3, 1, 1, 1, 2, 3.0, '2024-06-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.0, '2024-01-10'), (2, 1, 2, 1, 4.0, '2024-01-10'),
+                    (3, 1, 1, 2, 3.0, '2024-06-10')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-             VALUES (4, 2, 2, 3, NULL, 5.0, '2024-06-01', 1.0, 'heft')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (4, 2, 3, NULL, 5.0, '2024-06-01', 1.0, 'heft')",
             [],
         )
         .unwrap();
@@ -6682,8 +6673,8 @@ mod tests {
         // 12 Einzelnoten, aufsteigende Daten.
         for i in 1..=12 {
             conn.execute(
-                "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-                 VALUES (1, 1, 1, NULL, 3.0, ?1, 1.0, 'sonstige')",
+                "INSERT INTO grades (class_id, student_id, exam_id, value, date, weighting, grade_type)
+                 VALUES (1, 1, NULL, 3.0, ?1, 1.0, 'sonstige')",
                 params![format!("2024-01-{i:02}")]
             )
             .unwrap();
@@ -6729,8 +6720,8 @@ mod tests {
         conn.execute("INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)", [])
             .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0)",
             [],
         )
         .unwrap();
@@ -6759,14 +6750,14 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.5, '2024-01-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.5, '2024-01-10')",
             [],
         )
         .unwrap();
@@ -6776,7 +6767,7 @@ mod tests {
             db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
         assert_eq!(stats.db_path, "/nonexistent/classmate.db");
         assert_eq!(stats.db_size_bytes, 0);
-        assert_eq!(stats.user_version, 10);
+        assert_eq!(stats.user_version, 11);
         let counts: std::collections::HashMap<&str, i64> = stats
             .tables
             .iter()
@@ -6794,22 +6785,24 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(stats.migrations.len(), 10);
+        assert_eq!(stats.migrations.len(), 11);
         assert!(stats.migrations.iter().all(|m| m.applied));
         assert_eq!(stats.migrations[0].name, "0001_baseline");
         assert_eq!(stats.migrations[6].version, 7);
         assert_eq!(stats.migrations[7].version, 8);
         assert_eq!(stats.migrations[8].version, 9);
         assert_eq!(stats.migrations[9].version, 10);
+        assert_eq!(stats.migrations[10].version, 11);
         assert_eq!(stats.migrations[7].name, "0008_exam_input_mode");
         assert_eq!(stats.migrations[8].name, "0009_comments");
         assert_eq!(stats.migrations[9].name, "0010_class_subject_color");
+        assert_eq!(stats.migrations[10].name, "0011_drop_legacy_subject_columns");
         assert_eq!(stats.migrations[6].name, "0007_archived_classes");
     }
 
     #[test]
     fn db_stats_marks_unapplied_migrations_and_reads_file_size() {
-        // DB nur bis Version 2 migriert -> Migrationen 3..=9 als nicht angewendet.
+        // DB nur bis Version 2 migriert -> Migrationen 3..=11 als nicht angewendet.
         let mut conn = Connection::open_in_memory().unwrap();
         rusqlite_migration::Migrations::from_slice(&crate::migrations::MIGRATIONS[..2])
             .to_latest(&mut conn)
@@ -6832,7 +6825,7 @@ mod tests {
             .map(|m| m.version)
             .collect();
         assert_eq!(applied, vec![1, 2]);
-        assert_eq!(stats.migrations.len(), 10);
+        assert_eq!(stats.migrations.len(), 11);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -6866,10 +6859,10 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, title, weighting, max_points)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 'Geometrie', 2.0, 40.0),
-                    (2, 1, 1, '2024-02-10', 'Test', NULL, 1.0, NULL),
-                    (5, 2, 2, '2024-01-15', 'Klausur', NULL, 1.0, 20.0)",
+            "INSERT INTO exams (id, class_id, date, kind, title, weighting, max_points)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 'Geometrie', 2.0, 40.0),
+                    (2, 1, '2024-02-10', 'Test', NULL, 1.0, NULL),
+                    (5, 2, '2024-01-15', 'Klausur', NULL, 1.0, 20.0)",
             [],
         )
         .unwrap();
@@ -6889,11 +6882,11 @@ mod tests {
         // Noten: KA 1 -> 1,0 (Ada, wie recompute aus 100 % berechnet), KA 2 -> 4,0 (manuell),
         // Einzelnote 3,0 (Gewicht 1), KA 5 -> 13 Punkte (85 % im Punkte-Schema, Klasse 2).
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, note, weighting, grade_type)
-             VALUES (1, 1, 1, 1, 1, 1.0, '2024-01-10', NULL, 1.0, 'muendlich'),
-                    (2, 1, 1, 1, 2, 4.0, '2024-02-10', NULL, 1.0, 'muendlich'),
-                    (3, 1, 1, 1, NULL, 3.0, '2024-01-20', 'Vortrag', 1.0, 'muendlich'),
-                    (4, 2, 2, 5, 5, 13.0, '2024-01-15', NULL, 1.0, 'muendlich')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, note, weighting, grade_type)
+             VALUES (1, 1, 1, 1, 1.0, '2024-01-10', NULL, 1.0, 'muendlich'),
+                    (2, 1, 1, 2, 4.0, '2024-02-10', NULL, 1.0, 'muendlich'),
+                    (3, 1, 1, NULL, 3.0, '2024-01-20', 'Vortrag', 1.0, 'muendlich'),
+                    (4, 2, 5, 5, 13.0, '2024-01-15', NULL, 1.0, 'muendlich')",
             [],
         )
         .unwrap();
@@ -7022,8 +7015,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting, max_points)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
             [],
         )
         .unwrap();
@@ -7038,14 +7031,14 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.0, '2024-01-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.0, '2024-01-10')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type)
-             VALUES (2, 1, 1, 2, NULL, 3.0, '2024-02-01', 1.0, 'muendlich')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (2, 1, 2, NULL, 3.0, '2024-02-01', 1.0, 'muendlich')",
             [],
         )
         .unwrap();
@@ -7349,15 +7342,15 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
-             VALUES (2, 1, 2, '2024-01-05', 'Test', 1.0), (3, 1, 2, '2024-12-02', 'Klausur', 1.0),
-                    (4, 1, 1, '2024-12-01', 'Klausur', 1.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (2, 2, '2024-01-05', 'Test', 1.0), (3, 2, '2024-12-02', 'Klausur', 1.0),
+                    (4, 1, '2024-12-01', 'Klausur', 1.0)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (3, 1, 2, 3, 2, 3.0, '2024-01-05')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (3, 2, 3, 2, 3.0, '2024-01-05')",
             [],
         )
         .unwrap();
@@ -7571,7 +7564,7 @@ mod tests {
     #[test]
     fn class_overview_columns_carry_input_mode() {
         let conn = seeded_points_conn();
-        conn.execute("INSERT INTO exams (id, subject_id, class_id, date, kind, input_mode) VALUES (2, 1, 1, '2024-02-01', 'Mündlich', 'direct')", [])
+        conn.execute("INSERT INTO exams (id, class_id, date, kind, input_mode) VALUES (2, 1, '2024-02-01', 'Mündlich', 'direct')", [])
             .unwrap();
         let overview = class_overview_impl(&conn, 1).unwrap();
         let col1 = overview.columns.iter().find(|c| c.exam_id == 1).unwrap();

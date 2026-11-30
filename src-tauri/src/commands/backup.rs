@@ -24,12 +24,14 @@
 //!   Connection in den Mutex zurückgehängt. Das Frontend lädt danach die App neu.
 //! - **Danger Zone / Kaskaden**: Löschen läuft transaktional mit EXPLIZITEN Child-DELETEs
 //!   (Härtungs-Konvention wie `delete_exam_tx`: funktioniert auch ohne FK-Pragma);
-//!   die bestehenden `ON DELETE CASCADE`-FKs (grades.exam_id/student_id/subject_id/class_id,
+//!   die bestehenden `ON DELETE CASCADE`-FKs (grades.exam_id/student_id/class_id,
 //!   task_points/exam_tasks an exams/students) sind der Backstop, `PRAGMA foreign_keys = ON`
-//!   garantiert Waisenfreiheit. `exams.subject_id` hat bewusst KEIN ON DELETE CASCADE
-//!   (der normale `delete_subject` blockiert bei Verwendung) — die Danger Zone löst die
-//!   Kaskade explizit aus (erst exams des Fachs, dann das Fach), statt das Schema per
-//!   Migration umzubauen (Table-Rebuild). Schüler-Löschen nimmt Noten über
+//!   garantiert Waisenfreiheit. Seit Migration 0010 hängt das Fach an der Klasse
+//!   (classes.subject_id NOT NULL + FK), nicht an Leistung/Note — die Legacy-Spalten
+//!   exams.subject_id/grades.subject_id wurden in Migration 0011 entfernt. Der normale
+//!   `delete_subject` blockiert, solange eine Klasse das Fach verwendet; die Danger Zone
+//!   löst die Kaskade über die Klasse explizit aus (erst exams/grades der Klassen mit dem
+//!   Fach, dann das Fach). Schüler-Löschen nimmt Noten über
 //!   `grades.student_id ON DELETE CASCADE` (Baseline 0001) kaskadierend mit — geprüft in
 //!   den Tests, keine Migration nötig.
 //! - **CSV-Export**: eine Datei je Tabelle, UTF-8 mit BOM (damit Excel die Umlaute
@@ -567,25 +569,26 @@ fn deletion_preview_impl(
             } else {
                 (false, None)
             };
+            // Migration 0010/0011: Leistungen und Noten hängen an der Klasse — das Fach
+            // wird über classes.subject_id aufgelöst (exams/grades haben keine Fach-Spalte mehr).
             let exams = scalar_i64(
                 conn,
-                "SELECT COUNT(*) FROM exams WHERE subject_id = ?1",
+                "SELECT COUNT(*) FROM exams e JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1",
                 params![id],
             )?;
-            // grades.subject_id ist bei jeder Note gesetzt (KA- und Einzelnoten).
             let grades = scalar_i64(
                 conn,
-                "SELECT COUNT(*) FROM grades WHERE subject_id = ?1",
+                "SELECT COUNT(*) FROM grades g JOIN classes c ON c.id = g.class_id WHERE c.subject_id = ?1",
                 params![id],
             )?;
             let tasks = scalar_i64(
                 conn,
-                "SELECT COUNT(*) FROM exam_tasks t JOIN exams e ON e.id = t.exam_id WHERE e.subject_id = ?1",
+                "SELECT COUNT(*) FROM exam_tasks t JOIN exams e ON e.id = t.exam_id JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1",
                 params![id],
             )?;
             let points = scalar_i64(
                 conn,
-                "SELECT COUNT(*) FROM task_points p JOIN exam_tasks t ON t.id = p.task_id JOIN exams e ON e.id = t.exam_id WHERE e.subject_id = ?1",
+                "SELECT COUNT(*) FROM task_points p JOIN exam_tasks t ON t.id = p.task_id JOIN exams e ON e.id = t.exam_id JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1",
                 params![id],
             )?;
             (
@@ -696,27 +699,31 @@ fn delete_entity_impl(
                 .map_err(to_err)?;
         }
         DeletionKind::Subject => {
-            // Fach → Leistungen des Fachs → deren Aufgaben/Punkte/Noten, dann übrigen
-            // Noten des Fachs (Einzelnoten) und das Fach selbst. exams.subject_id hat
-            // bewusst kein ON DELETE CASCADE (Normal-Flow blockiert in delete_subject);
-            // hier wird die Kaskade explizit ausgelöst, daher keine Schema-Migration.
+            // Fach → Leistungen/Noten der Klassen mit diesem Fach → deren Aufgaben/Punkte,
+            // dann das Fach selbst. Ab Migration 0010/0011 läuft die Fach-Zuordnung über
+            // classes.subject_id (exams/grades haben keine Fach-Spalte mehr); der Normal-Flow
+            // blockiert in delete_subject, solange eine Klasse das Fach verwendet — hier wird
+            // die Kaskade explizit über die Klasse ausgelöst.
             tx.execute(
-                "DELETE FROM task_points WHERE task_id IN (SELECT t.id FROM exam_tasks t JOIN exams e ON e.id = t.exam_id WHERE e.subject_id = ?1)",
+                "DELETE FROM task_points WHERE task_id IN (SELECT t.id FROM exam_tasks t JOIN exams e ON e.id = t.exam_id JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1)",
                 params![id],
             )
             .map_err(to_err)?;
             tx.execute(
-                "DELETE FROM exam_tasks WHERE exam_id IN (SELECT id FROM exams WHERE subject_id = ?1)",
+                "DELETE FROM exam_tasks WHERE exam_id IN (SELECT e.id FROM exams e JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1)",
                 params![id],
             )
             .map_err(to_err)?;
             tx.execute(
-                "DELETE FROM grades WHERE subject_id = ?1 OR exam_id IN (SELECT id FROM exams WHERE subject_id = ?1)",
+                "DELETE FROM grades WHERE class_id IN (SELECT id FROM classes WHERE subject_id = ?1) OR exam_id IN (SELECT e.id FROM exams e JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1)",
                 params![id],
             )
             .map_err(to_err)?;
-            tx.execute("DELETE FROM exams WHERE subject_id = ?1", params![id])
-                .map_err(to_err)?;
+            tx.execute(
+                "DELETE FROM exams WHERE class_id IN (SELECT id FROM classes WHERE subject_id = ?1)",
+                params![id],
+            )
+            .map_err(to_err)?;
             tx.execute("DELETE FROM subjects WHERE id = ?1", params![id])
                 .map_err(to_err)?;
         }
@@ -789,8 +796,8 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting, max_points)
-             VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
+            "INSERT INTO exams (id, class_id, date, kind, weighting, max_points)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0, 40.0)",
             [],
         )
         .unwrap();
@@ -805,20 +812,20 @@ mod tests {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
-             VALUES (1, 1, 1, 1, 1, 2.5, '2024-01-10')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 2.5, '2024-01-10')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type, note)
-             VALUES (2, 1, 1, 2, NULL, 3.0, '2024-02-01', 1.0, 'heft', 'Zeile\nmit Umbruch')",
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type, note)
+             VALUES (2, 1, 2, NULL, 3.0, '2024-02-01', 1.0, 'heft', 'Zeile\nmit Umbruch')",
             [],
         )
         .unwrap();
         // Vergleichsdaten in Klasse 2 / Fach 2.
         conn.execute(
-            "INSERT INTO exams (id, subject_id, class_id, date, kind) VALUES (2, 2, 2, '2024-03-01', 'Test')",
+            "INSERT INTO exams (id, class_id, date, kind) VALUES (2, 2, '2024-03-01', 'Test')",
             [],
         )
         .unwrap();
@@ -874,8 +881,8 @@ mod tests {
 
         // Restore aus dem Backup.
         let res = restore_impl(&state, &backup_path).unwrap();
-        assert_eq!(res.backup_user_version, 10);
-        assert_eq!(res.user_version, 10);
+        assert_eq!(res.backup_user_version, 11);
+        assert_eq!(res.user_version, 11);
         // Sicherheits-Backup wurde im App-Data-Dir (hier: TempDir) angelegt.
         let safety = PathBuf::from(&res.safety_backup_path);
         assert!(safety.is_file());
@@ -1009,7 +1016,7 @@ mod tests {
 
         let res = restore_impl(&state, &old_path).unwrap();
         assert_eq!(res.backup_user_version, 1);
-        assert_eq!(res.user_version, 10);
+        assert_eq!(res.user_version, 11);
 
         let conn = state.db.lock().unwrap();
         // Daten erhalten …
@@ -1033,6 +1040,85 @@ mod tests {
             .unwrap();
         assert_eq!(scheme_id, 1);
         assert_eq!(fk_violations(&conn), 0);
+    }
+
+    /// Backup-DB auf Stand 0010 (user_version = 10, Legacy-Spalten exams/grades.subject_id
+    /// noch vorhanden): Restore zieht Migration 0011 nach — user_version = 11 und die
+    /// Legacy-Spalten sind weg (PRAGMA table_info), Daten bleiben erhalten.
+    #[test]
+    fn restore_of_0010_backup_migrates_to_0011_and_drops_legacy_subject_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = file_backed_state(&dir);
+
+        // "Altes" Backup auf Stand 0010: Migrationen bis 0010 anwenden, Daten mit
+        // Legacy-subject_id einfügen.
+        let old_path = dir.path().join("backup-v10.sqlite");
+        {
+            let mut old = Connection::open(&old_path).unwrap();
+            conn_foreign_keys_off(&mut old);
+            rusqlite_migration::Migrations::from_slice(&crate::migrations::MIGRATIONS[..10])
+                .to_latest(&mut old)
+                .unwrap();
+            old.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            old.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+                .unwrap();
+            old.execute("INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)", [])
+                .unwrap();
+            old.execute(
+                "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+                [],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO exams (id, subject_id, class_id, date, kind, weighting)
+                 VALUES (1, 1, 1, '2024-01-10', 'Klausur', 1.0)",
+                [],
+            )
+            .unwrap();
+            old.execute(
+                "INSERT INTO grades (id, subject_id, class_id, student_id, exam_id, value, date)
+                 VALUES (1, 1, 1, 1, 1, 2.5, '2024-01-10')",
+                [],
+            )
+            .unwrap();
+            let v: i64 = old
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 10);
+        }
+
+        let res = restore_impl(&state, &old_path).unwrap();
+        assert_eq!(res.backup_user_version, 10);
+        assert_eq!(res.user_version, 11);
+
+        let conn = state.db.lock().unwrap();
+        // Migration 0011 wurde nachgezogen: Legacy-Spalten weg, Daten erhalten.
+        assert!(!column_exists(&conn, "exams", "subject_id"));
+        assert!(!column_exists(&conn, "grades", "subject_id"));
+        assert!(column_exists(&conn, "classes", "subject_id"));
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM classes"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM exams"), 1);
+        let grade_value: f64 = conn
+            .query_row("SELECT value FROM grades WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(grade_value, 2.5);
+        assert_eq!(fk_violations(&conn), 0);
+    }
+
+    /// true, wenn die Spalte in PRAGMA table_info des Tables geführt wird.
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == column)
+    }
+
+    /// Wie lib.rs/backup.rs vor Migrationen: PRAGMA foreign_keys = OFF (Table-Rebuild in
+    /// 0010 würde sonst per ON DELETE CASCADE die Child-Zeilen löschen).
+    fn conn_foreign_keys_off(conn: &mut Connection) {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
     }
 
     #[test]
@@ -1059,7 +1145,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 10);
+        assert_eq!(v, 11);
         let fk: i64 = conn
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();

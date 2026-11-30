@@ -97,14 +97,19 @@ pub fn run() {
             // rusqlite aktiviert PRAGMA foreign_keys automatisch — für Migrationen
             // muss es AUS sein (Table-Rebuild in 0010, sonst ON DELETE CASCADE).
             conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-            migrations::migrations().to_latest(&mut conn)?;
-            let user_version: i64 =
-                conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            log::info!("Schema-Migrationen angewendet, PRAGMA user_version = {user_version}");
             // Migration 0010 (Fach auf Klassenebene): Klassen, deren Leistungen vor der
             // Migration MEHREREN Fächern zugeordnet waren, übernehmen das häufigste Fach —
             // Warnung ins Log, damit im Log prüfbar ist, ob eine Klasse geteilt werden muss.
-            if user_version >= 10 {
+            // Der Check läuft VOR den Migrationen und nur, solange die Legacy-Spalte
+            // exams.subject_id existiert (Migration 0011 entfernt sie; pragma_table_info
+            // liefert für eine nicht existierende Tabelle leer, daher auch auf frischen
+            // DBs sicher).
+            let legacy_subject_column: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('exams') WHERE name = 'subject_id'",
+                [],
+                |row| row.get(0),
+            )?;
+            if legacy_subject_column == 1 {
                 let mut stmt = conn.prepare(
                     "SELECT c.id, c.name, COUNT(DISTINCT e.subject_id) AS n,
                             (SELECT GROUP_CONCAT(DISTINCT e2.subject_id)
@@ -131,6 +136,10 @@ pub fn run() {
                     );
                 }
             }
+            migrations::migrations().to_latest(&mut conn)?;
+            let user_version: i64 =
+                conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            log::info!("Schema-Migrationen angewendet, PRAGMA user_version = {user_version}");
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             // PersistThrottle zuerst managen: register_persistence liest den State
             // bereits beim Registrieren (Cache der Ausgangsgeometrie).

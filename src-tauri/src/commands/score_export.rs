@@ -913,14 +913,14 @@ mod tests {
         let conn = seeded_points_conn();
         // Noten-Kommentar an der KA-Note von Ada (Recompute erhält die Notiz).
         conn.execute(
-            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, note)
-             VALUES (1, 1, 1, 1, 1.0, '2024-01-10', 'Noten-Kommentar <b>x</b>')",
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date, note)
+             VALUES (1, 1, 1, 1.0, '2024-01-10', 'Noten-Kommentar <b>x</b>')",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO grades (subject_id, class_id, student_id, exam_id, value, date, weighting, grade_type, note)
-             VALUES (1, 1, 1, NULL, 3.0, '2024-03-01', 1.0, 'muendlich', 'Einzelnoten-Kommentar')",
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date, weighting, grade_type, note)
+             VALUES (1, 1, NULL, 3.0, '2024-03-01', 1.0, 'muendlich', 'Einzelnoten-Kommentar')",
             [],
         )
         .unwrap();

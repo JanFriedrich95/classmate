@@ -16,6 +16,7 @@
 - Frontend ruft invoke() nur über zentrales Modul src/lib/ipc.ts mit TypeScript-Typen auf
 - Neue Berechtigungen immer in Tauri-v2-Syntax (capabilities/), v1-Dokumentation ist obsolet
 - Framework-Behauptungen im Zweifel gegen tauri.app bzw. svelte.dev/docs prüfen, nicht aus Vorwissen
+- Konsistenzregel: Jede Änderung an Aufgaben, Punkten, einer Leistung oder deren Notenschema muss den Recompute der betroffenen grades-Zeilen in derselben Transaktion nach sich ziehen.
 
 ## Qualitäts-Gate pro Aufgabe
 pnpm check und cargo check müssen fehlerfrei durchlaufen, bevor die Aufgabe als abgeschlossen gilt.
