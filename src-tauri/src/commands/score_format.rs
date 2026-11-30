@@ -2,7 +2,6 @@
 //! siehe score_export.rs). Presentation only — gespiegelt zu grading-model.ts /
 //! weighting-model.ts / score-color.ts im Frontend; Anzeige, keine Fachlogik.
 
-use super::GradingScheme;
 use crate::grading::SchemeKind;
 
 /// Anzahl der diskreten Farbstufen (gespiegelt zu SCORE_COLOR_LEVEL_COUNT in score-color.ts).
@@ -79,16 +78,6 @@ pub(crate) fn fmt_date_de(iso: &str) -> String {
         (Some(y), Some(m), Some(d)) => format!("{d}.{m}.{y}"),
         _ => iso.to_string(),
     }
-}
-
-/// `schemeScaleLabel` (grading-model.ts).
-pub(crate) fn scheme_scale_label(scheme: &GradingScheme) -> String {
-    format!(
-        "{} bis {}, Schritt {}",
-        fmt_num_de(scheme.min_value, 4),
-        fmt_num_de(scheme.max_value, 4),
-        fmt_num_de(scheme.step, 4)
-    )
 }
 
 pub(crate) const GRADE_TYPE_LABELS: &[(&str, &str)] = &[

@@ -17,12 +17,12 @@
 //!   den Zustand der exportierten Ansicht (Kommentar-Toggle, Farb-Einstellung, Stichtag)
 //!   — reine View-Daten. `show_comments = false`: Kommentarspalten/-boxen entfallen;
 //!   `color_grades = false`: neutrale Textdarstellung der Noten.
-//! - Gestaltung orientiert sich am bisherigen HTML-Export: Kopf mit Klasse/Schüler, Fach
-//!   mit Farbpunkt, Stichtag (Klassen-Template zusätzlich mit Schema-Zeile); Notenliste/
-//!   Matrix mit Farbstufen g0–g5 (gespiegelt zu SCORE_COLOR_LEVELS, Formatierung in
-//!   score_format.rs); Aufgaben-Breakdown; Einzelnoten-Tabelle; A4 mit wiederholten
-//!   Tabellenkopfzeilen (table.header) und Fußzeile mit Exportdatum + Seitenzahlen
-//!   (ohne App-Namen). Schüler-Template: ohne „Score“-Kicker, Schema-Zeile und
+//! - Gestaltung orientiert sich am bisherigen HTML-Export: Kopf mit Klasse/Schüler und
+//!   Fach mit Farbpunkt (ohne „Score“-Kicker, ohne Schema-Zeile, überall „Exportdatum“
+//!   statt „Stichtag“); Notenliste/Matrix mit Farbstufen g0–g5 (gespiegelt zu
+//!   SCORE_COLOR_LEVELS, Formatierung in score_format.rs); Aufgaben-Breakdown;
+//!   Einzelnoten-Tabelle; A4 mit wiederholten Tabellenkopfzeilen (table.header) und
+//!   Fußzeile mit Exportdatum + Seitenzahlen (ohne App-Namen). Schüler-Template ohne
 //!   Gesamtübersicht-Kachel, dafür Abschnitt „Übersicht“ mit der voraussichtlichen Endnote.
 
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ use typst::{Library, LibraryExt, World};
 use super::score_format::{
     LEVEL_BG, LEVEL_BG_ALPHA, LEVEL_FG, color_level, fmt_date_de, fmt_num_de, fmt_percent,
     fmt_scheme_value, fmt_weighting, fmt_weighting_pct, grade_type_label, hex_rgb_expr,
-    scheme_scale_label, typst_escape, typst_escape_lines, typst_string_escape,
+    typst_escape, typst_escape_lines, typst_string_escape,
 };
 use super::{
     ClassScoreOverview, GradingScheme, StudentScoreOverview, class_score_overview_impl, lock_conn,
@@ -342,9 +342,9 @@ fn level_arrays_typst() -> String {
 }
 
 /// Baut die Präambel (Seiten-Setup inkl. Kopf-/Fußzeile). `title` ist der Dokumenttitel,
-/// `header_line` die Kopfzeile ab Seite 2, `stichtag` der formatierte Stichtag (TT.MM.JJJJ).
-/// Fußzeile (beide Varianten): Exportdatum (= Stichtag der Datenlage) + Seitenzahlen,
-/// ohne App-Namen.
+/// `header_line` die Kopfzeile ab Seite 2, `stichtag` der formatierte Stichtag
+/// (TT.MM.JJJJ), der überall als „Exportdatum“ ausgegeben wird. Fußzeile (beide
+/// Varianten): Exportdatum + Seitenzahlen, ohne App-Namen.
 fn prelude(title: &str, header_line: &str, stichtag: &str) -> String {
     let footer = format!(
         "Exportdatum: {} · Seite #counter(page).display(\"1 / 1\", both: true)",
@@ -399,15 +399,6 @@ fn archived_badge(archived: bool) -> &'static str {
     if archived { "#badge-archived " } else { "" }
 }
 
-/// Schema-Metazeile: „Schema „Name“ (Skala)“.
-fn schema_meta(scheme: &GradingScheme) -> String {
-    format!(
-        "Schema „{}“ ({})",
-        typst_escape(&scheme.name),
-        typst_escape(&scheme_scale_label(scheme))
-    )
-}
-
 /// Kleiner dezenterner Text unter einer Zelle (z. B. Punktesumme oder Kommentar).
 fn sub_line(text: &str) -> String {
     format!("#linebreak()#text(size: 7pt, fill: c-muted)[{}]", typst_escape(text))
@@ -423,21 +414,19 @@ fn build_class_typst(ov: &ClassScoreOverview, view: &ExportView) -> String {
             "ClassMate — Score · Klasse {} — {}",
             ov.class_name, ov.subject_name
         ),
-        &format!("Score · Klasse {} · Stichtag: {}", ov.class_name, view.stichtag),
+        &format!("Score · Klasse {} · Exportdatum: {}", ov.class_name, view.stichtag),
         &view.stichtag,
     );
 
-    // Kopf: Kicker, Klasse + Fach (mit Farbpunkt), Schema, Schülerzahl, Stichtag.
-    s.push_str("#text(size: 9pt, fill: c-muted)[Score · Klassenliste]\n");
+    // Kopf: Klasse + Fach (mit Farbpunkt), Schülerzahl, Exportdatum.
     s.push_str(&format!(
-        "= [#dot({color}) Klasse {} — {}]\n",
+        "= #dot({color}) Klasse {} — {}\n",
         typst_escape(&ov.class_name),
         typst_escape(&ov.subject_name)
     ));
+    let badge = archived_badge(ov.archived);
     s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[{} {} · {} Schüler · Stichtag: {}]\n",
-        archived_badge(ov.archived),
-        schema_meta(scheme),
+        "#text(size: 9pt, fill: c-muted)[{badge}{} Schüler · Exportdatum: {}]\n",
         ov.students.len(),
         typst_escape(&view.stichtag)
     ));
@@ -619,7 +608,7 @@ fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
             ov.last_name, ov.first_name, ov.class_name, ov.subject_name
         ),
         &format!(
-            "Score · {}, {} · Klasse {} · Stichtag: {}",
+            "Score · {}, {} · Klasse {} · Exportdatum: {}",
             ov.last_name, ov.first_name, ov.class_name, view.stichtag
         ),
         &view.stichtag,
@@ -631,7 +620,7 @@ fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
         typst_escape(&ov.first_name)
     ));
     s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · Stichtag: {}]\n",
+        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · Exportdatum: {}]\n",
         typst_escape(&ov.class_name),
         typst_escape(&ov.subject_name),
         if ov.archived { " #badge-archived" } else { "" },
@@ -944,17 +933,21 @@ mod tests {
         let conn = seeded_two_students_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
         let src = build_typst_source(&conn, "class", 1, &view(true, true)).unwrap();
-        // DTO-Ebene (Typst-Eingabedaten): Kopf, Fach, Schema, Stichtag, Schüler, Noten.
+        // DTO-Ebene (Typst-Eingabedaten): Kopf, Fach, Exportdatum, Schüler, Noten.
         assert!(src.contains("Klasse 10a"), "Klasse fehlt");
         assert!(src.contains("Mathe"), "Fach fehlt");
         assert!(src.contains("Notenliste"));
         assert!(src.contains("Notenmatrix"));
         assert!(src.contains("Lovelace, Ada"));
         assert!(src.contains("Turing, Alan"));
-        assert!(src.contains("Stichtag: 29.11.2026"));
-        // Klassen-Template behält die Schema-Zeile; Fußzeile: Exportdatum, ohne App-Namen.
-        assert!(src.contains("Schema „"), "Schema-Zeile im Klassen-Kopf fehlt");
-        assert!(src.contains("Exportdatum: 29.11.2026"), "Footer-Exportdatum fehlt");
+        // Kopf wie im Schüler-Template: Klasse + Fach ohne Klammern, kein „Score“-Kicker,
+        // keine Schema-Zeile; überall „Exportdatum“ statt „Stichtag“, ohne App-Namen im Fuß.
+        assert!(src.contains("= #dot("), "Überschrift ohne Klammern fehlt");
+        assert!(!src.contains("= [#dot("), "Klammern um die Überschrift noch da");
+        assert!(!src.contains("Score · Klassenliste"), "„Score“-Kicker noch da");
+        assert!(!src.contains("Schema „"), "Schema-Zeile noch da");
+        assert!(!src.contains("Stichtag"), "„Stichtag“ noch im Template");
+        assert!(src.contains("Exportdatum: 29.11.2026"), "Exportdatum fehlt");
         assert!(!src.contains("ClassMate ·"), "App-Name im Footer noch da");
         // Farbskala an: Note 1,0 (Ada) ist Stufe 0, Note 4,25 (Alan) ist Stufe 3.
         assert!(src.contains("#chip(\"1,0\", 0)"), "g0-Chip fehlt: {src}");
@@ -1008,8 +1001,10 @@ mod tests {
         assert!(src.contains("== Übersicht"), "Abschnitt „Übersicht“ fehlt");
         assert!(src.contains("Voraussichtliche Endnote:"));
         assert!(src.contains("Schüler\\-Kommentar & Co"));
-        // Fußzeile: Exportdatum statt Stichtag, ohne App-Namen.
-        assert!(src.contains("Exportdatum: 29.11.2026"), "Footer-Exportdatum fehlt");
+        // Überall „Exportdatum“ statt „Stichtag“ (Meta-Zeile, Kopfzeile ab Seite 2, Fußzeile),
+        // ohne App-Namen im Fuß.
+        assert!(!src.contains("Stichtag"), "„Stichtag“ noch im Template");
+        assert!(src.contains("Exportdatum: 29.11.2026"), "Exportdatum fehlt");
         assert!(!src.contains("ClassMate ·"), "App-Name im Footer noch da");
         // Aufgaben-Breakdown und Punktsumme der Klausur (25+15 von 40).
         assert!(src.contains("Aufgabe 1: 25 \\/ 25"), "Breakdown fehlt");
