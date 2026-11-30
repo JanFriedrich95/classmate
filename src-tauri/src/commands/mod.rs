@@ -3439,9 +3439,8 @@ pub fn add_exam_task(
     Ok(task)
 }
 
-#[tauri::command]
-pub fn update_exam_task(
-    state: State<'_, AppState>,
+fn update_exam_task_tx(
+    conn: &mut Connection,
     id: i64,
     nr: i64,
     title: Option<String>,
@@ -3452,7 +3451,6 @@ pub fn update_exam_task(
     }
     let title = optional_text(title, MAX_TASK_TITLE_LEN, "Aufgabentitel")?;
     let max_points = valid_task_max_points(max_points)?;
-    let mut conn = lock_conn(&state)?;
     let exam_id: i64 = conn
         .query_row(
             "SELECT exam_id FROM exam_tasks WHERE id = ?1",
@@ -3481,6 +3479,9 @@ pub fn update_exam_task(
         params![nr, title, max_points, id],
     )
     .map_err(db_err(DbContext::ExamTask))?;
+    // Geänderte Maximalpunktzahl ändert den Fallback-Nenner tasks_max_sum (bei
+    // exams.max_points = NULL) -> berechnete Noten in derselben Transaktion neu berechnen.
+    recompute_all_exam_grades(&tx, exam_id)?;
     tx.commit().map_err(to_err)?;
     Ok(ExamTask {
         id,
@@ -3489,6 +3490,18 @@ pub fn update_exam_task(
         title,
         max_points,
     })
+}
+
+#[tauri::command]
+pub fn update_exam_task(
+    state: State<'_, AppState>,
+    id: i64,
+    nr: i64,
+    title: Option<String>,
+    max_points: f64,
+) -> Result<ExamTask, String> {
+    let mut conn = lock_conn(&state)?;
+    update_exam_task_tx(&mut conn, id, nr, title, max_points)
 }
 
 #[tauri::command]
@@ -5972,6 +5985,47 @@ mod tests {
         recompute_all_exam_grades(&conn, 1).unwrap();
         // 20/25 = 80 % -> Note 2,0 (Schema "Noten (1-6)").
         assert_eq!(grade_value(&conn, 1, 1), Some(2.0));
+    }
+
+    #[test]
+    fn update_exam_task_max_points_change_recomputes_grades() {
+        let mut conn = seeded_points_conn();
+        // Leistung ohne max_points: Nenner ist die Aufgaben-Summe (25 + 15 = 40).
+        conn.execute("UPDATE exams SET max_points = NULL WHERE id = 1", [])
+            .unwrap();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Ada: vollständig, 40/40 = 100 % -> Note 1,0.
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+
+        // Aufgabe 2 von 15 auf 40 Maximalpunkte hochsetzen (wie update_exam_task):
+        // tasks_max_sum = 65 -> Ada 40/65 = 61,54 % -> Note 3,0 (Schwelle 3,0 ab > 57,5 %).
+        let task = update_exam_task_tx(&mut conn, 2, 2, Some("B".to_string()), 40.0).unwrap();
+        assert_eq!(task.max_points, 40.0);
+        assert_eq!(grade_value(&conn, 1, 1), Some(3.0));
+        // Alan: 15/65 = 23,08 % -> Note 4,75 (Schwelle 4,75 ab > 22,5 %).
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.75));
+    }
+
+    #[test]
+    fn update_exam_task_max_points_change_keeps_incomplete_grades_removed() {
+        let mut conn = seeded_points_conn();
+        // Leistung ohne max_points: Nenner ist die Aufgaben-Summe (25 + 15 = 40).
+        conn.execute("UPDATE exams SET max_points = NULL WHERE id = 1", [])
+            .unwrap();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Grace: unvollständig (nur Aufgabe 1) -> keine Note.
+        assert_eq!(grade_value(&conn, 1, 3), None);
+
+        // Maximalpunktzahl einer Aufgabe ändern -> Recompute läuft, Grace bleibt ohne Note.
+        update_exam_task_tx(&mut conn, 1, 1, Some("A".to_string()), 30.0).unwrap();
+        assert_eq!(grade_value(&conn, 1, 3), None);
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                "SELECT COUNT(*) FROM grades WHERE exam_id = 1 AND student_id = 3"
+            ),
+            0
+        );
     }
 
     #[test]
