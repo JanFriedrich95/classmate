@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::MutexGuard;
 
 use rusqlite::{Connection, OptionalExtension, Row, ffi, params};
@@ -281,7 +281,17 @@ pub struct ClassOverviewColumn {
     /// Prozentuale Wirkung der Gewichtung im Fach der Klasse:
     /// `weighting / Gesamtgewicht aller Noten des Fachs in der Klasse`
     /// (Klassenarbeits-Gewichtungen + Einzelnoten-Gewichtungen), als Anteil 0..=1.
+    /// `None`, wenn die Leistung über `excluded_exam_ids` deaktiviert ist (Szenario-Modus)
+    /// oder kein Gesamtgewicht > 0 vorliegt.
     pub weight_percent: Option<f64>,
+    /// Titel der Leistung (für Inline-Bearbeitung der Gewichtung via update_exam).
+    pub title: Option<String>,
+    /// Gesamtpunktzahl der Arbeit (Punktesystem), sonst None.
+    pub max_points: Option<f64>,
+    /// Pro-Leistungs-Schwelle „1 ab X %“ (Prozent), nur bei 'points' + 'grade'-Schema.
+    pub grade1_from: Option<f64>,
+    /// Pro-Leistungs-Schwelle „6 bis Y %“ (Prozent), Semantik wie grade1_from.
+    pub grade6_upto: Option<f64>,
 }
 
 /// Eine Raster-Zelle der Klassen-Übersicht: die erfasste Note einer Leistung
@@ -2283,9 +2293,21 @@ fn student_notes_with_weights(
     class_id: i64,
     student_id: i64,
 ) -> Result<Vec<(f64, f64)>, String> {
+    student_notes_with_weights_excluding(conn, class_id, student_id, &HashSet::new())
+}
+
+/// Wie `student_notes_with_weights`, aber ohne die Noten der Leistungen in `excluded`
+/// (Szenario-Modus der Klassen-Übersicht: deaktivierte Leistungen fließen nicht in den
+/// Schnitt ein; Einzelnoten `exam_id IS NULL` bleiben unberührt).
+fn student_notes_with_weights_excluding(
+    conn: &Connection,
+    class_id: i64,
+    student_id: i64,
+    excluded: &HashSet<i64>,
+) -> Result<Vec<(f64, f64)>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT g.value, CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END
+            "SELECT g.exam_id, g.value, CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END
              FROM grades g
              LEFT JOIN exams e ON g.exam_id = e.id
              WHERE g.student_id = ?1 AND g.class_id = ?2",
@@ -2293,10 +2315,22 @@ fn student_notes_with_weights(
         .map_err(to_err)?;
     let rows = stmt
         .query_map(params![student_id, class_id], |row| {
-            Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?))
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
         })
         .map_err(to_err)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+    let mut pairs = Vec::new();
+    for row in rows {
+        let (exam_id, value, weight) = row.map_err(to_err)?;
+        if exam_id.is_some_and(|id| excluded.contains(&id)) {
+            continue;
+        }
+        pairs.push((value, weight));
+    }
+    Ok(pairs)
 }
 
 /// EIN Aufruf für die Matrix: Spalten = Leistungen der Klasse (id, Fach, Art, Datum,
@@ -2305,13 +2339,27 @@ fn student_notes_with_weights(
 /// Noten des Schülers in der Klasse (Backend-Berechnung via `weighted_average`).
 /// `class_average` ist der gewichtete Klassenschnitt über alle Noten der Klasse
 /// (Klassenarbeiten und Einzelnoten).
+/// `excluded_exam_ids` (Szenario-Modus, reine Anzeige): die betroffenen Leistungen werden
+/// weiterhin als Spalten mitgeliefert, fließen aber nicht mehr in `rows[].average` und
+/// `class_average` ein (Einzelnoten bleiben unberührt); ihre `weight_percent` ist `None`,
+/// die übrigen Spalten rechnen gegen das Gesamtgewicht OHNE die ausgeschlossenen
+/// Leistungen. IDs, die nicht zu Leistungen dieser Klasse gehören, werden ignoriert.
+/// Gespeicherte Daten (grades, exams) werden dadurch nicht verändert.
 #[tauri::command]
-pub fn class_overview(state: State<'_, AppState>, class_id: i64) -> Result<ClassOverview, String> {
+pub fn class_overview(
+    state: State<'_, AppState>,
+    class_id: i64,
+    excluded_exam_ids: Option<Vec<i64>>,
+) -> Result<ClassOverview, String> {
     let conn = lock_conn(&state)?;
-    class_overview_impl(&conn, class_id)
+    class_overview_impl_excluded(&conn, class_id, excluded_exam_ids.as_deref())
 }
 
-fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview, String> {
+fn class_overview_impl_excluded(
+    conn: &Connection,
+    class_id: i64,
+    excluded_exam_ids: Option<&[i64]>,
+) -> Result<ClassOverview, String> {
     if !class_exists(conn, class_id)? {
         return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
     }
@@ -2333,7 +2381,8 @@ fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview
         .map_err(to_err)?;
     let mut stmt = conn
         .prepare(
-            "SELECT e.id, e.kind, e.date, e.weighting, e.input_mode
+            "SELECT e.id, e.kind, e.date, e.weighting, e.input_mode, e.title, e.max_points,
+                    e.grade1_from, e.grade6_upto
              FROM exams e
              WHERE e.class_id = ?1
              ORDER BY e.date, e.id",
@@ -2347,6 +2396,10 @@ fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview
                 row.get::<_, String>(2)?,
                 row.get::<_, f64>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<f64>>(6)?,
+                row.get::<_, Option<f64>>(7)?,
+                row.get::<_, Option<f64>>(8)?,
             ))
         })
         .map_err(to_err)?
@@ -2354,13 +2407,43 @@ fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview
         .map_err(to_err)?;
     drop(stmt);
 
+    // Szenario-Modus: nur IDs, die tatsächlich Leistungen DIESER Klasse sind, wirken als
+    // Ausschluss — fremde/unbekannte IDs werden deterministisch ignoriert.
+    let excluded: HashSet<i64> = match excluded_exam_ids {
+        Some(ids) => ids
+            .iter()
+            .copied()
+            .filter(|id| raw_columns.iter().any(|c| c.0 == *id))
+            .collect(),
+        None => HashSet::new(),
+    };
+
     // Prozentwirkung je Leistung: Gewichtung / Gesamtgewicht der Klasse
     // (alle Leistungen der Klasse + alle Einzelnoten der Klasse, inklusive dieser Spalte).
-    let total = class_weight_total(conn, class_id)?;
+    // Im Szenario-Modus zählt das Gesamtgewicht OHNE die deaktivierten Leistungen
+    // (Einzelnoten-Gewichtungen zählen weiterhin).
+    let total = if excluded.is_empty() {
+        class_weight_total(conn, class_id)?
+    } else {
+        let exams_sum: f64 = raw_columns
+            .iter()
+            .filter(|(id, ..)| !excluded.contains(id))
+            .map(|(_, _, _, weighting, ..)| *weighting)
+            .sum();
+        let grades_sum: f64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(weighting), 0.0) FROM grades
+                 WHERE class_id = ?1 AND exam_id IS NULL",
+                params![class_id],
+                |row| row.get(0),
+            )
+            .map_err(to_err)?;
+        exams_sum + grades_sum
+    };
     let columns = raw_columns
         .into_iter()
         .map(
-            |(exam_id, kind, date, weighting, input_mode_raw)| {
+            |(exam_id, kind, date, weighting, input_mode_raw, title, max_points, grade1_from, grade6_upto)| {
                 let input_mode = InputMode::parse(&input_mode_raw).ok_or_else(|| {
                     format!("Ungültiger input_mode „{input_mode_raw}“ in der Datenbank.")
                 })?;
@@ -2372,7 +2455,16 @@ fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview
                     date,
                     input_mode,
                     weighting,
-                    weight_percent: weight_share(weighting, total),
+                    // Deaktivierte Spalten zeigen keine Prozentwirkung.
+                    weight_percent: if excluded.contains(&exam_id) {
+                        None
+                    } else {
+                        weight_share(weighting, total)
+                    },
+                    title,
+                    max_points,
+                    grade1_from,
+                    grade6_upto,
                 })
             },
         )
@@ -2462,8 +2554,9 @@ fn class_overview_impl(conn: &Connection, class_id: i64) -> Result<ClassOverview
             .collect();
         let individual = individual_grades.remove(&student_id).unwrap_or_default();
         // Gewichteter Schnitt des Schülers im Backend: KA-Noten mit exams.weighting,
-        // Einzelnoten mit grades.weighting — jede Note genau einmal.
-        let pairs = student_notes_with_weights(conn, class_id, student_id)?;
+        // Einzelnoten mit grades.weighting — jede Note genau einmal; im Szenario-Modus
+        // ohne die deaktivierten Leistungen (Einzelnoten zählen weiterhin).
+        let pairs = student_notes_with_weights_excluding(conn, class_id, student_id, &excluded)?;
         for (value, weight) in &pairs {
             all_pairs.push((*value, *weight));
         }
@@ -5722,7 +5815,7 @@ mod tests {
         update_student_comment_impl(&mut conn, 1, Some("Schüler-Kommentar".to_string())).unwrap();
 
         // Raster: Zelle trägt value + note, Zeile trägt den Schüler-Kommentar.
-        let overview = class_overview_impl(&conn, 1).unwrap();
+        let overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
         let row = overview.rows.iter().find(|r| r.student_id == 1).unwrap();
         assert_eq!(row.comment.as_deref(), Some("Schüler-Kommentar"));
         let cell = row.values[0].as_ref().unwrap();
@@ -5779,7 +5872,7 @@ mod tests {
         let ada = score.students.iter().find(|s| s.student_id == 1).unwrap();
         assert_eq!(ada.comment.as_deref(), Some("Schüler-Kommentar"));
 
-        let overview = class_overview_impl(&conn, 1).unwrap();
+        let overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
 
         for (i, student) in score.students.iter().enumerate() {
             // Endnote == Schüler-Score-Seite (gleiche Backend-Berechnung).
@@ -6390,7 +6483,7 @@ mod tests {
         assert!((avg - 20.0 / 6.0).abs() < 1e-12, "Endnote {avg} != 20/6");
 
         // Gleiche Endnote über die Klassen-Übersicht (Backend-Berechnung).
-        let overview = class_overview_impl(&conn, 1).unwrap();
+        let overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
         let row_avg = overview.rows[0].average.unwrap();
         assert!((row_avg - 20.0 / 6.0).abs() < 1e-12);
         // Klassenschnitt über alle Noten inkl. Einzelnoten: ebenfalls 20/6.
@@ -6522,7 +6615,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let overview = class_overview_impl(&conn, 1).unwrap();
+        let overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
         assert_eq!(overview.rows.len(), 2);
         let ada = overview.rows.iter().find(|r| r.student_id == 1).unwrap();
         let alan = overview.rows.iter().find(|r| r.student_id == 2).unwrap();
@@ -6531,6 +6624,94 @@ mod tests {
         assert_eq!(overview.class_average, Some(2.0));
         // Spalte: Prozentwirkung 2 / 2 = 100 % (einzige Note im Fach).
         assert_eq!(overview.columns[0].weight_percent, Some(1.0));
+    }
+
+    #[test]
+    fn class_overview_excluded_exam_ids_remove_exam_from_averages_only() {
+        // Seed: 2 KA (Gewicht je 2) mit Noten 2,0 / 4,0 + 2 Einzelnoten (Gewicht je 1)
+        // mit 3,0 / 5,0. Baseline: Schnitt = 20/6, Gesamtgewicht = 6, jede Spalte 2/6.
+        let conn = seeded_weighting_conn();
+        let baseline = class_overview_impl_excluded(&conn, 1, None).unwrap();
+        assert!((baseline.rows[0].average.unwrap() - 20.0 / 6.0).abs() < 1e-12);
+
+        // Szenario: Leistung 1 deaktiviert.
+        let overview = class_overview_impl_excluded(&conn, 1, Some(&[1])).unwrap();
+        // Spalten bleiben vollständig mitgeliefert (Anzeige + Kennzeichnung im Frontend).
+        assert_eq!(overview.columns.len(), 2);
+        // Deaktivierte Spalte: keine Prozentwirkung; verbleibende Spalte neu gerechnet
+        // gegen Gesamtgewicht ohne die deaktivierte Leistung (2 + 1 + 1 = 4).
+        assert_eq!(overview.columns[0].exam_id, 1);
+        assert_eq!(overview.columns[0].weight_percent, None);
+        assert_eq!(overview.columns[1].exam_id, 2);
+        assert!((overview.columns[1].weight_percent.unwrap() - 0.5).abs() < 1e-12);
+        // Zellenwerte der deaktivierten Spalte bleiben sichtbar, Einzelnoten unberührt.
+        assert!(overview.rows[0].values[0].is_some());
+        assert!((overview.rows[0].values[0].as_ref().unwrap().value - 2.0).abs() < 1e-12);
+        assert_eq!(overview.rows[0].individual_grades.len(), 2);
+        // Schüler-Schnitt ohne KA 1, aber MIT Einzelnoten: (4*2 + 3*1 + 5*1) / 4 = 4,0.
+        assert!((overview.rows[0].average.unwrap() - 4.0).abs() < 1e-12);
+        // Klassenschnitt ebenfalls ohne die deaktivierte Leistung.
+        assert!((overview.class_average.unwrap() - 4.0).abs() < 1e-12);
+        // Gespeicherte Daten bleiben unverändert (read-only Szenario).
+        let grade_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM grades WHERE class_id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(grade_count, 4);
+        let w: f64 = conn
+            .query_row("SELECT weighting FROM exams WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(w, 2.0);
+    }
+
+    #[test]
+    fn class_overview_excluded_all_exams_keeps_individual_grades() {
+        let conn = seeded_weighting_conn();
+        // Beide Leistungen deaktiviert: Gesamtgewicht = nur Einzelnoten (1 + 1 = 2).
+        let overview = class_overview_impl_excluded(&conn, 1, Some(&[1, 2])).unwrap();
+        assert!(overview.columns.iter().all(|c| c.weight_percent.is_none()));
+        // Schnitt nur aus Einzelnoten: (3 + 5) / 2 = 4,0; Zellen bleiben sichtbar.
+        assert!((overview.rows[0].average.unwrap() - 4.0).abs() < 1e-12);
+        assert!((overview.class_average.unwrap() - 4.0).abs() < 1e-12);
+        assert!(overview.rows[0].values.iter().all(|v| v.is_some()));
+        assert_eq!(overview.rows[0].individual_grades.len(), 2);
+    }
+
+    #[test]
+    fn class_overview_excluded_foreign_ids_are_ignored_deterministically() {
+        let conn = seeded_weighting_conn();
+        // Fremde Leistung einer anderen Klasse (ID 10) + unbekannte ID 999.
+        conn.execute("INSERT INTO subjects (id, name) VALUES (2, 'Deutsch')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO classes (id, name, subject_id) VALUES (2, '11b', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (10, 2, '2024-01-15', 'Klausur', 3.0)",
+            [],
+        )
+        .unwrap();
+
+        let baseline = class_overview_impl_excluded(&conn, 1, None).unwrap();
+        let empty = class_overview_impl_excluded(&conn, 1, Some(&[])).unwrap();
+        let foreign = class_overview_impl_excluded(&conn, 1, Some(&[10, 999])).unwrap();
+        // Fremde/unbekannte IDs wirken nicht: identisches Ergebnis wie ohne Ausschluss.
+        for other in [&empty, &foreign] {
+            assert_eq!(baseline.rows[0].average, other.rows[0].average);
+            assert_eq!(baseline.class_average, other.class_average);
+            assert_eq!(baseline.columns.len(), other.columns.len());
+            for (a, b) in baseline.columns.iter().zip(&other.columns) {
+                assert_eq!(a.weight_percent, b.weight_percent);
+                assert!(a.weight_percent.is_some());
+            }
+        }
+        // Konkret: Gesamtgewicht 6, jede Spalte 2/6, Schnitt 20/6.
+        assert!((baseline.rows[0].average.unwrap() - 20.0 / 6.0).abs() < 1e-12);
+        for col in &baseline.columns {
+            assert!((col.weight_percent.unwrap() - 2.0 / 6.0).abs() < 1e-12);
+        }
     }
 
     /// Hilfs-DB fürs Dashboard: Klassen 1 '10a' (Ada, Alan) und 2 '10b' (Grace),
@@ -7143,7 +7324,7 @@ mod tests {
         );
 
         // Klassen-Übersicht der neuen Klasse: alle Schüler, keine Spalten, keine Schnitte.
-        let new_overview = class_overview_impl(&conn, new_id).unwrap();
+        let new_overview = class_overview_impl_excluded(&conn, new_id, None).unwrap();
         assert_eq!(new_overview.rows.len(), 2);
         assert!(new_overview.columns.is_empty());
         assert!(new_overview.class_average.is_none());
@@ -7153,7 +7334,7 @@ mod tests {
                 && r.individual_grades.is_empty())
         );
         // Archiv-Klasse weiterhin voll einsehbar (Raster mit Leistung und Noten).
-        let old_overview = class_overview_impl(&conn, 1).unwrap();
+        let old_overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
         assert_eq!(old_overview.columns.len(), 1);
         assert_eq!(old_overview.rows.len(), 2);
         assert!(old_overview.class_average.is_some());
@@ -7567,7 +7748,7 @@ mod tests {
         let conn = seeded_points_conn();
         conn.execute("INSERT INTO exams (id, class_id, date, kind, input_mode) VALUES (2, 1, '2024-02-01', 'Mündlich', 'direct')", [])
             .unwrap();
-        let overview = class_overview_impl(&conn, 1).unwrap();
+        let overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
         let col1 = overview.columns.iter().find(|c| c.exam_id == 1).unwrap();
         let col2 = overview.columns.iter().find(|c| c.exam_id == 2).unwrap();
         assert_eq!(col1.input_mode, InputMode::Points);

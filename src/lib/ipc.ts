@@ -203,8 +203,16 @@ export interface ClassOverviewColumn {
   input_mode: InputMode;
   /** Gewichtung der Leistung für gewichtete Schnitte. */
   weighting: number;
-  /** Prozentuale Wirkung der Gewichtung im Fach der Klasse (Anteil 0..=1), null wenn nicht berechenbar. */
+  /** Prozentuale Wirkung der Gewichtung im Fach der Klasse (Anteil 0..=1), null wenn nicht berechenbar oder die Leistung per excludedExamIds deaktiviert ist. */
   weight_percent: number | null;
+  /** Titel der Leistung (für Inline-Bearbeitung der Gewichtung via updateExam). */
+  title: string | null;
+  /** Gesamtpunktzahl der Arbeit (Punktesystem), sonst null. */
+  max_points: number | null;
+  /** Pro-Leistungs-Schwelle „1 ab X %“ (nur 'points' + 'grade'-Schema; null = Schema-Default). */
+  grade1_from: number | null;
+  /** Pro-Leistungs-Schwelle „6 bis Y %“ (nur 'points' + 'grade'-Schema; null = Schema-Default). */
+  grade6_upto: number | null;
 }
 
 /** Eine Raster-Zelle der Klassen-Übersicht: erfasste Note inkl. Kommentar zu dieser Note (`note`, grades.note; null = keiner). */
@@ -406,8 +414,21 @@ export function deleteStudent(id: number): Promise<void> {
 
 // ---------- Klassen-Übersicht ----------
 
-export function classOverview(classId: number): Promise<ClassOverview> {
-  return call<ClassOverview>("class_overview", { classId });
+/**
+ * Notenmatrix der Klasse. `excludedExamIds` (Szenario-Modus, reine Anzeige): die betroffenen
+ * Leistungen werden weiterhin als Spalten mitgeliefert, fließen aber nicht in rows[].average
+ * und class_average ein (Einzelnoten bleiben unberührt); ihre weight_percent ist null, die
+ * übrigen Spalten rechnen gegen das Gesamtgewicht ohne die ausgeschlossenen Leistungen.
+ * Gespeicherte Daten werden nicht verändert.
+ */
+export function classOverview(
+  classId: number,
+  excludedExamIds?: number[] | null,
+): Promise<ClassOverview> {
+  return call<ClassOverview>("class_overview", {
+    classId,
+    excludedExamIds: excludedExamIds ?? null,
+  });
 }
 
 // ---------- Fächer ----------

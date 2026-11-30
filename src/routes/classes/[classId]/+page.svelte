@@ -14,6 +14,7 @@
     listStudents,
     setGrade,
     setGradeNote,
+    updateExam,
     updateIndividualGrade,
     updateStudent,
     updateStudentComment,
@@ -38,7 +39,7 @@
   } from "$lib/grading-model.js";
   import { scoreColorClass } from "$lib/score-color.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
-  import { formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { formatWeighting, formatWeightingWithPercent } from "$lib/weighting-model.js";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { cn } from "$lib/utils.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -73,6 +74,8 @@
   import NotebookPenIcon from "@lucide/svelte/icons/notebook-pen";
   import MessageSquareIcon from "@lucide/svelte/icons/message-square";
   import StickyNoteIcon from "@lucide/svelte/icons/sticky-note";
+  import EyeIcon from "@lucide/svelte/icons/eye";
+  import EyeOffIcon from "@lucide/svelte/icons/eye-off";
 
   type View = "students" | "overview";
 
@@ -289,6 +292,23 @@
   let overviewQuery = $state("");
   let onlyMissing = $state(false);
 
+  // ---------- Szenario-Modus (Übersicht): Leistungen temporär aus den Schnitten ausschließen ----------
+  // Sitzungslokal (nicht persistiert, analog zum showComments-Toggle): die IDs landen nicht
+  // in der DB — class_overview rechnet Schüler-Schnitt und Klassenschnitt ohne sie, die
+  // Spalten bleiben samt Noten sichtbar und als deaktiviert markiert.
+  let excludedExamIds = $state<number[]>([]);
+  const excludedSet = $derived(new Set(excludedExamIds));
+
+  // ---------- Gewichtung inline im Spaltenkopf (Popover, kein Dialog) ----------
+  // Offen-Zustand, Eingabepuffer, Live-Prozent und Fehler je Leistung (Schlüssel exam_id).
+  let weightOpen = $state<Record<number, boolean>>({});
+  let weightDrafts = $state<Record<number, string>>({});
+  let weightPercents = $state<Record<number, number | null>>({});
+  let weightSaving = $state<number | null>(null);
+  let weightError = $state<string | null>(null);
+  let weightErrorFor = $state<number | null>(null);
+  let weightPercentTimer: ReturnType<typeof setTimeout> | undefined;
+
   /** Schülerzeile angereichert um abgeleitete Werte (Kopie, die geladenen Daten bleiben unverändert). */
   interface OverviewRowView extends ClassOverviewRow {
     missing: number;
@@ -383,6 +403,8 @@
 
   // Staleness-Guard: nur die zuletzt gestartete Ladung darf State schreiben.
   let classDataSeq = 0;
+  // Klasse, für die zuletzt geladen wurde — Klassenwechsel setzt die Szenario-Ausschlüsse zurück.
+  let loadedForClassId: number | null = null;
 
   // Start: Fächer und Notenschemata laden; der Klassenbestand liegt zentral in classesState
   // (die Sidebar lädt ihn parallel). State wird erst nach dem ersten await geschrieben, daher
@@ -411,12 +433,20 @@
     if (classId === null) {
       students = [];
       overview = null;
+      loadedForClassId = null;
       return;
     }
+    if (loadedForClassId !== classId) {
+      // Klassenwechsel: Szenario-Ausschlüsse sind sitzungslokal je Klasse.
+      excludedExamIds = [];
+      loadedForClassId = classId;
+    }
+    // Aktuelle Ausschluss-Liste an class_overview durchreichen (Szenario-Modus).
+    const excluded = [...excludedExamIds];
     try {
       const [loadedStudents, loadedOverview] = await Promise.all([
         listStudents(classId),
-        classOverview(classId),
+        classOverview(classId, excluded),
       ]);
       if (seq !== classDataSeq) return;
       students = loadedStudents;
@@ -443,6 +473,110 @@
       }
     }
     gradeDrafts = next;
+  }
+
+  /**
+   * Deaktiviert/aktiviert eine Leistung im Szenario-Modus (Sitzungs-Zustand) und lädt die
+   * Übersicht mit der aktuellen Ausschluss-Liste neu — class_overview rechnet Schüler-Schnitt
+   * und Klassenschnitt ohne die deaktivierten Leistungen; gespeicherte Daten bleiben unverändert.
+   */
+  async function toggleExamExcluded(examId: number) {
+    excludedExamIds = excludedSet.has(examId)
+      ? excludedExamIds.filter((id) => id !== examId)
+      : [...excludedExamIds, examId];
+    await reloadClassData(selectedClassId);
+  }
+
+  /** Stellt alle deaktivierten Leistungen wieder her (Szenario zurücksetzen). */
+  async function resetExcludedExams() {
+    excludedExamIds = [];
+    await reloadClassData(selectedClassId);
+  }
+
+  /**
+   * Parst die Gewichtungs-Eingabe (deutsches Komma erlaubt) — gespiegelt zu valid_weighting
+   * im Backend (gleiche Grenzen wie update_exam): endliche positive Zahl > 0, sonst null.
+   */
+  function parseWeightingInput(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed.replace(",", "."));
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return n;
+  }
+
+  /** Öffnet das Gewichtungs-Popover einer Spalte mit dem aktuellen Wert als Entwurf. */
+  function openWeightPopover(col: ClassOverviewColumn) {
+    weightDrafts[col.exam_id] = formatWeighting(col.weighting);
+    weightPercents[col.exam_id] = col.weight_percent;
+    weightError = null;
+    weightErrorFor = null;
+    scheduleWeightPercent(col);
+  }
+
+  /**
+   * Live-Prozentwirkung der Entwurfs-Gewichtung debounced über die IPC-Funktion weightPercent
+   * (Klassen-Gesamtgewicht ohne student_id, replaceWeight = bisherige Gewichtung der Leistung)
+   * — kein eigenes Prozent-Rechnen im Frontend.
+   */
+  function scheduleWeightPercent(col: ClassOverviewColumn) {
+    const classId = selectedClassId;
+    const examId = col.exam_id;
+    const w = parseWeightingInput(weightDrafts[examId] ?? "");
+    clearTimeout(weightPercentTimer);
+    if (classId === null || w === null) {
+      weightPercents[examId] = null;
+      return;
+    }
+    weightPercentTimer = setTimeout(() => {
+      void (async () => {
+        try {
+          weightPercents[examId] = await weightPercent(classId, w, null, col.weighting);
+        } catch {
+          weightPercents[examId] = null;
+        }
+      })();
+    }, 200);
+  }
+
+  /**
+   * Speichert ausschließlich die geänderte Gewichtung der Leistung über updateExam (alle
+   * anderen Felder unverändert aus der Spalte übernommen), lädt danach die Übersicht neu
+   * und schließt das Popover. Backend-Fehler werden inline im Popover angezeigt.
+   */
+  async function handleSaveWeight(col: ClassOverviewColumn) {
+    const classId = selectedClassId;
+    if (classId === null) return;
+    const w = parseWeightingInput(weightDrafts[col.exam_id] ?? "");
+    if (w === null) {
+      weightError = "Gewichtung muss eine positive Zahl sein (größer als 0).";
+      weightErrorFor = col.exam_id;
+      return;
+    }
+    weightSaving = col.exam_id;
+    weightError = null;
+    weightErrorFor = null;
+    try {
+      await updateExam(col.exam_id, {
+        classId,
+        date: col.date,
+        kind: col.kind,
+        title: col.title,
+        weighting: w,
+        maxPoints: col.max_points,
+        inputMode: col.input_mode,
+        grade1From: col.grade1_from,
+        grade6Upto: col.grade6_upto,
+      });
+      weightOpen[col.exam_id] = false;
+      error = null;
+      await reloadClassData(classId);
+    } catch (e) {
+      weightError = errorMessage(e);
+      weightErrorFor = col.exam_id;
+    } finally {
+      weightSaving = null;
+    }
   }
 
   /**
@@ -918,6 +1052,50 @@
     </div>
   {/snippet}
 
+  <!-- Gewichtung inline im Spaltenkopf (Popover, kein Dialog): Entwurf + Live-Prozent via weightPercent. -->
+  {#snippet weightPopoverContent(col: ClassOverviewColumn)}
+    {@const examId = col.exam_id}
+    {@const percent = weightPercents[examId] ?? null}
+    <div class="flex flex-col gap-2">
+      <p class="text-xs font-medium text-muted-foreground">
+        Gewichtung — {col.subject_name} {col.kind} · {col.date}
+      </p>
+      <div class="flex items-center gap-1.5">
+        <Input
+          type="text"
+          inputmode="decimal"
+          aria-label="Gewichtung"
+          placeholder="z. B. 2,5"
+          bind:value={weightDrafts[examId]}
+          oninput={() => scheduleWeightPercent(col)}
+          class="h-8 w-24"
+        />
+        {#if percent !== null}
+          <span class="text-xs text-muted-foreground tabular-nums whitespace-nowrap">
+            ({Math.round(percent * 100)} %)
+          </span>
+        {/if}
+        <WeightingInfo />
+      </div>
+      {#if weightError && weightErrorFor === examId}
+        <p role="alert" class="text-xs text-destructive">{weightError}</p>
+      {/if}
+      <div class="flex justify-end gap-2">
+        <Button type="button" variant="outline" size="sm" onclick={() => (weightOpen[examId] = false)}>
+          Abbrechen
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          disabled={weightSaving === examId}
+          onclick={() => void handleSaveWeight(col)}
+        >
+          {weightSaving === examId ? "Wird gespeichert …" : "Speichern"}
+        </Button>
+      </div>
+    </div>
+  {/snippet}
+
   {#if selectedClass}
     <section class="overflow-hidden rounded-md border bg-background" aria-label={`Klasse ${selectedClass.name}`}>
       <div class="flex flex-wrap items-center gap-1 border-b px-3 py-2">
@@ -1204,6 +1382,28 @@
                 </Card.Root>
               </div>
 
+              {#if excludedExamIds.length > 0}
+                <div
+                  role="status"
+                  class="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-400"
+                >
+                  <span>
+                    Szenario: {excludedExamIds.length}
+                    {excludedExamIds.length === 1 ? "Leistung deaktiviert" : "Leistungen deaktiviert"}
+                    — Schnitte werden ohne diese {excludedExamIds.length === 1 ? "Leistung" : "Leistungen"} berechnet;
+                    gespeicherte Noten bleiben unverändert.
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    class="ml-auto"
+                    onclick={() => void resetExcludedExams()}
+                  >
+                    Alle wiederherstellen
+                  </Button>
+                </div>
+              {/if}
+
               <div class="flex flex-wrap items-center gap-3">
                 <Input
                   bind:value={overviewQuery}
@@ -1261,11 +1461,40 @@
                           </button>
                         </TableHead>
                         {#each overview.columns as col (col.exam_id)}
+                          {@const excluded = excludedSet.has(col.exam_id)}
                           <TableHead
-                            class="sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium whitespace-nowrap"
+                            class={cn(
+                              "sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium whitespace-nowrap",
+                              excluded && "text-muted-foreground",
+                            )}
                           >
-                            {col.subject_name} · {col.kind} · {col.date} ·
-                            <span class="tabular-nums">{formatWeightingWithPercent(col.weighting, col.weight_percent)}</span>
+                            <span class={cn(excluded && "line-through")}>
+                              {col.subject_name} · {col.kind} · {col.date}
+                            </span>
+                            ·
+                            <Popover.Root
+                              open={weightOpen[col.exam_id] ?? false}
+                              onOpenChange={(open) => {
+                                weightOpen[col.exam_id] = open;
+                                if (open) openWeightPopover(col);
+                              }}
+                            >
+                              <Popover.Trigger
+                                class={cn(
+                                  "tabular-nums underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                  excluded && "line-through",
+                                )}
+                                title="Gewichtung inline anpassen"
+                                aria-label={`Gewichtung von ${col.subject_name} ${col.kind} (${col.date}) anpassen`}
+                              >
+                                {excluded
+                                  ? formatWeighting(col.weighting)
+                                  : formatWeightingWithPercent(col.weighting, col.weight_percent)}
+                              </Popover.Trigger>
+                              <Popover.Content side="bottom" align="center" class="w-72 p-3">
+                                {@render weightPopoverContent(col)}
+                              </Popover.Content>
+                            </Popover.Root>
                             <WeightingInfo />
                             {#if col.input_mode === "direct"}
                               <span
@@ -1275,6 +1504,25 @@
                                 direkt
                               </span>
                             {/if}
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              class="ml-0.5 size-6"
+                              aria-pressed={excluded}
+                              aria-label={excluded
+                                ? `${col.kind} (${col.date}) wieder aktivieren`
+                                : `${col.kind} (${col.date}) deaktivieren (Szenario)`}
+                              title={excluded
+                                ? "Leistung wieder in die Schnitte einbeziehen"
+                                : "Leistung aus den Schnitten ausblenden (Szenario — gespeicherte Noten bleiben unverändert)"}
+                              onclick={() => void toggleExamExcluded(col.exam_id)}
+                            >
+                              {#if excluded}
+                                <EyeOffIcon class="size-3.5" />
+                              {:else}
+                                <EyeIcon class="size-3.5" />
+                              {/if}
+                            </Button>
                           </TableHead>
                         {/each}
                         <TableHead
@@ -1403,8 +1651,9 @@
                             {@const cell = row.values[i] ?? null}
                             {@const value = cell?.value ?? null}
                             {@const key = `${row.student_id}:${col.exam_id}`}
+                            {@const excluded = excludedSet.has(col.exam_id)}
                             {#if col.input_mode === "direct"}
-                              <TableCell class="px-2 py-1 text-center">
+                              <TableCell class={cn("px-2 py-1 text-center", excluded && "opacity-40")}>
                                 <div class="relative flex items-center justify-center gap-0.5">
                                   <Input
                                     type="text"
@@ -1417,6 +1666,7 @@
                                       "h-7 w-16 px-1 text-center tabular-nums",
                                       value === null && "text-muted-foreground",
                                       gradeColorClass(value),
+                                      excluded && "line-through",
                                     )}
                                   />
                                   {#if cell}
@@ -1459,11 +1709,12 @@
                                   "px-3 py-1.5 text-center tabular-nums",
                                   value === null && "text-muted-foreground",
                                   gradeColorClass(value),
+                                  excluded && "opacity-40",
                                 )}
                                 title="Berechnete Leistung — Erfassung über die Detailseite der Leistung"
                               >
                                 <div class="relative flex items-center justify-center gap-0.5">
-                                  <span>{formatGrade(value)}</span>
+                                  <span class={cn(excluded && "line-through")}>{formatGrade(value)}</span>
                                   {#if cell}
                                     <Popover.Root
                                       open={noteOpen[key] ?? false}
