@@ -1805,7 +1805,8 @@ fn set_class_archived_impl(
 ///    `archived = 0` anlegen (UNIQUE(name) wird geprüft; derselbe Name wie die
 ///    Quellklasse ist unzulässig),
 /// 2. alle Schüler der Quellklasse als NEUE Datensätze in die neue Klasse kopieren
-///    (keine Wiederverwendung von Schüler-IDs über Klassen hinweg),
+///    (keine Wiederverwendung von Schüler-IDs über Klassen hinweg) — inklusive des
+///    Schüler-Kommentars (`students.comment`),
 /// 3. Quellklasse auf `archived = 1` setzen.
 /// Leistungen, Noten, Aufgaben und Einzelnoten werden NICHT kopiert — die neue Klasse
 /// startet ohne Bewertungen; die alten bleiben vollständig an der Archiv-Klasse.
@@ -1872,10 +1873,11 @@ fn promote_class_impl(
     )
     .map_err(db_err(DbContext::Class))?;
     let new_id = tx.last_insert_rowid();
-    // Schüler als NEUE Datensätze kopieren — alte Schüler-IDs bleiben an der Archiv-Klasse.
+    // Schüler als NEUE Datensätze kopieren (inkl. Kommentar) — alte Schüler-IDs bleiben
+    // an der Archiv-Klasse.
     tx.execute(
-        "INSERT INTO students (class_id, first_name, last_name)
-         SELECT ?1, first_name, last_name FROM students WHERE class_id = ?2",
+        "INSERT INTO students (class_id, first_name, last_name, comment)
+         SELECT ?1, first_name, last_name, comment FROM students WHERE class_id = ?2",
         params![new_id, class_id],
     )
     .map_err(db_err(DbContext::Student))?;
@@ -7181,6 +7183,80 @@ mod tests {
         let all_exams = list_exams_impl(&conn, None, None, true).unwrap();
         assert_eq!(all_exams.len(), 1);
         assert_eq!(all_exams[0].class_id, 1);
+    }
+
+    #[test]
+    fn promote_class_copies_student_comments_to_new_student_rows() {
+        let mut conn = seeded_archive_conn();
+        // In der Quellklasse: Ada mit Kommentar, Alan ohne (NULL).
+        conn.execute(
+            "UPDATE students SET comment = 'Sehr engagiert, mehr Selbstständigkeit üben.' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+
+        let new = promote_class_impl(&mut conn, 1, "11a").unwrap();
+
+        // Quellklasse archiviert, neue Klasse aktiv.
+        let (src_archived, new_archived): (bool, bool) = conn
+            .query_row(
+                "SELECT (SELECT archived FROM classes WHERE id = 1),
+                        (SELECT archived FROM classes WHERE id = ?1)",
+                [new.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(src_archived);
+        assert!(!new_archived);
+
+        // Neue Schüler: Kommentar identisch übernommen bzw. NULL bleibt NULL.
+        let mut stmt = conn
+            .prepare("SELECT id, first_name, comment FROM students WHERE class_id = ?1 ORDER BY last_name")
+            .unwrap();
+        let new_students: Vec<(i64, String, Option<String>)> = stmt
+            .query_map([new.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(new_students.len(), 2);
+        assert_eq!(new_students[0].1, "Ada");
+        assert_eq!(
+            new_students[0].2.as_deref(),
+            Some("Sehr engagiert, mehr Selbstständigkeit üben.")
+        );
+        assert_eq!(new_students[1].1, "Alan");
+        assert_eq!(new_students[1].2, None);
+
+        // Neue Datensätze: IDs der neuen Klasse weichen von den alten (1/2) ab (kein Reuse).
+        let mut stmt = conn
+            .prepare("SELECT id FROM students WHERE class_id = 1")
+            .unwrap();
+        let old_ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(old_ids, vec![1, 2]);
+        assert!(
+            new_students
+                .iter()
+                .all(|(id, ..)| !old_ids.contains(id))
+        );
+
+        // Archiv-Quellklasse behält ihren Kommentar unverändert.
+        let src_comment: Option<String> = conn
+            .query_row("SELECT comment FROM students WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            src_comment.as_deref(),
+            Some("Sehr engagiert, mehr Selbstständigkeit üben.")
+        );
     }
 
     #[test]
