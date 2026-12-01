@@ -545,6 +545,41 @@ export function deleteExam(id: number): Promise<void> {
   return call<void>("delete_exam", { id });
 }
 
+// ---------- Gespeicherte Views (Leistungen, /assessments) ----------
+
+// Typen + Vergleichslogik liegen zentral in assessment-views.ts (unit-testbar ohne Tauri).
+export type {
+  AssessmentSort,
+  AssessmentUiState,
+  AssessmentView,
+  AssessmentViewFilters,
+} from "./assessment-views.js";
+import type { AssessmentView, AssessmentViewFilters } from "./assessment-views.js";
+
+/** Listet alle gespeicherten Views der Leistungsseite (app_settings-Key „assessment_views“). */
+export function listAssessmentViews(): Promise<AssessmentView[]> {
+  return call<AssessmentView[]>("list_assessment_views");
+}
+
+/** Speichert einen Filter-/Sortierzustand als neue View (Name Pflicht, eindeutig). */
+export function saveAssessmentView(
+  name: string,
+  filters: AssessmentViewFilters,
+  sort: string,
+): Promise<AssessmentView> {
+  return call<AssessmentView>("save_assessment_view", { name, filters, sort });
+}
+
+/** Benennt eine gespeicherte View um. */
+export function renameAssessmentView(viewId: string, newName: string): Promise<AssessmentView> {
+  return call<AssessmentView>("rename_assessment_view", { viewId, newName });
+}
+
+/** Löscht eine gespeicherte View. */
+export function deleteAssessmentView(viewId: string): Promise<void> {
+  return call<void>("delete_assessment_view", { viewId });
+}
+
 // ---------- Noten ----------
 
 export function listExamOverview(examId: number): Promise<ExamOverviewRow[]> {

@@ -23,8 +23,8 @@ pub use score_export::export_score_pdf;
 const MAX_CLASS_NAME_LEN: usize = 100;
 const MAX_SUBJECT_NAME_LEN: usize = 100;
 const MAX_PERSON_NAME_LEN: usize = 100;
-const MAX_EXAM_KIND_LEN: usize = 50;
-const MAX_EXAM_TITLE_LEN: usize = 200;
+pub(crate) const MAX_EXAM_KIND_LEN: usize = 50;
+pub(crate) const MAX_EXAM_TITLE_LEN: usize = 200;
 const MAX_TASK_TITLE_LEN: usize = 200;
 const MAX_NOTE_LEN: usize = 500;
 const MAX_SCHEME_NAME_LEN: usize = 100;
@@ -814,7 +814,7 @@ fn check_text_len(value: &str, max_len: usize, field_label: &str) -> Result<(), 
     Ok(())
 }
 
-fn required_text(value: &str, max_len: usize, field_label: &str) -> Result<String, String> {
+pub(crate) fn required_text(value: &str, max_len: usize, field_label: &str) -> Result<String, String> {
     let trimmed = value.trim().to_string();
     if trimmed.is_empty() {
         return Err(format!("{field_label} darf nicht leer sein."));
@@ -823,7 +823,7 @@ fn required_text(value: &str, max_len: usize, field_label: &str) -> Result<Strin
     Ok(trimmed)
 }
 
-fn optional_text(
+pub(crate) fn optional_text(
     value: Option<String>,
     max_len: usize,
     field_label: &str,

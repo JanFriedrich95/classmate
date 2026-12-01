@@ -1,3 +1,4 @@
+pub mod assessment_views;
 pub mod commands;
 pub mod grading;
 pub mod migrations;
@@ -10,6 +11,9 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use tauri::Manager;
 
+use assessment_views::{
+    delete_assessment_view, list_assessment_views, rename_assessment_view, save_assessment_view,
+};
 use commands::{
     add_class, add_exam, add_exam_task, add_grading_scheme, add_individual_grade, add_student,
     add_students_bulk, add_subject, class_overview, class_scheme_impact, class_score_overview,
@@ -94,6 +98,10 @@ pub fn run() {
             delete_entity,
             get_term_settings,
             set_term_settings,
+            list_assessment_views,
+            save_assessment_view,
+            rename_assessment_view,
+            delete_assessment_view,
         ])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;

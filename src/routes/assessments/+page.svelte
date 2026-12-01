@@ -20,6 +20,8 @@
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
   import { EXAM_KINDS } from "$lib/exam-kinds.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
+  import { assessmentViews, ALL_FILTER } from "$lib/assessment-views.svelte.js";
+  import { assessmentComparator } from "$lib/assessment-views.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
@@ -27,7 +29,9 @@
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
+  import * as Popover from "$lib/components/ui/popover/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
+  import { Switch } from "$lib/components/ui/switch/index.js";
   import {
     Table,
     TableBody,
@@ -38,12 +42,14 @@
   } from "$lib/components/ui/table/index.js";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
+  import BookmarkIcon from "@lucide/svelte/icons/bookmark";
+  import BookmarkCheckIcon from "@lucide/svelte/icons/bookmark-check";
 
   /** Wählbare Leistungsarten — zentral in exam-kinds.ts gepflegt. */
   const assessmentKinds = EXAM_KINDS;
 
   /** Sentinel-Wert der Filter-Selects für „keine Einschränkung“. */
-  const ALL = "all";
+  const ALL = ALL_FILTER;
 
   function todayIso(): string {
     const now = new Date();
@@ -57,11 +63,9 @@
   let schemes = $state<GradingScheme[]>([]);
   let assessments = $state<Exam[]>([]);
 
-  // Filterzeile.
-  let classFilter = $state(ALL);
-  let subjectFilter = $state(ALL);
-  let kindFilter = $state(ALL);
-  let search = $state("");
+  // Filterzeile: Der Filter-/Sortierzustand lebt zentral im Singleton `assessmentViews`
+  // (assessment-views.svelte.ts), damit die Sidebar denselben Zustand für die View-Liste
+  // und die Aktiv-Erkennung sieht. Binden der Selects/Inputs erfolgt direkt daran.
 
   let error = $state<string | null>(null);
 
@@ -146,37 +150,40 @@
     return subjects.find((s) => s.id === id)?.name ?? "—";
   }
 
-  // Gefilterte Tabelle; neueste zuerst (Datum absteigend, dann ID absteigend).
+  // Gefilterte Tabelle; Sortierung über die Sortier-Kennung (assessmentComparator —
+  // dieselbe Kennung, die in einer View gespeichert wird, keine Funktionsreferenz).
   // filter() liefert eine Kopie, das sort() verändert also nicht den State.
   const visibleAssessments = $derived(
     assessments
-      .filter((e) => classFilter === ALL || e.class_id === Number(classFilter))
-      .filter((e) => subjectFilter === ALL || e.subject_id === Number(subjectFilter))
-      .filter((e) => kindFilter === ALL || e.kind === kindFilter)
+      .filter((e) => assessmentViews.classFilter === ALL || e.class_id === Number(assessmentViews.classFilter))
+      .filter((e) => assessmentViews.subjectFilter === ALL || e.subject_id === Number(assessmentViews.subjectFilter))
+      .filter((e) => assessmentViews.kindFilter === ALL || e.kind === assessmentViews.kindFilter)
       .filter((e) => {
-        const q = search.trim().toLowerCase();
+        const q = assessmentViews.search.trim().toLowerCase();
         return q === "" || (e.title ?? "").toLowerCase().includes(q);
       })
-      .sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id),
+      .sort(assessmentComparator(assessmentViews.sort)),
   );
 
-  // Start: Klassen, Fächer, Notenschemata und alle Leistungen laden.
+  // Gespeicherte Views laden (einmalig pro Seitenaufruf; Sidebar lädt denselben Singleton).
+  $effect(() => {
+    void assessmentViews.reload();
+  });
+
+  // Start: Klassen, Fächer, Notenschemata laden.
   // State wird erst nach dem ersten await geschrieben, daher läuft der Effekt nur einmal.
   $effect(() => {
     void (async () => {
       try {
-        const [loadedClasses, loadedSubjects, loadedSchemes, loadedAssessments] = await Promise.all([
+        const [loadedClasses, loadedSubjects, loadedSchemes] = await Promise.all([
           listClasses(),
           listSubjects(),
           listGradingSchemes(),
-          listExams(),
         ]);
         classes = loadedClasses;
         subjects = loadedSubjects;
         schemes = loadedSchemes;
-        assessments = loadedAssessments;
         error = null;
-        await loadRowPercents(loadedAssessments);
         // Shortcut aus der Klassenübersicht (?create=1&class=<id>): Anlege-Dialog direkt mit
         // der Klasse vorbelegen. Parameter werden nach dem ersten await gelesen (damit der
         // Effekt nur einmal läuft) und anschließend aus der URL entfernt, damit ein Reload
@@ -193,6 +200,27 @@
       }
     })();
   });
+
+  // Leistungen laden — beim Start und immer, wenn sich der serverseitige Parameter
+  // (Archiv via list_exams include_archived) ändert oder eine View angewendet/resetet
+  // wird (reloadNonce des Singletons). Klasse/Fach/Art/Suche bleiben clientseitige Filter.
+  $effect(() => {
+    const includeArchived = assessmentViews.includeArchived;
+    void assessmentViews.reloadNonce;
+    void loadAssessments(includeArchived);
+  });
+
+  /** Lädt die Leistungen mit dem serverseitigen Archiv-Parameter und die Prozentwirkungen. */
+  async function loadAssessments(includeArchived: boolean): Promise<void> {
+    try {
+      const list = await listExams(null, null, includeArchived);
+      assessments = list;
+      error = null;
+      await loadRowPercents(list);
+    } catch (e) {
+      error = errorMessage(e);
+    }
+  }
 
   /**
    * Öffnet den Anlege-Dialog. Mit `presetClassId` (Shortcut aus der Klassenübersicht) wird
@@ -264,8 +292,7 @@
         grade6Upto,
       });
       createOpen = false;
-      assessments = await listExams();
-      await loadRowPercents(assessments);
+      await loadAssessments(assessmentViews.includeArchived);
       // Nach dem Speichern direkt in die Detailansicht der neuen Arbeit.
       await goto(`/assessments/${created.id}`);
     } catch (e) {
@@ -294,9 +321,40 @@
 
   /** Nach erfolgreichem Löschen die Liste frisch laden (inkl. Prozentwirkungen). */
   async function handleExamDeleted() {
-    assessments = await listExams();
-    await loadRowPercents(assessments);
-    error = null;
+    await loadAssessments(assessmentViews.includeArchived);
+  }
+
+  // „View speichern“: Inline-Popover mit Namensfeld; der aktuelle Filter-/Sortierzustand
+  // wird über das Singleton als View gespeichert (Dubletten-Fehler inline angezeigt).
+  let saveViewOpen = $state(false);
+  let saveViewName = $state("");
+  let saveViewError = $state<string | null>(null);
+  let saveViewBusy = $state(false);
+
+  function handleSaveViewOpenChange(next: boolean) {
+    saveViewOpen = next;
+    if (next) {
+      saveViewName = "";
+      saveViewError = null;
+      saveViewBusy = false;
+    }
+  }
+
+  async function handleSaveView(event: SubmitEvent) {
+    event.preventDefault();
+    if (saveViewBusy) return;
+    saveViewBusy = true;
+    saveViewError = null;
+    try {
+      await assessmentViews.saveCurrentAsView(saveViewName);
+      saveViewOpen = false;
+      saveViewName = "";
+    } catch (e) {
+      // z. B. „Eine View mit dem Namen … existiert bereits.“ — inline anzeigen.
+      saveViewError = errorMessage(e);
+    } finally {
+      saveViewBusy = false;
+    }
   }
 
   function rowKeydown(event: KeyboardEvent, assessment: Exam) {
@@ -374,7 +432,7 @@
     <Select.Root
       type="single"
       items={[{ value: ALL, label: "Alle" }, ...classes.map((c) => ({ value: String(c.id), label: c.name }))]}
-      bind:value={classFilter}
+      bind:value={assessmentViews.classFilter}
     >
       <Select.Trigger id="filter-class" size="sm" class="w-40">
         <Select.Value placeholder="Alle" />
@@ -393,7 +451,7 @@
     <Select.Root
       type="single"
       items={[{ value: ALL, label: "Alle" }, ...subjects.map((s) => ({ value: String(s.id), label: s.name }))]}
-      bind:value={subjectFilter}
+      bind:value={assessmentViews.subjectFilter}
     >
       <Select.Trigger id="filter-subject" size="sm" class="w-40">
         <Select.Value placeholder="Alle" />
@@ -412,7 +470,7 @@
     <Select.Root
       type="single"
       items={[{ value: ALL, label: "Alle" }, ...assessmentKinds.map((k) => ({ value: k, label: k }))]}
-      bind:value={kindFilter}
+      bind:value={assessmentViews.kindFilter}
     >
       <Select.Trigger id="filter-kind" size="sm" class="w-40">
         <Select.Value placeholder="Alle" />
@@ -430,11 +488,83 @@
     <Label for="filter-search" class="text-xs text-muted-foreground">Thema</Label>
     <Input
       id="filter-search"
-      bind:value={search}
+      bind:value={assessmentViews.search}
       placeholder="Thema suchen…"
       aria-label="Thema suchen"
       class="h-8 w-52"
     />
+  </div>
+
+  <div class="flex flex-col gap-1.5">
+    <Label for="filter-archived" class="text-xs text-muted-foreground">Archiv</Label>
+    <div class="flex h-8 items-center gap-2">
+      <Switch
+        id="filter-archived"
+        bind:checked={assessmentViews.includeArchived}
+        size="sm"
+        aria-label="Archivierte Klassen einbeziehen (serverseitiger Filter via list_exams)"
+      />
+      <span class="text-xs text-muted-foreground">einbeziehen</span>
+    </div>
+  </div>
+
+  <div class="flex flex-col gap-1.5">
+    <span class="text-xs text-muted-foreground">View</span>
+    <div class="flex h-8 items-center gap-2">
+      {#if assessmentViews.activeView}
+        <span
+          class="inline-flex max-w-40 items-center gap-1 truncate rounded-md border bg-muted/40 px-2 py-0.5 text-xs"
+          title={`Aktive View: ${assessmentViews.activeView.name}`}
+        >
+          <BookmarkCheckIcon class="size-3.5 shrink-0" /> {assessmentViews.activeView.name}
+        </span>
+      {/if}
+      <Popover.Root open={saveViewOpen} onOpenChange={handleSaveViewOpenChange}>
+        <Popover.Trigger>
+          {#snippet child({ props })}
+            <Button
+              variant="outline"
+              size="sm"
+              class="h-8"
+              {...props}
+              disabled={assessmentViews.isDefault}
+              title={assessmentViews.isDefault
+                ? "Default-Ansicht — erst aktiv, wenn Filter/Sortierung vom Default abweicht"
+                : "Aktuellen Filter- und Sortierzustand als View speichern"}
+            >
+              <BookmarkIcon /> View speichern
+            </Button>
+          {/snippet}
+        </Popover.Trigger>
+        <Popover.Content side="bottom" align="end" class="w-72 p-3">
+          <form class="flex flex-col gap-2" onsubmit={handleSaveView}>
+            <p class="text-xs font-medium text-muted-foreground">
+              Aktuellen Filter- und Sortierzustand als View speichern
+            </p>
+            <div class="flex flex-col gap-1">
+              <Label for="save-view-name" class="text-xs text-muted-foreground">Name (Pflicht, max. 100 Zeichen)</Label>
+              <Input
+                id="save-view-name"
+                bind:value={saveViewName}
+                placeholder="z. B. Klausuren 10a"
+                aria-label="Name der View"
+                maxlength={100}
+                class="h-8"
+              />
+            </div>
+            {#if saveViewError}
+              <p role="alert" class="text-xs text-destructive">{saveViewError}</p>
+            {/if}
+            <div class="flex justify-end gap-2">
+              <Button type="button" variant="outline" size="sm" onclick={() => (saveViewOpen = false)}>Abbrechen</Button>
+              <Button type="submit" size="sm" disabled={saveViewBusy || saveViewName.trim() === ""}>
+                {saveViewBusy ? "Wird gespeichert …" : "Speichern"}
+              </Button>
+            </div>
+          </form>
+        </Popover.Content>
+      </Popover.Root>
+    </div>
   </div>
 </section>
 
