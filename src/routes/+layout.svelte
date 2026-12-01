@@ -1,11 +1,13 @@
 <script lang="ts">
   import "../app.css";
   import { ModeWatcher } from "mode-watcher";
+  import { page } from "$app/state";
   import * as Sidebar from "$lib/components/ui/sidebar/index.js";
   import AppSidebar from "$lib/components/app-sidebar.svelte";
   import ThemeToggle from "$lib/components/theme-toggle.svelte";
   import { sidebarState } from "$lib/sidebar-state.svelte.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
+  import { cn } from "$lib/utils.js";
   // App-Logo als Inline-SVG (fill="currentColor" im Asset): ?raw liefert den rohen
   // SVG-Quelltext (?inline würde eine Data-URI liefern, die als Text rendern würde).
   // Über text-primary erbt das SVG currentColor und folgt damit Light/Dark-Mode und
@@ -19,6 +21,13 @@
   $effect(() => {
     document.documentElement.dataset.accent = appSettings.accent;
   });
+
+  // Seiten, deren Inhalt sich der Fensterbreite anpasst (kein 6xl-Cap): die Klassen-Detailseite
+  // mit dem Notenraster — dort bringt jeder zusätzliche Pixel Spaltenbreite und Lesbarkeit.
+  const fullWidthPage = $derived(/^\/classes\/\d+\/?$/.test(page.url.pathname));
+  const containerClass = $derived(
+    cn("mx-auto w-full px-6", fullWidthPage ? "max-w-none" : "max-w-6xl"),
+  );
 </script>
 
 <ModeWatcher />
@@ -26,7 +35,7 @@
   <AppSidebar />
   <Sidebar.Inset class="bg-muted/30">
     <header class="sticky top-0 z-40 border-b bg-background">
-      <div class="mx-auto flex h-12 w-full max-w-6xl items-center justify-between px-6">
+      <div class={cn(containerClass, "flex h-12 items-center justify-between")}>
         <span class="flex items-center gap-2 text-sm font-semibold tracking-tight">
           <span
             class="inline-block size-6 shrink-0 text-primary [&>svg]:block [&>svg]:size-full"
@@ -43,7 +52,7 @@
         </div>
       </div>
     </header>
-    <div class="mx-auto w-full max-w-6xl space-y-6 px-6 py-6">
+    <div class={cn(containerClass, "space-y-6 py-6")}>
       {@render children()}
     </div>
   </Sidebar.Inset>

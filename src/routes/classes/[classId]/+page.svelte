@@ -305,6 +305,47 @@
   const MISSING_STICKY_CELL_CLASS =
     "bg-[color-mix(in_srgb,var(--color-amber-500)_10%,var(--color-background))] group-hover:bg-[color-mix(in_srgb,var(--color-amber-500)_20%,var(--color-background))]";
 
+  // ---------- Namensspalte per Drag in der Breite anpassbar ----------
+  // Feste Breite (persistiert in appSettings, null = automatisch inhaltsangepasst). Als Inline-Style
+  // auf Kopf und Zellen gesetzt — in Auto-Layout sperrt width+min-width+max-width die Spalte exakt
+  // auf diesen Wert, zu lange Namen werden per Ellipse abgeschnitten (truncate + Tooltip an der Zelle).
+  const nameColStyle = $derived(
+    appSettings.nameColumnWidth === null
+      ? null
+      : `width:${appSettings.nameColumnWidth}px;min-width:${appSettings.nameColumnWidth}px;max-width:${appSettings.nameColumnWidth}px`,
+  );
+
+  let nameColDragStartX = 0;
+  let nameColDragBaseWidth = 0;
+
+  /** Startet den Drag-Resize am Griff des Namenskopfs (linke Maustaste). */
+  function startNameColResize(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    nameColDragStartX = event.clientX;
+    // Basis: persistierte Breite, sonst die aktuell gerenderte (automatische) Breite des Kopfs.
+    const th = (event.currentTarget as HTMLElement).closest("th");
+    nameColDragBaseWidth = appSettings.nameColumnWidth ?? th?.getBoundingClientRect().width ?? 224;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    window.addEventListener("pointermove", onNameColResizeMove);
+    window.addEventListener("pointerup", endNameColResize);
+    window.addEventListener("pointercancel", endNameColResize);
+  }
+
+  /** Ziehen: neue Breite live in appSettings (Setter klemmt auf NAME_COL_WIDTH_MIN/MAX). */
+  function onNameColResizeMove(event: PointerEvent) {
+    appSettings.nameColumnWidth = nameColDragBaseWidth + (event.clientX - nameColDragStartX);
+  }
+
+  function endNameColResize() {
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    window.removeEventListener("pointermove", onNameColResizeMove);
+    window.removeEventListener("pointerup", endNameColResize);
+    window.removeEventListener("pointercancel", endNameColResize);
+  }
+
   // ---------- Szenario-Modus (Übersicht): Leistungen temporär aus den Schnitten ausschließen ----------
   // Sitzungslokal (nicht persistiert, analog zum showComments-Toggle): die IDs landen nicht
   // in der DB — class_overview rechnet Schüler-Schnitt und Klassenschnitt ohne sie, die
@@ -1441,7 +1482,8 @@
                            Kriterien (Name, Schnitt, Fehlend) am Namenskopf — die Fehlend-Stufe läuft hier
                            mit, ohne eigene Spalte. -->
                       <TableHead
-                        class="sticky left-0 top-0 z-30 h-auto min-w-40 max-w-72 border-r bg-muted px-3 py-1.5 font-medium"
+                        class="sticky left-0 top-0 z-30 h-auto max-w-72 overflow-hidden border-r bg-muted px-3 py-1.5 font-medium"
+                        style={nameColStyle ?? undefined}
                         aria-sort={activeSort.key === "name"
                           ? activeSort.dir === "asc"
                             ? "ascending"
@@ -1488,6 +1530,18 @@
                             {@render sortArrow("missing")}
                           </button>
                         </div>
+                        <!-- Drag-Griff am rechten Rand des Namenskopfs: Breite der Spalte per Ziehen
+                             anpassen (persistiert); Doppelklick stellt „automatisch“ wieder her.
+                             Sticky-Kopf: Griff bleibt beim Scrollen erreichbar. -->
+                        <div
+                          class="absolute top-0 right-0 z-10 h-full w-2 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-primary/50 focus-visible:bg-primary/50"
+                          role="separator"
+                          aria-orientation="vertical"
+                          aria-label="Breite der Namensspalte anpassen"
+                          title="Ziehen zum Anpassen der Spaltenbreite — Doppelklick: automatisch (inhaltsangepasst)"
+                          onpointerdown={startNameColResize}
+                          ondblclick={() => (appSettings.nameColumnWidth = null)}
+                        ></div>
                       </TableHead>
                       {#each overview.columns as col (col.exam_id)}
                         {@const excluded = excludedSet.has(col.exam_id)}
@@ -1594,6 +1648,7 @@
                             "sticky left-0 z-10 max-w-72 border-r px-3 py-1.5",
                             rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
                           )}
+                          style={nameColStyle ?? undefined}
                         >
                           {#if editingStudentId === row.student_id}
                             <!-- Inline-Umbenennen direkt in der Zeile (aus dem Drei-Punkte-Menü gestartet). -->

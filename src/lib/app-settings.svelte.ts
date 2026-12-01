@@ -39,14 +39,25 @@ export const ACCENTS = [
 ] as const;
 export type Accent = (typeof ACCENTS)[number];
 
+/** Grenzen für die Breite der Namensspalte im Notenraster (Drag-Resize, in px). */
+export const NAME_COL_WIDTH_MIN = 160;
+export const NAME_COL_WIDTH_MAX = 480;
+
 type PersistedSettings = {
   startView: StartView;
   accent: Accent;
   /** Notenwerte farblich kennzeichnen (grün bis rot), Default an. */
   colorGrades: boolean;
+  /** Breite der Namensspalte im Notenraster in px; null = automatisch (inhaltsangepasst). */
+  nameColumnWidth: number | null;
 };
 
-const DEFAULT_SETTINGS: PersistedSettings = { startView: "dashboard", accent: "indigo", colorGrades: true };
+const DEFAULT_SETTINGS: PersistedSettings = {
+  startView: "dashboard",
+  accent: "indigo",
+  colorGrades: true,
+  nameColumnWidth: null,
+};
 
 function isStartView(value: unknown): value is StartView {
   return typeof value === "string" && (START_VIEWS as readonly string[]).includes(value);
@@ -63,11 +74,15 @@ function loadSettings(): PersistedSettings {
     if (raw === null) return DEFAULT_SETTINGS;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return DEFAULT_SETTINGS;
-    const { startView, accent, colorGrades } = parsed as Record<string, unknown>;
+    const { startView, accent, colorGrades, nameColumnWidth } = parsed as Record<string, unknown>;
     return {
       startView: isStartView(startView) ? startView : DEFAULT_SETTINGS.startView,
       accent: isAccent(accent) ? accent : DEFAULT_SETTINGS.accent,
       colorGrades: typeof colorGrades === "boolean" ? colorGrades : DEFAULT_SETTINGS.colorGrades,
+      nameColumnWidth:
+        typeof nameColumnWidth === "number" && Number.isFinite(nameColumnWidth)
+          ? Math.min(NAME_COL_WIDTH_MAX, Math.max(NAME_COL_WIDTH_MIN, Math.round(nameColumnWidth)))
+          : DEFAULT_SETTINGS.nameColumnWidth,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -79,11 +94,12 @@ function createAppSettings() {
   let startView = $state<StartView>(initial.startView);
   let accent = $state<Accent>(initial.accent);
   let colorGrades = $state<boolean>(initial.colorGrades);
+  let nameColumnWidth = $state<number | null>(initial.nameColumnWidth);
 
   function persist() {
     if (!browser) return;
     try {
-      const settings: PersistedSettings = { startView, accent, colorGrades };
+      const settings: PersistedSettings = { startView, accent, colorGrades, nameColumnWidth };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch {
       // localStorage nicht verfügbar: Zustand nur im Speicher halten.
@@ -110,6 +126,16 @@ function createAppSettings() {
     },
     set colorGrades(value: boolean) {
       colorGrades = value;
+      persist();
+    },
+    get nameColumnWidth() {
+      return nameColumnWidth;
+    },
+    set nameColumnWidth(value: number | null) {
+      nameColumnWidth =
+        value === null
+          ? null
+          : Math.min(NAME_COL_WIDTH_MAX, Math.max(NAME_COL_WIDTH_MIN, Math.round(value)));
       persist();
     },
   };
