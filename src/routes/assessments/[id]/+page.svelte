@@ -24,6 +24,7 @@
     type Subject,
   } from "$lib/ipc";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { EXAM_KINDS } from "$lib/exam-kinds.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
   import {
     effectiveThresholds,
@@ -56,7 +57,8 @@
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
 
-  const assessmentKinds = ["Klausur", "Test", "Mündlich", "Referat", "Hausaufgabe", "Sonstiges"];
+  /** Wählbare Leistungsarten — zentral in exam-kinds.ts gepflegt. */
+  const assessmentKinds = EXAM_KINDS;
 
   // Notenschlüssel: nur noch max_points (Nenner für den Prozentwert) wird pro Arbeit gesetzt;
   // die Umrechnung in den Notenwert läuft über das Schema der Klasse (overview.scheme).
@@ -85,7 +87,7 @@
   let editOpen = $state(false);
   let editError = $state<string | null>(null);
   let editClassId = $state<number | null>(null);
-  let editKind = $state(assessmentKinds[0]);
+  let editKind = $state<string>(assessmentKinds[0]);
   let editDate = $state("");
   let editTitle = $state("");
   let editWeighting = $state<number | null>(1);

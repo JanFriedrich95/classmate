@@ -18,6 +18,7 @@
   } from "$lib/ipc";
   import { formatNumDe, schemeGradeBoundaries } from "$lib/grading-model.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { EXAM_KINDS } from "$lib/exam-kinds.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
@@ -38,7 +39,8 @@
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
 
-  const assessmentKinds = ["Klausur", "Test", "Mündlich", "Referat", "Hausaufgabe", "Sonstiges"];
+  /** Wählbare Leistungsarten — zentral in exam-kinds.ts gepflegt. */
+  const assessmentKinds = EXAM_KINDS;
 
   /** Sentinel-Wert der Filter-Selects für „keine Einschränkung“. */
   const ALL = "all";
@@ -75,7 +77,7 @@
   // geöffnet wurde: Die Klasse ist dann vorbelegt und im Dialog sichtbar, aber deaktiviert.
   let createClassLocked = $state(false);
   let formClassId = $state<number | null>(null);
-  let formKind = $state(assessmentKinds[0]);
+  let formKind = $state<string>(assessmentKinds[0]);
   let formDate = $state(todayIso());
   let formTitle = $state("");
   let formWeighting = $state<number | null>(1);

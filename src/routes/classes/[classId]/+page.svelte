@@ -42,6 +42,7 @@
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { formatWeighting, formatWeightingWithPercent } from "$lib/weighting-model.js";
   import { formatDateDe as formatDate, formatDateShortDe } from "$lib/date-format.js";
+  import { examKindIcon } from "$lib/exam-kinds.js";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { cn } from "$lib/utils.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -72,6 +73,8 @@
   import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
+  import SigmaIcon from "@lucide/svelte/icons/sigma";
+  import ListXIcon from "@lucide/svelte/icons/list-x";
   import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
   import UsersIcon from "@lucide/svelte/icons/users";
   import NotebookPenIcon from "@lucide/svelte/icons/notebook-pen";
@@ -292,6 +295,15 @@
   let sort = $state<{ key: SortKey; dir: SortDir } | null>(null);
   let overviewQuery = $state("");
   let onlyMissing = $state(false);
+
+  // ---------- Markierung von Schülerzeilen mit fehlenden Noten (ersetzt die Fehlend-Spalte) ----------
+  // Dezenter Amber-Ton (bestehende Amber-Palette der Codebase, z. B. Bonuspunkt-Warnung), der in
+  // Hell- UND Dark-Mode lesbar bleibt: die Reihe transluzent (bg-amber-500/10), sticky Zellen opak
+  // via color-mix mit --background, damit beim horizontalen Mitscrollen keine Spalten durchschimmern.
+  // Der Hover legt sich als stärkere Amber-Stufe DARÜBER (nicht daneben): bg-amber-500/20.
+  const MISSING_ROW_CLASS = "bg-amber-500/10 hover:bg-amber-500/20";
+  const MISSING_STICKY_CELL_CLASS =
+    "bg-[color-mix(in_srgb,var(--color-amber-500)_10%,var(--color-background))] group-hover:bg-[color-mix(in_srgb,var(--color-amber-500)_20%,var(--color-background))]";
 
   // ---------- Szenario-Modus (Übersicht): Leistungen temporär aus den Schnitten ausschließen ----------
   // Sitzungslokal (nicht persistiert, analog zum showComments-Toggle): die IDs landen nicht
@@ -1027,6 +1039,17 @@
   </p>
 {/if}
 
+  <!-- Richtungspfeil der aktiven Sortierstufe (am Sortier-Umschalter des Namenskopfs und am Schnitt-Kopf). -->
+  {#snippet sortArrow(key: SortKey)}
+    {#if activeSort.key === key}
+      {#if activeSort.dir === "asc"}
+        <ArrowUpIcon class="size-3.5" aria-hidden="true" />
+      {:else}
+        <ArrowDownIcon class="size-3.5" aria-hidden="true" />
+      {/if}
+    {/if}
+  {/snippet}
+
   <!-- Kommentar-Popover (Schüler-Kommentar, Migration 0009): Inhalt für Schülerliste und Raster-Zeile. -->
   {#snippet commentPopoverContent(target: CommentTarget)}
     <div class="flex flex-col gap-2">
@@ -1403,162 +1426,175 @@
             {/if}
 
               <div class="rounded-md border [&>[data-slot=table-container]]:max-h-[65vh] [&>[data-slot=table-container]]:overflow-y-auto">
-                <!-- table-fixed: Spaltenbreiten kommen ausschließlich aus der Kopfzeile (w-56/w-24/w-16),
-                     nie aus Zell- oder Kopftext — lange Leistungstitel treiben keine Spalte breit. -->
-                <Table class="table-fixed">
+                <!-- Auto-Layout mit w-full (Basis der Table-Komponente): Die Tabelle füllt immer die
+                     volle Container-Breite; der Überschuss verteilt sich auf die Leistungsspalten (sie
+                     dürfen mitwachsen, Notenzellen bleiben zentriert). min-w-24 je Leistungs-/Schnitt-
+                     Spalte und max-w-72 für die Namensspalte begrenzen das Wachstum — reicht der Platz
+                     nicht, scrollt der Container horizontal (sticky left: Name, sticky right: Schnitt),
+                     ohne die Notenzellen zu quetschen. Reines CSS, reagiert ohne Neuladen auf Resize. -->
+                <Table>
                   <TableHeader>
                     <TableRow class="hover:bg-transparent">
-                      <!-- Namensspalte: sticky left UND top (Ecke z-30), opaque bg, rechter Trenn-Border. -->
+                      <!-- Namensspalte: sticky left UND top (Ecke z-30), opaque bg, rechter Trenn-Border.
+                           Breite inhaltsangepasst (längster sichtbarer Name + Zeilen-Aktionen, max-w-72 mit
+                           Ellipse/Tooltip bei sehr langen Namen). Sortier-Umschalter für alle drei
+                           Kriterien (Name, Schnitt, Fehlend) am Namenskopf — die Fehlend-Stufe läuft hier
+                           mit, ohne eigene Spalte. -->
                       <TableHead
-                        class="sticky left-0 top-0 z-30 h-auto w-56 border-r bg-muted px-3 py-1.5 font-medium"
+                        class="sticky left-0 top-0 z-30 h-auto min-w-40 max-w-72 border-r bg-muted px-3 py-1.5 font-medium"
                         aria-sort={activeSort.key === "name"
                           ? activeSort.dir === "asc"
                             ? "ascending"
                             : "descending"
                           : "none"}
                       >
-                        <button
-                          type="button"
-                          class="inline-flex cursor-pointer items-center gap-1"
-                          onclick={() => toggleSort("name")}
-                        >
-                          Schüler
-                          {#if activeSort.key === "name"}
-                            {#if activeSort.dir === "asc"}
-                              <ArrowUpIcon class="size-3.5" />
-                            {:else}
-                              <ArrowDownIcon class="size-3.5" />
-                            {/if}
-                          {/if}
-                        </button>
+                        <div class="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            class="inline-flex cursor-pointer items-center gap-1"
+                            onclick={() => toggleSort("name")}
+                            aria-pressed={activeSort.key === "name"}
+                            title="Nach Name sortieren (Klick: aufsteigend → absteigend → Standard)"
+                          >
+                            Schüler
+                            {@render sortArrow("name")}
+                          </button>
+                          <button
+                            type="button"
+                            class={cn(
+                              "inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground",
+                              activeSort.key === "average" ? "text-foreground" : "text-muted-foreground",
+                            )}
+                            onclick={() => toggleSort("average")}
+                            aria-pressed={activeSort.key === "average"}
+                            aria-label="Nach Schnitt sortieren"
+                            title="Nach Schnitt sortieren (Klick: beste zuerst → schlechteste zuerst → Standard)"
+                          >
+                            <SigmaIcon class="size-3.5" aria-hidden="true" />
+                            {@render sortArrow("average")}
+                          </button>
+                          <button
+                            type="button"
+                            class={cn(
+                              "inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground",
+                              activeSort.key === "missing" ? "text-foreground" : "text-muted-foreground",
+                            )}
+                            onclick={() => toggleSort("missing")}
+                            aria-pressed={activeSort.key === "missing"}
+                            aria-label="Nach fehlenden Noten sortieren"
+                            title="Nach fehlenden Noten sortieren (Klick: wenigste zuerst → meiste zuerst → Standard)"
+                          >
+                            <ListXIcon class="size-3.5" aria-hidden="true" />
+                            {@render sortArrow("missing")}
+                          </button>
+                        </div>
                       </TableHead>
                       {#each overview.columns as col (col.exam_id)}
                         {@const excluded = excludedSet.has(col.exam_id)}
-                        <!-- Kompakter Zweizeilen-Kopf (feste Breite w-24, bemessen am Zellinhalt):
-                             Zeile 1 = Art + optionaler Titel (Ellipse bei Überlänge),
-                             Zeile 2 = Kurzdatum TT.MM. + Gewichtung als schlichte Zahl (× 1 / × 2,5),
-                             kein Fach/Prozent/Volltitel. Vollmetadaten im title-Tooltip des th.
-                             Icon-Aktionen (Gewichtung, Szenario-Toggle) rechts gestapelt und
-                             treiben die Breite nicht. -->
+                        {@const KindIcon = examKindIcon(col.kind)}
+                        <!-- Kompakter Dreizeilen-Kopf: Zeile 1 = Art als Icon (zentrale Map in
+                             exam-kinds.ts) + Gewichtung als schlichte Zahl (× 1 / × 2,5, Popover-Trigger)
+                             + kleine Icon-Reihe daneben (Gewichtungs-Info, Szenario-Toggle) — treibt die
+                             Breite nicht (min-w-24); Zeile 2 = Titel (Ellipse bei Überlänge, max-w-36);
+                             Zeile 3 = Kurzdatum TT.MM. Vollmetadaten im title-Tooltip des th. -->
                         <TableHead
                           class={cn(
-                            "sticky top-0 z-20 h-auto w-24 bg-muted px-1 py-1 text-center font-medium",
+                            "sticky top-0 z-20 h-auto min-w-24 w-24 max-w-36 bg-muted px-1 py-1 text-center font-medium",
                             excluded && "text-muted-foreground",
                           )}
                           title={columnHeaderTitle(col)}
                         >
-                          <div class="flex items-center justify-center gap-0.5">
-                            <div class="min-w-0 flex-1">
-                              <p class={cn("truncate text-xs leading-tight", excluded && "line-through")}>
-                                {col.kind}{col.title ? ` · ${col.title}` : ""}
-                              </p>
-                              <p class="mt-0.5 flex items-center justify-center gap-1 text-[10px] leading-tight text-muted-foreground tabular-nums">
-                                <span>{formatDateShortDe(col.date)}</span>
-                                <Popover.Root
-                                  open={weightOpen[col.exam_id] ?? false}
-                                  onOpenChange={(open) => {
-                                    weightOpen[col.exam_id] = open;
-                                    if (open) openWeightPopover(col);
-                                  }}
-                                >
-                                  <Popover.Trigger
-                                    class={cn(
-                                      "underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-                                      excluded && "line-through",
-                                    )}
-                                    title="Gewichtung inline anpassen"
-                                    aria-label={`Gewichtung von ${col.subject_name} ${col.kind} (${col.date}) anpassen`}
-                                  >
-                                    × {formatWeighting(col.weighting)}
-                                  </Popover.Trigger>
-                                  <Popover.Content side="bottom" align="center" class="w-72 p-3">
-                                    {@render weightPopoverContent(col)}
-                                  </Popover.Content>
-                                </Popover.Root>
-                              </p>
-                            </div>
-                            <div class="flex shrink-0 flex-col items-center gap-0.5">
-                              <WeightingInfo />
-                              <Button
-                                variant="ghost"
-                                size="icon-sm"
-                                class="size-6"
-                                aria-pressed={excluded}
-                                aria-label={excluded
-                                  ? `${col.kind} (${col.date}) wieder aktivieren`
-                                  : `${col.kind} (${col.date}) deaktivieren (Szenario)`}
-                                title={excluded
-                                  ? "Leistung wieder in die Schnitte einbeziehen"
-                                  : "Leistung aus den Schnitten ausblenden (Szenario — gespeicherte Noten bleiben unverändert)"}
-                                onclick={() => void toggleExamExcluded(col.exam_id)}
+                          <div class="flex items-center justify-center gap-1">
+                            <KindIcon class="size-3.5 shrink-0" aria-hidden="true" />
+                            <Popover.Root
+                              open={weightOpen[col.exam_id] ?? false}
+                              onOpenChange={(open) => {
+                                weightOpen[col.exam_id] = open;
+                                if (open) openWeightPopover(col);
+                              }}
+                            >
+                              <Popover.Trigger
+                                class={cn(
+                                  "text-[10px] leading-tight tabular-nums underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                  excluded && "line-through",
+                                )}
+                                title="Gewichtung inline anpassen"
+                                aria-label={`Gewichtung von ${col.subject_name} ${col.kind} (${col.date}) anpassen`}
                               >
-                                {#if excluded}
-                                  <EyeOffIcon class="size-3.5" />
-                                {:else}
-                                  <EyeIcon class="size-3.5" />
-                                {/if}
-                              </Button>
-                            </div>
+                                × {formatWeighting(col.weighting)}
+                              </Popover.Trigger>
+                              <Popover.Content side="bottom" align="center" class="w-72 p-3">
+                                {@render weightPopoverContent(col)}
+                              </Popover.Content>
+                            </Popover.Root>
+                            <WeightingInfo />
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              class="size-5"
+                              aria-pressed={excluded}
+                              aria-label={excluded
+                                ? `${col.kind} (${col.date}) wieder aktivieren`
+                                : `${col.kind} (${col.date}) deaktivieren (Szenario)`}
+                              title={excluded
+                                ? "Leistung wieder in die Schnitte einbeziehen"
+                                : "Leistung aus den Schnitten ausblenden (Szenario — gespeicherte Noten bleiben unverändert)"}
+                              onclick={() => void toggleExamExcluded(col.exam_id)}
+                            >
+                              {#if excluded}
+                                <EyeOffIcon class="size-3" />
+                              {:else}
+                                <EyeIcon class="size-3" />
+                              {/if}
+                            </Button>
                           </div>
+                          <p class={cn("truncate text-xs leading-tight", excluded && "line-through")}>
+                            {col.title ?? col.kind}
+                          </p>
+                          <p class="text-[10px] leading-tight text-muted-foreground tabular-nums">
+                            {formatDateShortDe(col.date)}
+                          </p>
                         </TableHead>
                       {/each}
-                      <!-- Schnitt-Spalte: sticky right (Offset = Breite der Fehlend-Spalte w-16),
-                           linker Trenn-Border, opaque bg — bleibt beim horizontalen Scrollen sichtbar. -->
+                      <!-- Schnitt-Spalte: sticky right-0 (seit Wegfall der Fehlend-Spalte die einzige
+                           rechts fixierte Spalte), linker Trenn-Border, opaque bg — bleibt beim
+                           horizontalen Scrollen sichtbar. Kopf = Icon statt Text. -->
                       <TableHead
-                        class="sticky top-0 right-16 z-20 h-auto w-24 border-l bg-muted px-2 py-1.5 text-center font-medium whitespace-normal"
+                        class="sticky top-0 right-0 z-20 h-auto min-w-24 w-24 border-l bg-muted px-2 py-1.5 text-center font-medium"
                         aria-sort={activeSort.key === "average"
                           ? activeSort.dir === "asc"
                             ? "ascending"
                             : "descending"
                           : "none"}
+                        title="Schnitt (KA + Einzelnoten)"
                       >
                         <button
                           type="button"
-                          class="inline-flex cursor-pointer items-center gap-1"
+                          class="inline-flex cursor-pointer items-center justify-center gap-1"
                           onclick={() => toggleSort("average")}
-                          title="Gewichteter Schnitt über alle Noten des Schülers (Klassenarbeiten und Einzelnoten zusammen)"
+                          aria-pressed={activeSort.key === "average"}
+                          title="Schnitt (KA + Einzelnoten) — gewichteter Schnitt über alle Noten des Schülers; klicken zum Sortieren"
                         >
-                          Schnitt (KA + Einzelnoten)
-                          {#if activeSort.key === "average"}
-                            {#if activeSort.dir === "asc"}
-                              <ArrowUpIcon class="size-3.5" />
-                            {:else}
-                              <ArrowDownIcon class="size-3.5" />
-                            {/if}
-                          {/if}
-                        </button>
-                      </TableHead>
-                      <!-- Fehlend-Spalte: äußerste rechte Spalte, sticky right-0. -->
-                      <TableHead
-                        class="sticky top-0 right-0 z-20 h-auto w-16 bg-muted px-2 py-1.5 text-center font-medium whitespace-normal"
-                        aria-sort={activeSort.key === "missing"
-                          ? activeSort.dir === "asc"
-                            ? "ascending"
-                            : "descending"
-                          : "none"}
-                      >
-                        <button
-                          type="button"
-                          class="inline-flex cursor-pointer items-center gap-1"
-                          onclick={() => toggleSort("missing")}
-                        >
-                          Fehlend
-                          {#if activeSort.key === "missing"}
-                            {#if activeSort.dir === "asc"}
-                              <ArrowUpIcon class="size-3.5" />
-                            {:else}
-                              <ArrowDownIcon class="size-3.5" />
-                            {/if}
-                          {/if}
+                          <SigmaIcon class="size-4" aria-hidden="true" />
+                          {@render sortArrow("average")}
                         </button>
                       </TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {#each visibleRows as row (row.student_id)}
-                      <TableRow class="group hover:bg-muted">
-                        <!-- Namensspalte in der Zeile: sticky left, opaque bg inkl. Hover-Farbe. -->
-                        <TableCell class="sticky left-0 z-10 w-56 max-w-56 border-r bg-background px-3 py-1.5 group-hover:bg-muted">
+                      {@const rowMissing = row.missing > 0}
+                      <!-- Zeile mit mindestens einer fehlenden Note: dezente Amber-Hinterlegung
+                           (Hover legt sich als stärkere Stufe darüber, siehe MISSING_ROW_CLASS). -->
+                      <TableRow class={cn("group", rowMissing ? MISSING_ROW_CLASS : "hover:bg-muted")}>
+                        <!-- Namensspalte in der Zeile: sticky left, opaque bg inkl. Hover-Farbe (bei
+                             fehlenden Noten die opake Amber-Variante), inhaltsangepasste Breite. -->
+                        <TableCell
+                          class={cn(
+                            "sticky left-0 z-10 max-w-72 border-r px-3 py-1.5",
+                            rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
+                          )}
+                        >
                           {#if editingStudentId === row.student_id}
                             <!-- Inline-Umbenennen direkt in der Zeile (aus dem Drei-Punkte-Menü gestartet). -->
                             <div class="flex flex-col gap-1">
@@ -1703,7 +1739,7 @@
                           {@const key = `${row.student_id}:${col.exam_id}`}
                           {@const excluded = excludedSet.has(col.exam_id)}
                           {#if col.input_mode === "direct"}
-                            <TableCell class={cn("px-2 py-1 text-center", excluded && "opacity-40")}>
+                            <TableCell class={cn("min-w-24 px-2 py-1 text-center", excluded && "opacity-40")}>
                               <div class="relative flex items-center justify-center gap-0.5">
                                 <Input
                                   type="text"
@@ -1756,7 +1792,7 @@
                           {:else}
                             <TableCell
                               class={cn(
-                                "px-3 py-1.5 text-center tabular-nums",
+                                "min-w-24 px-3 py-1.5 text-center tabular-nums",
                                 value === null && "text-muted-foreground",
                                 gradeColorClass(value),
                                 excluded && "opacity-40",
@@ -1800,24 +1836,24 @@
                             </TableCell>
                           {/if}
                         {/each}
+                        <!-- Schnitt-Spalte in der Zeile: sticky right-0 (einzige rechts fixierte
+                             Spalte), opaque bg, Wert bold. -->
                         <TableCell
                           class={cn(
-                            "sticky right-16 z-10 border-l bg-background px-3 py-1.5 text-center tabular-nums group-hover:bg-muted",
+                            "sticky right-0 z-10 min-w-24 border-l px-3 py-1.5 text-center font-bold tabular-nums",
+                            rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
                             row.average === null && "text-muted-foreground",
                             gradeColorClass(row.average),
                           )}
                         >
                           {formatGrade(row.average)}
                         </TableCell>
-                        <TableCell class="sticky right-0 z-10 bg-background px-3 py-1.5 text-center tabular-nums group-hover:bg-muted">
-                          {row.missing}
-                        </TableCell>
                       </TableRow>
                     {/each}
                     {#if visibleRows.length === 0}
                       <TableRow class="hover:bg-transparent">
                         <TableCell
-                          colspan={overview.columns.length + 3}
+                          colspan={overview.columns.length + 2}
                           class="px-3 py-6 text-center text-sm whitespace-normal text-muted-foreground"
                         >
                           Keine Schüler passen zu den aktuellen Filtern.
@@ -1830,7 +1866,7 @@
                     {#if addStudentOpen}
                       <TableRow class="hover:bg-transparent">
                         <TableCell
-                          colspan={overview.columns.length + 3}
+                          colspan={overview.columns.length + 2}
                           class="sticky bottom-0 z-10 bg-background px-3 py-1.5 whitespace-normal"
                         >
                           {@render addStudentForm()}
@@ -1839,7 +1875,7 @@
                     {:else}
                       <TableRow class="hover:bg-transparent">
                         <TableCell
-                          colspan={overview.columns.length + 3}
+                          colspan={overview.columns.length + 2}
                           class="sticky bottom-0 z-10 bg-background px-3 py-1.5"
                         >
                           <Button
