@@ -10,6 +10,7 @@
     listExams,
     listGradingSchemes,
     listSubjects,
+    reorderExamTasks,
     setTaskPoints,
     updateExam,
     updateExamTask,
@@ -23,6 +24,8 @@
     type InputMode,
     type Subject,
   } from "$lib/ipc";
+  import { dragHandle, dragHandleZone, type DndEvent } from "svelte-dnd-action";
+  import { flip } from "svelte/animate";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
   import { EXAM_KINDS } from "$lib/exam-kinds.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
@@ -53,6 +56,7 @@
     TableRow,
   } from "$lib/components/ui/table/index.js";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
+  import GripVerticalIcon from "@lucide/svelte/icons/grip-vertical";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
@@ -110,12 +114,20 @@
   let taskDialogOpen = $state(false);
   let taskDialogMode = $state<"create" | "edit">("create");
   let editingTaskId = $state<number | null>(null);
-  let formNr = $state<number | null>(null);
   let formTaskTitle = $state("");
   let formMaxPoints = $state<number | null>(null);
   let taskDialogError = $state<string | null>(null);
   let taskToDelete = $state<ExamPointOverviewTask | null>(null);
   let deleteTaskError = $state<string | null>(null);
+  // Drag-and-Drop-Liste der Aufgaben (lokale Kopie des Server-Stands, siehe dndTasksSync).
+  let dndTasks = $state<ExamPointOverviewTask[]>([]);
+  let reorderError = $state<string | null>(null);
+
+  // dndTasks folgt dem Server-Stand (overview): initial, nach jedem Reload und als
+  // Rollback-Quelle, falls ein Reorder serverseitig abgelehnt wird.
+  $effect(() => {
+    dndTasks = (overview?.tasks ?? []).map((t) => ({ ...t }));
+  });
 
   // Lösch-Bestätigung der ganzen Leistung (AlertDialog, oben rechts im Kopf).
   let deleteTarget = $state<Exam | null>(null);
@@ -539,10 +551,8 @@
   // ---------- Aufgaben ----------
 
   function openCreateTaskDialog() {
-    const nextNr = tasks.length > 0 ? Math.max(...tasks.map((t) => t.nr)) + 1 : 1;
     taskDialogMode = "create";
     editingTaskId = null;
-    formNr = nextNr;
     formTaskTitle = "";
     formMaxPoints = null;
     taskDialogError = null;
@@ -552,7 +562,6 @@
   function openEditTaskDialog(task: ExamPointOverviewTask) {
     taskDialogMode = "edit";
     editingTaskId = task.id;
-    formNr = task.nr;
     formTaskTitle = task.title ?? "";
     formMaxPoints = task.max_points;
     taskDialogError = null;
@@ -562,29 +571,57 @@
   async function handleTaskSubmit(event: SubmitEvent) {
     event.preventDefault();
     const current = assessment;
-    const nr = formNr;
     const maxPoints = formMaxPoints;
     if (!current) return;
-    if (nr === null || !Number.isFinite(nr) || Math.trunc(nr) < 1) {
-      taskDialogError = "Bitte eine gültige Aufgabennummer (ganze Zahl ab 1) eingeben.";
-      return;
-    }
     if (maxPoints === null || !Number.isFinite(maxPoints) || maxPoints <= 0) {
       taskDialogError = "Bitte eine positive Maximalpunktzahl eingeben.";
       return;
     }
+    // Die Nr wird serverseitig vergeben (add) bzw. nur per Drag-and-Drop geändert (reorder).
     const title = formTaskTitle.trim() || null;
-    const nrInt = Math.trunc(nr);
     try {
       if (taskDialogMode === "create") {
-        await addExamTask(current.id, nrInt, title, maxPoints);
+        await addExamTask(current.id, title, maxPoints);
       } else if (editingTaskId !== null) {
-        await updateExamTask(editingTaskId, nrInt, title, maxPoints);
+        await updateExamTask(editingTaskId, title, maxPoints);
       }
       taskDialogOpen = false;
       await reload(assessmentId);
     } catch (e) {
       taskDialogError = errorMessage(e);
+    }
+  }
+
+  // ---------- Aufgaben per Drag-and-Drop sortieren ----------
+
+  function handleDndConsider(e: CustomEvent<DndEvent<ExamPointOverviewTask>>) {
+    // Während des Drags lokal mitlaufen (optimistisch).
+    dndTasks = e.detail.items;
+  }
+
+  async function handleDndFinalize(e: CustomEvent<DndEvent<ExamPointOverviewTask>>) {
+    const items = e.detail.items;
+    const current = assessment;
+    if (!current) {
+      dndTasks = items;
+      return;
+    }
+    const serverIds = tasks.map((t) => t.id);
+    const newIds = items.map((t) => t.id);
+    const changed =
+      newIds.length === serverIds.length && newIds.some((id, i) => id !== serverIds[i]);
+    dndTasks = items;
+    if (!changed) return;
+    reorderError = null;
+    try {
+      await reorderExamTasks(current.id, newIds);
+      // Optimistische Neuvergabe der Nummern (1..n in neuer Reihenfolge) bis zum Reload.
+      dndTasks = items.map((t, i) => ({ ...t, nr: i + 1 }));
+      await reload(assessmentId);
+    } catch (err) {
+      // Rollback auf den letzten Server-Zustand — kein stecken bleibender Zwischenzustand.
+      reorderError = errorMessage(err);
+      dndTasks = tasks.map((t) => ({ ...t }));
     }
   }
 
@@ -826,19 +863,43 @@
       </Button>
     </div>
     <div class="p-3">
+      {#if reorderError}
+        <p role="alert" class="mb-2 text-xs text-destructive">{reorderError}</p>
+      {/if}
       {#if tasks.length > 0}
         <Table>
           <TableHeader>
             <TableRow class="hover:bg-transparent">
+              <TableHead class="h-8 w-8 px-1 text-xs">
+                <span class="sr-only">Sortieren</span>
+              </TableHead>
               <TableHead class="h-8 w-16 px-2 text-xs">Nr</TableHead>
               <TableHead class="h-8 px-2 text-xs">Titel</TableHead>
               <TableHead class="h-8 px-2 text-right text-xs">Max-Punkte</TableHead>
               <TableHead class="h-8 px-2 text-right text-xs">Aktionen</TableHead>
             </TableRow>
           </TableHeader>
-          <TableBody>
-            {#each tasks as task (task.id)}
-              <TableRow>
+          <!-- dnd-Zone: direktes <tbody>, weil Svelte-Actions nicht an Komponenten hängen.
+               Griff-Spalte je Zeile ist das Drag-Handle (dragHandle), die Zone ist dragHandleZone. -->
+          <tbody
+            class="[&_tr:last-child]:border-0"
+            use:dragHandleZone={{ items: dndTasks, flipDurationMs: 150 }}
+            onconsider={handleDndConsider}
+            onfinalize={(e) => void handleDndFinalize(e)}
+          >
+            {#each dndTasks as task (task.id)}
+              <tr
+                animate:flip={{ duration: 150 }}
+                class="border-b transition-colors hover:bg-muted/50"
+              >
+                <td
+                  class="w-8 cursor-grab px-1 py-1 text-muted-foreground touch-none"
+                  use:dragHandle
+                  aria-label={`Aufgabe ${task.nr} verschieben`}
+                  title="Per Drag-and-Drop verschieben"
+                >
+                  <GripVerticalIcon class="size-4" aria-hidden="true" />
+                </td>
                 <TableCell class="px-2 py-1 tabular-nums">{task.nr}</TableCell>
                 <TableCell class="px-2 py-1">{task.title ?? "—"}</TableCell>
                 <TableCell class="px-2 py-1 text-right tabular-nums">{formatNum(task.max_points)}</TableCell>
@@ -865,10 +926,13 @@
                     <Trash2Icon />
                   </Button>
                 </TableCell>
-              </TableRow>
+              </tr>
             {/each}
-          </TableBody>
+          </tbody>
         </Table>
+        <p class="mt-2 text-xs text-muted-foreground">
+          Reihenfolge per Drag-and-Drop (Griff) ändern — die Nummern werden dabei neu vergeben.
+        </p>
       {:else}
         <p class="text-sm text-muted-foreground">Noch keine Aufgaben angelegt.</p>
       {/if}
@@ -1266,16 +1330,12 @@
       <Dialog.Title>{taskDialogMode === "create" ? "Aufgabe anlegen" : "Aufgabe bearbeiten"}</Dialog.Title>
       <Dialog.Description>
         {taskDialogMode === "create"
-          ? "Neue Aufgabe der Leistung mit Nummer und Maximalpunktzahl."
-          : "Nummer, Titel oder Maximalpunktzahl der Aufgabe anpassen."}
+          ? "Neue Aufgabe der Leistung mit Titel und Maximalpunktzahl. Die Nummer wird automatisch vergeben."
+          : "Titel oder Maximalpunktzahl der Aufgabe anpassen. Die Nummer ändert sich nur per Drag-and-Drop in der Liste."}
       </Dialog.Description>
     </Dialog.Header>
     <form class="flex flex-col gap-3" onsubmit={handleTaskSubmit}>
-      <div class="grid grid-cols-2 gap-3">
-        <div class="flex flex-col gap-1.5">
-          <Label for="task-nr" class="text-xs text-muted-foreground">Nr</Label>
-          <Input id="task-nr" type="number" step="1" min="1" bind:value={formNr} required class="h-8" />
-        </div>
+      <div class="flex flex-col gap-3">
         <div class="flex flex-col gap-1.5">
           <Label for="task-max" class="text-xs text-muted-foreground">Max-Punkte</Label>
           <Input
@@ -1287,7 +1347,7 @@
             class="h-8"
           />
         </div>
-        <div class="col-span-2 flex flex-col gap-1.5">
+        <div class="flex flex-col gap-1.5">
           <Label for="task-title" class="text-xs text-muted-foreground">Titel</Label>
           <Input
             id="task-title"

@@ -668,20 +668,25 @@ export function listExamTasks(examId: number): Promise<ExamTask[]> {
 
 export function addExamTask(
   examId: number,
-  nr: number,
   title: string | null,
   maxPoints: number,
 ): Promise<ExamTask> {
-  return call<ExamTask>("add_exam_task", { examId, nr, title, maxPoints });
+  // Die Nr wird serverseitig vergeben (höchste vorhandene + 1).
+  return call<ExamTask>("add_exam_task", { examId, title, maxPoints });
 }
 
 export function updateExamTask(
   id: number,
-  nr: number,
   title: string | null,
   maxPoints: number,
 ): Promise<ExamTask> {
-  return call<ExamTask>("update_exam_task", { id, nr, title, maxPoints });
+  // Nr ist nicht mehr editierbar — die Reihenfolge ändert nur reorderExamTasks.
+  return call<ExamTask>("update_exam_task", { id, title, maxPoints });
+}
+
+/** Setzt die Aufgaben-Reihenfolge per Drag-and-Drop: taskIds in der gewünschten Reihenfolge. */
+export function reorderExamTasks(examId: number, taskIds: number[]): Promise<void> {
+  return call<void>("reorder_exam_tasks", { examId, taskIds });
 }
 
 export function deleteExamTask(id: number): Promise<void> {

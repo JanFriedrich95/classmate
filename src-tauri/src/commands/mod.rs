@@ -491,9 +491,9 @@ impl DbContext {
             DbContext::Class => "Eine Klasse mit diesem Namen existiert bereits.",
             DbContext::Subject => "Ein Fach mit diesem Namen existiert bereits.",
             DbContext::GradingScheme => "Ein Notenschema mit diesem Namen existiert bereits.",
-            DbContext::ExamTask => {
-                "Eine Aufgabe mit dieser Nummer existiert bereits in dieser Klassenarbeit."
-            }
+            // DbContext::ExamTask hat keinen eigenen UNIQUE-Klartext mehr: die Nr wird
+            // serverseitig vergeben (add_exam_task: MAX(nr)+1 in der Transaktion,
+            // reorder_exam_tasks: zweiphasig) und kann über die Commands nicht mehr kollidieren.
             DbContext::TaskPoint => {
                 "Für diese Aufgabe und diesen Schüler sind bereits Punkte eingetragen."
             }
@@ -3592,21 +3592,18 @@ pub fn list_exam_tasks(state: State<'_, AppState>, exam_id: i64) -> Result<Vec<E
     rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
 }
 
-#[tauri::command]
-pub fn add_exam_task(
-    state: State<'_, AppState>,
+/// Legt eine Aufgabe an. Die Nummer wird serverseitig vergeben (höchste vorhandene Nr + 1,
+/// erste Aufgabe = 1) — in derselben Transaktion wie der INSERT, damit die Vergabe atomar
+/// zum Schreiben ist; UNIQUE(exam_id, nr) bleibt als interne Sicherungsnetz bestehen.
+fn add_exam_task_tx(
+    conn: &mut Connection,
     exam_id: i64,
-    nr: i64,
     title: Option<String>,
     max_points: f64,
 ) -> Result<ExamTask, String> {
-    if nr < 1 {
-        return Err("Die Aufgabennummer muss mindestens 1 sein.".to_string());
-    }
     let title = optional_text(title, MAX_TASK_TITLE_LEN, "Aufgabentitel")?;
     let max_points = valid_task_max_points(max_points)?;
-    let mut conn = lock_conn(&state)?;
-    if !exam_exists(&conn, exam_id)? {
+    if !exam_exists(conn, exam_id)? {
         return Err(format!(
             "Keine Klassenarbeit mit der ID {exam_id} gefunden."
         ));
@@ -3626,6 +3623,15 @@ pub fn add_exam_task(
         );
     }
     let tx = conn.transaction().map_err(to_err)?;
+    // Nächste Nummer = höchste vorhandene Nr dieser Leistung + 1 (leer -> 1). Läuft in der
+    // Transaktion, damit die Vergabe nicht von einem parallelen INSERT überholt werden kann.
+    let nr: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(nr), 0) + 1 FROM exam_tasks WHERE exam_id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
     tx.execute(
         "INSERT INTO exam_tasks (exam_id, nr, title, max_points) VALUES (?1, ?2, ?3, ?4)",
         params![exam_id, nr, title, max_points],
@@ -3644,23 +3650,107 @@ pub fn add_exam_task(
     Ok(task)
 }
 
-fn update_exam_task_tx(
-    conn: &mut Connection,
-    id: i64,
-    nr: i64,
+#[tauri::command]
+pub fn add_exam_task(
+    state: State<'_, AppState>,
+    exam_id: i64,
     title: Option<String>,
     max_points: f64,
 ) -> Result<ExamTask, String> {
-    if nr < 1 {
-        return Err("Die Aufgabennummer muss mindestens 1 sein.".to_string());
+    let mut conn = lock_conn(&state)?;
+    add_exam_task_tx(&mut conn, exam_id, title, max_points)
+}
+
+/// Sortiert die Aufgaben einer Leistung neu (Drag-and-Drop): `task_ids` enthält die Task-IDs
+/// in der gewünschten Reihenfolge und muss GENAU alle Aufgaben der Leistung enthalten —
+/// fehlende, fremde oder doppelte IDs werden abgelehnt, ohne dass etwas geschrieben wird.
+/// In einer Transaktion werden alle Aufgaben der Leistung auf 1..n neu nummeriert, exakt in
+/// der Reihenfolge der Liste. Titel, max_points und task_points bleiben unberührt.
+fn reorder_exam_tasks_tx(
+    conn: &mut Connection,
+    exam_id: i64,
+    task_ids: &[i64],
+) -> Result<(), String> {
+    if !exam_exists(conn, exam_id)? {
+        return Err(format!(
+            "Keine Klassenarbeit mit der ID {exam_id} gefunden."
+        ));
     }
+    let mut stmt = conn
+        .prepare("SELECT id FROM exam_tasks WHERE exam_id = ?1")
+        .map_err(to_err)?;
+    let existing: Vec<i64> = stmt
+        .query_map(params![exam_id], |row| row.get(0))
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+    let existing_set: HashSet<i64> = existing.iter().copied().collect();
+    let given_set: HashSet<i64> = task_ids.iter().copied().collect();
+    // Exakte Mengengleichheit inkl. Duplikat-/Längenprüfung: len(task_ids) == len(existing),
+    // kein Duplikat in task_ids (given_set.len() == task_ids.len()) und keine fremde/fehlende ID.
+    if task_ids.len() != existing.len()
+        || given_set.len() != task_ids.len()
+        || given_set != existing_set
+    {
+        return Err(
+            "Die übergebene Reihenfolge muss genau alle Aufgaben dieser Leistung enthalten — fehlende, fremde oder doppelte Aufgaben-IDs sind nicht erlaubt."
+                .to_string(),
+        );
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    // Phase 1: Nummern vorübergehend negativ auf die eigene ID setzen. SQLite prüft
+    // UNIQUE(exam_id, nr) pro Statement (nicht erst beim COMMIT) — ohne diesen Zwischenschritt
+    // würde das schrittweise Umnummerieren gegen noch nicht aktualisierte Zeilen verstoßen.
+    tx.execute(
+        "UPDATE exam_tasks SET nr = -id WHERE exam_id = ?1",
+        params![exam_id],
+    )
+    .map_err(db_err(DbContext::ExamTask))?;
+    // Phase 2: 1..n exakt in der übergebenen Reihenfolge vergeben.
+    for (index, task_id) in task_ids.iter().enumerate() {
+        let nr = (index + 1) as i64;
+        tx.execute(
+            "UPDATE exam_tasks SET nr = ?2 WHERE id = ?1 AND exam_id = ?3",
+            params![task_id, nr, exam_id],
+        )
+        .map_err(db_err(DbContext::ExamTask))?;
+    }
+    // Reorder ändert keine Eingangsgrößen der Notenberechnung (Summen sind
+    // reihenfolgeunabhängig, nr ist kein Rechenfaktor) — der Recompute ist semantisch ein
+    // No-Op, läuft aber mit, damit die Konsistenzregel (jede Änderung an exam_tasks zieht den
+    // Recompute der betroffenen grades-Zeilen in derselben Transaktion nach sich) gewahrt bleibt.
+    recompute_all_exam_grades(&tx, exam_id)?;
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_exam_tasks(
+    state: State<'_, AppState>,
+    exam_id: i64,
+    task_ids: Vec<i64>,
+) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    reorder_exam_tasks_tx(&mut conn, exam_id, &task_ids)
+}
+
+/// Aktualisiert Titel/Maximalpunkte einer Aufgabe. Die Nr ist bewusst KEIN Parameter mehr:
+/// Sie wird nur über reorder_exam_tasks geändert (einzige Schreibstelle für die Reihenfolge),
+/// damit keine Kollisionen mit UNIQUE(exam_id, nr) außerhalb des validierten Reorders entstehen.
+fn update_exam_task_tx(
+    conn: &mut Connection,
+    id: i64,
+    title: Option<String>,
+    max_points: f64,
+) -> Result<ExamTask, String> {
     let title = optional_text(title, MAX_TASK_TITLE_LEN, "Aufgabentitel")?;
     let max_points = valid_task_max_points(max_points)?;
-    let exam_id: i64 = conn
+    let (exam_id, nr): (i64, i64) = conn
         .query_row(
-            "SELECT exam_id FROM exam_tasks WHERE id = ?1",
+            "SELECT exam_id, nr FROM exam_tasks WHERE id = ?1",
             params![id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(to_err)?
@@ -3680,8 +3770,8 @@ fn update_exam_task_tx(
     }
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
-        "UPDATE exam_tasks SET nr = ?1, title = ?2, max_points = ?3 WHERE id = ?4",
-        params![nr, title, max_points, id],
+        "UPDATE exam_tasks SET title = ?1, max_points = ?2 WHERE id = ?3",
+        params![title, max_points, id],
     )
     .map_err(db_err(DbContext::ExamTask))?;
     // Geänderte Maximalpunktzahl ändert den Fallback-Nenner tasks_max_sum (bei
@@ -3701,12 +3791,11 @@ fn update_exam_task_tx(
 pub fn update_exam_task(
     state: State<'_, AppState>,
     id: i64,
-    nr: i64,
     title: Option<String>,
     max_points: f64,
 ) -> Result<ExamTask, String> {
     let mut conn = lock_conn(&state)?;
-    update_exam_task_tx(&mut conn, id, nr, title, max_points)
+    update_exam_task_tx(&mut conn, id, title, max_points)
 }
 
 #[tauri::command]
@@ -6437,7 +6526,7 @@ mod tests {
 
         // Aufgabe 2 von 15 auf 40 Maximalpunkte hochsetzen (wie update_exam_task):
         // tasks_max_sum = 65 -> Ada 40/65 = 61,54 % -> Note 3,0 (Schwelle 3,0 ab > 57,5 %).
-        let task = update_exam_task_tx(&mut conn, 2, 2, Some("B".to_string()), 40.0).unwrap();
+        let task = update_exam_task_tx(&mut conn, 2, Some("B".to_string()), 40.0).unwrap();
         assert_eq!(task.max_points, 40.0);
         assert_eq!(grade_value(&conn, 1, 1), Some(3.0));
         // Alan: 15/65 = 23,08 % -> Note 4,75 (Schwelle 4,75 ab > 22,5 %).
@@ -6455,7 +6544,7 @@ mod tests {
         assert_eq!(grade_value(&conn, 1, 3), None);
 
         // Maximalpunktzahl einer Aufgabe ändern -> Recompute läuft, Grace bleibt ohne Note.
-        update_exam_task_tx(&mut conn, 1, 1, Some("A".to_string()), 30.0).unwrap();
+        update_exam_task_tx(&mut conn, 1, Some("A".to_string()), 30.0).unwrap();
         assert_eq!(grade_value(&conn, 1, 3), None);
         assert_eq!(
             scalar_i64(
@@ -6464,6 +6553,147 @@ mod tests {
             ),
             0
         );
+    }
+
+    /// Hilfsabfrage: (nr, title, max_points) einer Aufgabe.
+    fn task_row(conn: &Connection, task_id: i64) -> (i64, Option<String>, f64) {
+        conn.query_row(
+            "SELECT nr, title, max_points FROM exam_tasks WHERE id = ?1",
+            params![task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn add_exam_task_assigns_nr_server_side_sequentially() {
+        let mut conn = seeded_points_conn();
+        // Aufgaben entfernen, damit die Vergabe bei 1 starten kann.
+        conn.execute("DELETE FROM task_points", []).unwrap();
+        conn.execute("DELETE FROM exam_tasks", []).unwrap();
+
+        // Erste Aufgabe erhält Nr 1, zweite Nr 2 — serverseitig in der Transaktion vergeben.
+        let t1 = add_exam_task_tx(&mut conn, 1, Some("A".to_string()), 25.0).unwrap();
+        assert_eq!(t1.nr, 1);
+        let t2 = add_exam_task_tx(&mut conn, 1, Some("B".to_string()), 15.0).unwrap();
+        assert_eq!(t2.nr, 2);
+        let t3 = add_exam_task_tx(&mut conn, 1, None, 10.0).unwrap();
+        assert_eq!(t3.nr, 3);
+        assert_eq!(t3.title, None);
+        assert_eq!(task_row(&conn, t1.id), (1, Some("A".to_string()), 25.0));
+        assert_eq!(task_row(&conn, t3.id), (3, None, 10.0));
+
+        // Lücke in der Nummerierung (z. B. nach manuellem Löschen) bleibt bestehen:
+        // neue Nr = höchste vorhandene + 1, nicht lückenlos.
+        conn.execute("DELETE FROM exam_tasks WHERE id = ?1", params![t2.id])
+            .unwrap();
+        let t4 = add_exam_task_tx(&mut conn, 1, None, 5.0).unwrap();
+        assert_eq!(t4.nr, 4);
+    }
+
+    #[test]
+    fn add_exam_task_rejects_unknown_exam_and_direct_mode() {
+        let mut conn = seeded_points_conn();
+        assert!(add_exam_task_tx(&mut conn, 999, None, 10.0).is_err());
+        let mut direct = seeded_direct_conn();
+        let err = add_exam_task_tx(&mut direct, 1, None, 10.0).unwrap_err();
+        assert!(err.contains("direkte Leistungen"), "ungeprüfte Meldung: {err}");
+    }
+
+    #[test]
+    fn reorder_exam_tasks_renumbers_1_to_n_in_given_order_and_keeps_everything_else() {
+        let mut conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Ausgang: Aufgabe 1 -> nr 1 ('A', 25), Aufgabe 2 -> nr 2 ('B', 15); 5 task_points; Ada Note 1,0.
+        assert_eq!(task_row(&conn, 1), (1, Some("A".to_string()), 25.0));
+        assert_eq!(task_row(&conn, 2), (2, Some("B".to_string()), 15.0));
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+
+        // Tausch: [2, 1] -> Aufgabe 2 wird nr 1, Aufgabe 1 wird nr 2.
+        reorder_exam_tasks_tx(&mut conn, 1, &[2, 1]).unwrap();
+        assert_eq!(task_row(&conn, 1), (2, Some("A".to_string()), 25.0));
+        assert_eq!(task_row(&conn, 2), (1, Some("B".to_string()), 15.0));
+
+        // task_points bleiben vollständig erhalten (IDs stabil, Punkte unverändert).
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                "SELECT COUNT(*) FROM task_points WHERE task_id IN (SELECT id FROM exam_tasks WHERE exam_id = 1)"
+            ),
+            5
+        );
+        let (sid, pts): (i64, f64) = conn
+            .query_row(
+                "SELECT student_id, points FROM task_points WHERE task_id = 2 ORDER BY student_id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((sid, pts), (1, 15.0));
+
+        // Noten sind reihenfolgeunabhängig -> unverändert (Recompute lief mit, Ergebnis identisch).
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 3), None);
+
+        // Nochmal zurücktauschen -> wieder 1..n in Originalreihenfolge.
+        reorder_exam_tasks_tx(&mut conn, 1, &[1, 2]).unwrap();
+        assert_eq!(task_row(&conn, 1).0, 1);
+        assert_eq!(task_row(&conn, 2).0, 2);
+    }
+
+    #[test]
+    fn reorder_exam_tasks_normalizes_gaps_to_1_to_n() {
+        let mut conn = seeded_points_conn();
+        // Lücken in der Nummerierung (Bestandsschutz ohne Reorder) — erst der Reorder normalisiert.
+        conn.execute("UPDATE exam_tasks SET nr = 5 WHERE id = 1", [])
+            .unwrap();
+        conn.execute("UPDATE exam_tasks SET nr = 9 WHERE id = 2", [])
+            .unwrap();
+        reorder_exam_tasks_tx(&mut conn, 1, &[2, 1]).unwrap();
+        assert_eq!(task_row(&conn, 2).0, 1);
+        assert_eq!(task_row(&conn, 1).0, 2);
+    }
+
+    #[test]
+    fn reorder_exam_tasks_rejects_incomplete_foreign_or_duplicate_lists_without_changes() {
+        let mut conn = seeded_points_conn();
+        let before = vec![task_row(&conn, 1), task_row(&conn, 2)];
+        let points_before = scalar_i64(&conn, "SELECT COUNT(*) FROM task_points");
+
+        let invalid: Vec<Vec<i64>> = vec![
+            vec![1],          // fehlende ID
+            vec![1, 2, 99],   // fremde ID
+            vec![1, 1],       // Duplikat
+            vec![2, 2],       // Duplikat
+            vec![],           // leer, obwohl 2 Aufgaben existieren
+            vec![1, 2, 2],    // Duplikat + Länge stimmt nicht
+        ];
+        for list in &invalid {
+            let err = reorder_exam_tasks_tx(&mut conn, 1, list).unwrap_err();
+            assert!(
+                err.contains("genau alle Aufgaben"),
+                "Liste {list:?} -> unerwartete Meldung: {err}"
+            );
+        }
+        // Unbekannte Leistung wird abgelehnt.
+        assert!(reorder_exam_tasks_tx(&mut conn, 999, &[1]).is_err());
+
+        // DB unverändert (Rollback bzw. nie begonnen): Nr, Titel, Punkte wie zuvor.
+        assert_eq!(vec![task_row(&conn, 1), task_row(&conn, 2)], before);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM task_points"), points_before);
+        // Keine negativen Nummern hängengeblieben.
+        assert_eq!(
+            scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE nr < 1"),
+            0
+        );
+    }
+
+    #[test]
+    fn reorder_exam_tasks_allows_empty_list_for_exam_without_tasks() {
+        let mut conn = seeded_direct_conn();
+        // Leistung ohne Aufgaben: leere Liste ist die exakte Menge -> OK, kein Fehler.
+        reorder_exam_tasks_tx(&mut conn, 1, &[]).unwrap();
     }
 
     #[test]
