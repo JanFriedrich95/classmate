@@ -5,6 +5,7 @@
     exportScore,
     type ScoreExportStatus,
     type ScoreExportVariant,
+    type TermFilter,
   } from "$lib/score-export.js";
 
   /**
@@ -18,6 +19,7 @@
     id,
     stem,
     showComments,
+    term = null,
     status = $bindable(null),
   }: {
     variant: ScoreExportVariant;
@@ -27,6 +29,8 @@
     stem: string;
     /** Aktueller Zustand des Kommentar-Toggles — wird 1:1 in den Export übernommen. */
     showComments: boolean;
+    /** Aktuell gewählter Halbjahres-Filter („hj1“/„hj2“ | null) — wird 1:1 übernommen. */
+    term?: TermFilter | null;
     status?: ScoreExportStatus | null;
   } = $props();
 
@@ -37,7 +41,7 @@
     busy = true;
     status = null;
     try {
-      status = await exportScore(variant, id, stem, showComments);
+      status = await exportScore(variant, id, stem, showComments, term);
     } finally {
       busy = false;
     }

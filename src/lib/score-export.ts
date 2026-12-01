@@ -10,9 +10,10 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { appSettings } from "$lib/app-settings.svelte.js";
-import { errorMessage, exportScorePdf, type ScoreExportVariant } from "$lib/ipc";
+import { errorMessage, exportScorePdf, type ScoreExportVariant, type TermFilter } from "$lib/ipc";
 
 export type { ScoreExportVariant } from "$lib/ipc";
+export type { TermFilter } from "$lib/ipc";
 
 /** Inline-Statusmeldung des Export-Buttons (Erfolg mit Pfad, Fehler mit Ursache). */
 export interface ScoreExportStatus {
@@ -56,7 +57,8 @@ export function defaultScoreFileName(stem: string, now = new Date()): string {
  *
  * `stem` ist die Basis für den Default-Dateinamen (Klassen- bzw. Schülername).
  * `showComments` ist der aktuelle Zustand des Kommentar-Toggles — der Export enthält
- * genau das, was in der Ansicht sichtbar ist.
+ * genau das, was in der Ansicht sichtbar ist. `term` („hj1“/„hj2“ | null) ist der aktuell
+ * gewählte Halbjahres-Filter der Seite — der Export übernimmt ihn (PDF-Kopf + Daten).
  *
  * Liefert null, wenn der Nutzer den Datei-Dialog abbricht; sonst einen Inline-Status
  * (Erfolg mit Pfad oder Fehlermeldung).
@@ -66,6 +68,7 @@ export async function exportScore(
   id: number,
   stem: string,
   showComments: boolean,
+  term: TermFilter | null = null,
 ): Promise<ScoreExportStatus | null> {
   const target = await save({
     defaultPath: defaultScoreFileName(stem),
@@ -81,6 +84,7 @@ export async function exportScore(
       showComments,
       appSettings.colorGrades,
       stichtagIso(),
+      term,
     );
   } catch (e) {
     return { kind: "error", text: `Export fehlgeschlagen: ${errorMessage(e)}` };

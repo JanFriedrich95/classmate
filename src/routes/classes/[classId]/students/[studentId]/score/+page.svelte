@@ -2,10 +2,14 @@
   import { page } from "$app/state";
   import {
     errorMessage,
+    getTermSettings,
     studentScoreOverview,
     type StudentScoreExam,
     type StudentScoreOverview,
+    type TermSettings,
   } from "$lib/ipc";
+  import { type TermFilter } from "$lib/terms.js";
+  import TermFilterChips from "$lib/components/term-filter-chips.svelte";
   import { effectiveClassColor } from "$lib/class-colors";
   import { formatNumDe, formatSchemeValue, schemeScaleLabel } from "$lib/grading-model.js";
   import { scoreColorClass } from "$lib/score-color.js";
@@ -43,13 +47,20 @@
   /** Toggle „Kommentare anzeigen“ (Default AUS, nur pro Seitenaufruf — keine Persistenz). */
   let showComments = $state(false);
 
+  // ---------- Halbjahres-Filter (nur sichtbar, wenn die Funktion global aktiv ist) ----------
+  // term_feature_enabled wird einmalig beim Laden der Seite über getTermSettings ermittelt;
+  // der Filter selbst ist sitzungslokal, Default „Alle“ (null).
+  let termSettings = $state<TermSettings | null>(null);
+  let termFilter = $state<TermFilter | null>(null);
+  const termFeatureEnabled = $derived(termSettings?.enabled ?? false);
+
   /** Stichtag = Datum der Anzeige, lokal als TT.MM.JJJJ (für den PDF-Export). */
   const stichtag = stichtagDe();
 
-  async function load(cId: number, sId: number) {
+  async function load(cId: number, sId: number, term: TermFilter | null) {
     loading = true;
     try {
-      data = await studentScoreOverview(cId, sId);
+      data = await studentScoreOverview(cId, sId, term);
       error = null;
     } catch (e) {
       error = errorMessage(e);
@@ -58,11 +69,24 @@
     }
   }
 
+  // Start: Halbjahres-Einstellungen laden (einmalig — steuert nur die Sichtbarkeit der
+  // HJ-Chips). State wird erst nach dem ersten await geschrieben, daher läuft der Effekt
+  // nur einmal.
+  $effect(() => {
+    void (async () => {
+      try {
+        termSettings = await getTermSettings();
+      } catch {
+        // Sichtbarkeit der Chips fällt auf „aus“ zurück (termFeatureEnabled = false).
+      }
+    })();
+  });
+
   // EIN read-only Aufruf bündelt alle Daten der Score-Seite (Leistungen mit Punkten UND
   // Einzelnoten der Klasse, Endnote im Backend berechnet — Migration 0010: fach-los, eine
-  // Klasse = ein Fach).
+  // Klasse = ein Fach). Läuft bei Klassen-/Schüler- ODER Halbjahr-Wechsel neu (term-Parameter).
   $effect(() => {
-    void load(classId, studentId);
+    void load(classId, studentId, termFilter);
   });
 
   const scheme = $derived(data?.scheme ?? null);
@@ -203,7 +227,9 @@
             {/if}
           </p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- Halbjahr-Filter: nur sichtbar, wenn die Funktion in /config aktiviert ist. -->
+          <TermFilterChips enabled={termFeatureEnabled} bind:term={termFilter} />
           <Switch id="show-comments" bind:checked={showComments} size="sm" />
           <Label for="show-comments" class="text-sm font-normal text-muted-foreground">
             Kommentare anzeigen
@@ -213,6 +239,7 @@
             id={studentId}
             stem={`${data.last_name}-${data.class_name}`}
             showComments={showComments}
+            term={termFilter}
             bind:status={exportStatus}
           />
         </div>

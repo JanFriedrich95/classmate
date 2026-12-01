@@ -3,8 +3,12 @@
   import {
     classScoreOverview,
     errorMessage,
+    getTermSettings,
     type ClassScoreOverview,
+    type TermSettings,
   } from "$lib/ipc";
+  import { type TermFilter } from "$lib/terms.js";
+  import TermFilterChips from "$lib/components/term-filter-chips.svelte";
   import { effectiveClassColor } from "$lib/class-colors";
   import { formatNumDe, formatSchemeValue, schemeScaleLabel } from "$lib/grading-model.js";
   import { scoreColorClass } from "$lib/score-color.js";
@@ -40,10 +44,17 @@
   /** Toggle „Kommentare anzeigen“ (Default AUS, nur pro Seitenaufruf — keine Persistenz). */
   let showComments = $state(false);
 
-  async function load(cId: number) {
+  // ---------- Halbjahres-Filter (nur sichtbar, wenn die Funktion global aktiv ist) ----------
+  // term_feature_enabled wird einmalig beim Laden der Seite über getTermSettings ermittelt;
+  // der Filter selbst ist sitzungslokal, Default „Alle“ (null).
+  let termSettings = $state<TermSettings | null>(null);
+  let termFilter = $state<TermFilter | null>(null);
+  const termFeatureEnabled = $derived(termSettings?.enabled ?? false);
+
+  async function load(cId: number, term: TermFilter | null) {
     loading = true;
     try {
-      data = await classScoreOverview(cId);
+      data = await classScoreOverview(cId, term);
       error = null;
     } catch (e) {
       error = errorMessage(e);
@@ -52,12 +63,25 @@
     }
   }
 
+  // Start: Halbjahres-Einstellungen laden (einmalig — steuert nur die Sichtbarkeit der
+  // HJ-Chips). State wird erst nach dem ersten await geschrieben, daher läuft der Effekt
+  // nur einmal.
+  $effect(() => {
+    void (async () => {
+      try {
+        termSettings = await getTermSettings();
+      } catch {
+        // Sichtbarkeit der Chips fällt auf „aus“ zurück (termFeatureEnabled = false).
+      }
+    })();
+  });
+
   // EIN read-only Aufruf bündelt alle Daten der Klassen-Score-Seite (Schüler mit Endnote,
   // die Notenmatrix Schüler x Leistung inkl. Einzelnoten — Migration 0010: fach-los, eine
   // Klasse = ein Fach; Endnoten im Backend berechnet, identisch zu Schüler-Score-Seite und
-  // Klassenübersicht).
+  // Klassenübersicht). Läuft bei Klassen- ODER Halbjahr-Wechsel neu (term-Parameter).
   $effect(() => {
-    void load(classId);
+    void load(classId, termFilter);
   });
 
   const scheme = $derived(data?.scheme ?? null);
@@ -178,7 +202,9 @@
             · Stichtag: {stichtag}
           </p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- Halbjahr-Filter: nur sichtbar, wenn die Funktion in /config aktiviert ist. -->
+          <TermFilterChips enabled={termFeatureEnabled} bind:term={termFilter} />
           <Switch id="show-comments" bind:checked={showComments} size="sm" />
           <Label for="show-comments" class="text-sm font-normal text-muted-foreground">
             Kommentare anzeigen
@@ -188,6 +214,7 @@
             id={classId}
             stem={data.class_name}
             showComments={showComments}
+            term={termFilter}
             bind:status={exportStatus}
           />
         </div>

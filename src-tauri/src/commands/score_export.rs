@@ -44,11 +44,12 @@ use super::score_format::{
     typst_escape, typst_escape_lines, typst_string_escape,
 };
 use super::{
-    ClassScoreOverview, GradingScheme, StudentScoreOverview, class_score_overview_impl, lock_conn,
-    student_score_overview_impl, to_err, valid_date,
+    ClassScoreOverview, GradingScheme, StudentScoreOverview, class_score_overview_impl_term,
+    lock_conn, student_score_overview_impl_term, to_err, valid_date,
 };
 use crate::grading::InputMode;
 use crate::state::AppState;
+use crate::terms;
 
 // ---------- Fonts (eingebettet, SIL OFL — siehe assets/fonts/Inter-OFL-LICENSE.txt) ----------
 
@@ -139,16 +140,26 @@ pub struct ScorePdfExportResult {
 }
 
 /// Ansichtszustand, der in den Export gespiegelt wird (siehe Modul-Doku).
+#[derive(Clone)]
 pub(crate) struct ExportView {
     show_comments: bool,
     color_grades: bool,
     /// Stichtag als TT.MM.JJJJ (aus dem validierten ISO-Datum des Frontends).
     stichtag: String,
+    /// Halbjahr-Kennzeichnung im PDF-Kopf: „Halbjahr 1“/„Halbjahr 2“ bei aktivem Filter,
+    /// „Ganzjährig“ ohne Filter — nur wenn die Halbjahres-Funktion aktiv ist, sonst None
+    /// (deaktiviert: Verhalten exakt wie ohne Halbjahres-Funktion, keine Kennzeichnung).
+    term_label: Option<&'static str>,
 }
 
 /// Exportiert die Score-Seite als PDF-Datei an `target_path` (in-process via Typst).
 /// `variant`: "class" (id = Klassen-ID) oder "student" (id = Schüler-ID, Klasse via students.class_id).
+/// `term` (optional, „hj1“/„hj2“): Halbjahres-Filter — wie in den Score-Commands; bei
+/// aktivierter Funktion erscheint die Kennzeichnung („Halbjahr 1“/„Halbjahr 2“, ohne Filter
+/// „Ganzjährig“) im PDF-Kopf und die Daten sind entsprechend gefiltert; bei deaktivierter
+/// Funktion wird der Parameter ignoriert.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn export_score_pdf(
     state: State<'_, AppState>,
     target_path: String,
@@ -157,6 +168,7 @@ pub fn export_score_pdf(
     show_comments: bool,
     color_grades: bool,
     stichtag: String,
+    term: Option<String>,
 ) -> Result<ScorePdfExportResult, String> {
     let conn = lock_conn(&state)?;
     export_score_pdf_impl(
@@ -167,9 +179,11 @@ pub fn export_score_pdf(
         show_comments,
         color_grades,
         &stichtag,
+        term.as_deref(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn export_score_pdf_impl(
     conn: &Connection,
     target_path: &str,
@@ -178,6 +192,7 @@ pub(crate) fn export_score_pdf_impl(
     show_comments: bool,
     color_grades: bool,
     stichtag: &str,
+    term: Option<&str>,
 ) -> Result<ScorePdfExportResult, String> {
     if target_path.trim().is_empty() {
         return Err("Zielpfad darf nicht leer sein.".to_string());
@@ -187,23 +202,36 @@ pub(crate) fn export_score_pdf_impl(
         show_comments,
         color_grades,
         stichtag: fmt_date_de(&stichtag),
+        term_label: None,
     };
-    let typst_source = build_typst_source(conn, variant, id, &view)?;
+    let typst_source = build_typst_source(conn, variant, id, &view, term)?;
     let pdf = compile_to_pdf(&typst_source)?;
     let path = write_pdf_file(target_path, &pdf)?;
     Ok(ScorePdfExportResult { path })
 }
 
 /// Baut die Typst-Eingabedaten (die generierte Quelle) für eine Score-Seite — dieselben
-/// read-only Impls wie die Ansicht, keine duplizierte Query-Logik.
+/// read-only Impls wie die Ansicht, keine duplizierte Query-Logik. `term` („hj1“/„hj2“)
+/// wird gegen die Halbjahres-Settings aufgelöst und an die Impls durchgereicht; das Label
+/// für den PDF-Kopf landet im View (`term_label`).
 pub(crate) fn build_typst_source(
     conn: &Connection,
     variant: &str,
     id: i64,
     view: &ExportView,
+    term: Option<&str>,
 ) -> Result<String, String> {
+    let settings = terms::load_term_settings(conn)?;
+    let term_filter = terms::resolve_term_filter(conn, term)?;
+    let view = ExportView {
+        term_label: terms::term_label_for(&settings, term_filter.map(|(t, _)| t)),
+        ..view.clone()
+    };
     match variant {
-        "class" => Ok(build_class_typst(&class_score_overview_impl(conn, id)?, view)),
+        "class" => Ok(build_class_typst(
+            &class_score_overview_impl_term(conn, id, term)?,
+            &view,
+        )),
         "student" => {
             let class_id: i64 = conn
                 .query_row(
@@ -215,8 +243,8 @@ pub(crate) fn build_typst_source(
                 .map_err(to_err)?
                 .ok_or_else(|| format!("Kein Schüler mit der ID {id} gefunden."))?;
             Ok(build_student_typst(
-                &student_score_overview_impl(conn, class_id, id)?,
-                view,
+                &student_score_overview_impl_term(conn, class_id, id, term)?,
+                &view,
             ))
         }
         other => Err(format!(
@@ -418,15 +446,20 @@ fn build_class_typst(ov: &ClassScoreOverview, view: &ExportView) -> String {
         &view.stichtag,
     );
 
-    // Kopf: Klasse + Fach (mit Farbpunkt), Schülerzahl, Exportdatum.
+    // Kopf: Klasse + Fach (mit Farbpunkt), Schülerzahl, Halbjahr (falls aktiv), Exportdatum.
     s.push_str(&format!(
         "= #dot({color}) Klasse {} — {}\n",
         typst_escape(&ov.class_name),
         typst_escape(&ov.subject_name)
     ));
     let badge = archived_badge(ov.archived);
+    // Halbjahres-Kennzeichnung nur bei aktivierter Funktion (term_label = None sonst).
+    let term_part = view
+        .term_label
+        .map(|l| format!("{l} · "))
+        .unwrap_or_default();
     s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[{badge}{} Schüler · Exportdatum: {}]\n",
+        "#text(size: 9pt, fill: c-muted)[{badge}{} Schüler · {term_part}Exportdatum: {}]\n",
         ov.students.len(),
         typst_escape(&view.stichtag)
     ));
@@ -619,8 +652,13 @@ fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
         typst_escape(&ov.last_name),
         typst_escape(&ov.first_name)
     ));
+    // Halbjahres-Kennzeichnung nur bei aktivierter Funktion (term_label = None sonst).
+    let term_part = view
+        .term_label
+        .map(|l| format!("{l} · "))
+        .unwrap_or_default();
     s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · Exportdatum: {}]\n",
+        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · {term_part}Exportdatum: {}]\n",
         typst_escape(&ov.class_name),
         typst_escape(&ov.subject_name),
         if ov.archived { " #badge-archived" } else { "" },
@@ -885,6 +923,7 @@ mod tests {
             show_comments,
             color_grades,
             stichtag: fmt_date_de("2026-11-29"),
+            term_label: None,
         }
     }
 
@@ -895,7 +934,14 @@ mod tests {
         show_comments: bool,
         color_grades: bool,
     ) -> (String, Vec<u8>) {
-        let dir = std::env::temp_dir().join(format!("classmate-pdf-test-{}", std::process::id()));
+        // Eindeutiges Verzeichnis PRO Aufruf (Tests laufen parallel im selben Prozess —
+        // ein gemeinsames Verzeichnis wäre ein Race beim remove_dir_all/Neuschreiben).
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "classmate-pdf-test-{}-{n}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let target = dir.join("nested").join("score-test"); // ohne .pdf — wird ergänzt
         let res = export_score_pdf_impl(
@@ -906,6 +952,7 @@ mod tests {
             show_comments,
             color_grades,
             "2026-11-29",
+            None,
         )
         .unwrap();
         let pdf = std::fs::read(&res.path).unwrap();
@@ -916,7 +963,7 @@ mod tests {
     fn compile_produces_nonempty_pdf_without_warnings() {
         let conn = seeded_rich_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true)).unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
         let (doc, warnings) = compile_doc(&src).unwrap();
         assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
         assert!(!doc.pages().is_empty());
@@ -932,7 +979,7 @@ mod tests {
     fn export_class_pdf_content_and_structure() {
         let conn = seeded_two_students_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true)).unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
         // DTO-Ebene (Typst-Eingabedaten): Kopf, Fach, Exportdatum, Schüler, Noten.
         assert!(src.contains("Klasse 10a"), "Klasse fehlt");
         assert!(src.contains("Mathe"), "Fach fehlt");
@@ -964,16 +1011,13 @@ mod tests {
         let (path, pdf) = export_to_temp(&conn, "class", 1, true, true);
         assert!(path.ends_with("score-test.pdf"), "Pfad: {path}");
         assert!(pdf.starts_with(b"%PDF-") && !pdf.is_empty());
-        let _ = std::fs::remove_dir_all(
-            std::env::temp_dir().join(format!("classmate-pdf-test-{}", std::process::id())),
-        );
     }
 
     #[test]
     fn export_class_hides_comments_and_colors_when_disabled() {
         let conn = seeded_two_students_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(false, false)).unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(false, false), None).unwrap();
         assert!(!src.contains("Einzelnoten\\-Kommentar"));
         // Neutrale Darstellung: Stufe none statt 0/3.
         assert!(src.contains("#chip(\"1,0\", none)"));
@@ -988,7 +1032,7 @@ mod tests {
     fn export_student_pdf_content_with_task_breakdown() {
         let conn = seeded_rich_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "student", 1, &view(true, true)).unwrap();
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
         assert!(src.contains("Lovelace, Ada"));
         assert!(src.contains("Klasse 10a"));
         // Kopf: Name ohne Klammern als Überschrift, kein „Score“-Kicker, keine Schema-Zeile.
@@ -1019,12 +1063,12 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-") && !pdf.is_empty());
 
         // Unbekannter Schüler -> klarer Fehler.
-        let err = export_score_pdf_impl(&conn, "/tmp/x.pdf", "student", 999, true, true, "2026-11-29")
+        let err = export_score_pdf_impl(&conn, "/tmp/x.pdf", "student", 999, true, true, "2026-11-29", None)
             .unwrap_err();
         assert!(err.contains("999"));
 
         // Kommentare aus / Farben aus.
-        let src2 = build_typst_source(&conn, "student", 1, &view(false, false)).unwrap();
+        let src2 = build_typst_source(&conn, "student", 1, &view(false, false), None).unwrap();
         assert!(!src2.contains("Schüler\\-Kommentar"));
         assert!(!src2.contains("Noten\\-Kommentar"));
         assert!(!src2.contains("Einzelnoten\\-Kommentar"));
@@ -1039,18 +1083,18 @@ mod tests {
     fn export_rejects_unknown_variant_empty_path_and_bad_date() {
         let conn = seeded_rich_conn();
         assert!(
-            export_score_pdf_impl(&conn, "/tmp/x.pdf", "klasse", 1, true, true, "2026-11-29")
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "klasse", 1, true, true, "2026-11-29", None)
                 .unwrap_err()
                 .contains("class")
         );
         assert!(
-            export_score_pdf_impl(&conn, "   ", "class", 1, true, true, "2026-11-29").is_err()
+            export_score_pdf_impl(&conn, "   ", "class", 1, true, true, "2026-11-29", None).is_err()
         );
         assert!(
-            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 1, true, true, "29.11.2026").is_err()
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 1, true, true, "29.11.2026", None).is_err()
         );
         assert!(
-            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 999, true, true, "2026-11-29").is_err()
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 999, true, true, "2026-11-29", None).is_err()
         );
     }
 
@@ -1065,7 +1109,7 @@ mod tests {
             .unwrap();
         }
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true)).unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
         let (doc, warnings) = compile_doc(&src).unwrap();
         assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
         assert!(doc.pages().len() > 1, "erwartet mehrseitig, got {}", doc.pages().len());
@@ -1089,12 +1133,80 @@ mod tests {
         .unwrap();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
         for variant in ["class", "student"] {
-            let src = build_typst_source(&conn, variant, 1, &view(true, true)).unwrap();
+            let src = build_typst_source(&conn, variant, 1, &view(true, true), None).unwrap();
             let (doc, warnings) = compile_doc(&src).unwrap();
             assert!(warnings.is_empty(), "Warnungen bei {variant}: {warnings:?}");
             let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
             assert!(pdf.starts_with(b"%PDF-"));
         }
+    }
+
+    #[test]
+    fn pdf_header_shows_term_label_and_filters_data_when_enabled() {
+        // Seed: Klausur 2024-01-10 (HJ1 bei Grenze 01-31), Einzelnote 2024-03-01 (HJ2).
+        let conn = seeded_two_students_conn();
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+
+        // Deaktiviert (Default): kein Halbjahr-Label im Kopf, term-Parameter ist No-Op.
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj1")).unwrap();
+        assert!(!src.contains("Halbjahr 1"), "Label bei deaktivierter Funktion: {src}");
+        assert!(!src.contains("Ganzjährig"));
+        assert!(src.contains("2 Schüler · Exportdatum:")); // ungefiltert
+
+        // Aktiviert, ohne Filter: „Ganzjährig“ im Kopf, alle Daten.
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
+        assert!(src.contains("2 Schüler · Ganzjährig · Exportdatum: 29.11.2026"));
+        assert!(src.contains("Einzelnoten"));
+
+        // Aktiviert, Filter hj1: „Halbjahr 1“ im Kopf; HJ2-Einzelnote (2024-03-01) entfällt.
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj1")).unwrap();
+        assert!(src.contains("2 Schüler · Halbjahr 1 · Exportdatum: 29.11.2026"), "{src}");
+        assert!(!src.contains("Ganzjährig"));
+        assert!(!src.contains("Einzelnoten"), "HJ2-Einzelnote noch da: {src}");
+        // Klausur (HJ1) bleibt in der Matrix.
+        assert!(src.contains("Notenmatrix"));
+
+        // Filter hj2: „Halbjahr 2“, Klausur-Spalte entfällt, Einzelnote bleibt.
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj2")).unwrap();
+        assert!(src.contains("Halbjahr 2 · Exportdatum: 29.11.2026"));
+        assert!(src.contains("Einzelnoten"));
+        // Keine HJ1-Leistung mehr als Spalte: Matrix ohne Klausur-Spalte (0 Leistungen).
+        assert!(src.contains("0 Leistungen"), "{src}");
+
+        // Schüler-Variante: gleiches Label im Kopf.
+        let src = build_typst_source(&conn, "student", 2, &view(true, true), Some("hj2")).unwrap();
+        assert!(src.contains("Halbjahr 2 · Exportdatum: 29.11.2026"), "{src}");
+
+        // Deaktiviert nach Re-Aktivierung: wieder kein Label.
+        crate::terms::save_term_settings(&conn, false, "01-31").unwrap();
+        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj1")).unwrap();
+        assert!(!src.contains("Halbjahr 1") && !src.contains("Ganzjährig"));
+    }
+
+    #[test]
+    fn export_score_pdf_impl_accepts_term_parameter() {
+        let conn = seeded_two_students_conn();
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+        let dir = std::env::temp_dir().join(format!("classmate-pdf-term-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("score-hj1");
+        let res = export_score_pdf_impl(
+            &conn,
+            target.to_str().unwrap(),
+            "class",
+            1,
+            true,
+            true,
+            "2026-11-29",
+            Some("hj1"),
+        )
+        .unwrap();
+        let pdf = std::fs::read(&res.path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(res.path.ends_with("score-hj1.pdf"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

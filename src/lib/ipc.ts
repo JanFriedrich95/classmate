@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { TermFilter } from "./terms.js";
 
 // Spiegeln die serde-Serialisierung der Rust-Typen in src-tauri/src/commands/mod.rs
 // (Feldnamen bleiben snake_case, nur Command-Argumente werden von Tauri camelCase erwartet).
+
+export type { TermFilter } from "./terms.js";
 
 export interface Class {
   id: number;
@@ -412,6 +415,32 @@ export function deleteStudent(id: number): Promise<void> {
   return call<void>("delete_student", { id });
 }
 
+// ---------- Halbjahre (Einstellungen + Filter) ----------
+
+/**
+ * Halbjahres-Einstellungen (app_settings: `term_feature_enabled` „0“/„1“ und
+ * `term_boundary` „MM-TT“, Default „01-31“). `enabled = false` (Default): die Funktion
+ * ist global deaktiviert und die App verhält sich wie ohne Halbjahres-Funktion.
+ */
+export interface TermSettings {
+  enabled: boolean;
+  boundary: string;
+}
+
+/** Liest die Halbjahres-Einstellungen (inkl. Defaults). */
+export function getTermSettings(): Promise<TermSettings> {
+  return call<TermSettings>("get_term_settings");
+}
+
+/**
+ * Speichert die Halbjahres-Einstellungen. `boundary` muss ein gültiges Datum ohne Jahr
+ * („MM-TT“, Tag existiert im Monat) sein — ungültig -> deutscher Klartext-Fehler.
+ * Liefert die gespeicherten Werte zurück (Roundtrip).
+ */
+export function setTermSettings(enabled: boolean, boundary: string): Promise<TermSettings> {
+  return call<TermSettings>("set_term_settings", { enabled, boundary });
+}
+
 // ---------- Klassen-Übersicht ----------
 
 /**
@@ -420,14 +449,21 @@ export function deleteStudent(id: number): Promise<void> {
  * und class_average ein (Einzelnoten bleiben unberührt); ihre weight_percent ist null, die
  * übrigen Spalten rechnen gegen das Gesamtgewicht ohne die ausgeschlossenen Leistungen.
  * Gespeicherte Daten werden nicht verändert.
+ * `term` („hj1“/„hj2“, optional): Halbjahres-Filter — bei aktivierter Funktion
+ * (term_feature_enabled = 1) entfallen die Leistungsspalten des anderen Halbjahrs aus
+ * columns und aus allen Schnitt-Berechnungen (rows[].average, class_average,
+ * weight_percent); Einzelnoten werden nach abgeleitetem Halbjahr ihres Datums gefiltert.
+ * Bei deaktivierter Funktion oder `null` wird der Parameter ignoriert.
  */
 export function classOverview(
   classId: number,
   excludedExamIds?: number[] | null,
+  term?: TermFilter | null,
 ): Promise<ClassOverview> {
   return call<ClassOverview>("class_overview", {
     classId,
     excludedExamIds: excludedExamIds ?? null,
+    term: term ?? null,
   });
 }
 
@@ -737,10 +773,15 @@ export interface StudentScoreOverview {
  * Lädt die Score-Seite eines Schülers in EINEM read-only Aufruf: Leistungen der Klasse
  * mit Punkten/Prozent/Schema-Wert und Einzelnoten (jeweils mit Gewichtung und aufgelöstem
  * Prozentanteil) sowie die voraussichtliche Endnote (gewichteter Mittelwert, bestehende
- * Backend-Berechnung).
+ * Backend-Berechnung). `term` („hj1“/„hj2“, optional): Halbjahres-Filter wie in
+ * `classOverview` — bei deaktivierter Funktion wird der Parameter ignoriert.
  */
-export function studentScoreOverview(classId: number, studentId: number): Promise<StudentScoreOverview> {
-  return call<StudentScoreOverview>("student_score_overview", { classId, studentId });
+export function studentScoreOverview(
+  classId: number,
+  studentId: number,
+  term?: TermFilter | null,
+): Promise<StudentScoreOverview> {
+  return call<StudentScoreOverview>("student_score_overview", { classId, studentId, term: term ?? null });
 }
 
 // ---------- Score-Seite einer Klasse (read-only) ----------
@@ -824,9 +865,14 @@ export interface ClassScoreOverview {
  * Lädt die Score-Seite einer Klasse in EINEM read-only Aufruf: Schüler mit
  * voraussichtlicher Endnote (bestehende Backend-Berechnung) sowie die Notenmatrix
  * Schüler x Leistung inkl. Einzelnoten — ohne Fach-Sektionen (eine Klasse = ein Fach).
+ * `term` („hj1“/„hj2“, optional): Halbjahres-Filter wie in `classOverview` — bei
+ * deaktivierter Funktion wird der Parameter ignoriert.
  */
-export function classScoreOverview(classId: number): Promise<ClassScoreOverview> {
-  return call<ClassScoreOverview>("class_score_overview", { classId });
+export function classScoreOverview(
+  classId: number,
+  term?: TermFilter | null,
+): Promise<ClassScoreOverview> {
+  return call<ClassScoreOverview>("class_score_overview", { classId, term: term ?? null });
 }
 
 // ---------- Score-Export (direktes PDF via Typst im Backend) ----------
@@ -846,6 +892,10 @@ export type ScoreExportVariant = "class" | "student";
  * (`class_score_overview` / `student_score_overview`), keine neuen Queries.
  * `showComments` / `colorGrades` / `stichtag` spiegeln den Zustand der exportierten Ansicht
  * (Kommentar-Toggle, Farb-Einstellung, Stichtag als ISO JJJJ-MM-TT wie auf der Seite).
+ * `term` („hj1“/„hj2“, optional): Halbjahres-Filter wie in `classOverview` — bei aktivierter
+ * Funktion erscheint „Halbjahr 1“/„Halbjahr 2“ (ohne Filter „Ganzjährig“) im PDF-Kopf und
+ * die Daten sind entsprechend gefiltert; bei deaktivierter Funktion wird der Parameter
+ * ignoriert (kein Halbjahr-Hinweis im Kopf).
  */
 export function exportScorePdf(
   targetPath: string,
@@ -854,6 +904,7 @@ export function exportScorePdf(
   showComments: boolean,
   colorGrades: boolean,
   stichtag: string,
+  term?: TermFilter | null,
 ): Promise<ScorePdfExportResult> {
   return call<ScorePdfExportResult>("export_score_pdf", {
     targetPath,
@@ -862,6 +913,7 @@ export function exportScorePdf(
     showComments,
     colorGrades,
     stichtag,
+    term: term ?? null,
   });
 }
 

@@ -10,6 +10,7 @@ use crate::grading::{
     is_valid_scheme_value, percent_from_points, value_from_percent, weight_share, weighted_average,
 };
 use crate::state::AppState;
+use crate::terms::{self, Term, term_of_date};
 
 mod backup;
 pub use backup::{
@@ -2266,6 +2267,44 @@ fn class_weight_total(conn: &Connection, class_id: i64) -> Result<f64, String> {
     Ok(exams_sum + grades_sum)
 }
 
+/// Halbjahres-Filter als aufgelöster Tupel-Typ: `Some((Halbjahr, Grenze „MM-TT“))`.
+/// Ableitung des Halbjahrs eines Datums IMMER über `terms::term_of_date` (zentral).
+type TermFilter<'a> = Option<(Term, &'a str)>;
+
+/// Eine Noten-Zeile eines Schülers: (exam_id, value, date, effektives Gewicht).
+type StudentGradeRow = (Option<i64>, f64, String, f64);
+
+/// Summe der Gewichtungen aller Einzelnoten einer Klasse, optional gefiltert auf ein
+/// Halbjahr (Einzelnoten des anderen Halbjahrs zählen nicht; Ableitung über term_of_date).
+fn individual_grades_weight_sum(
+    conn: &Connection,
+    class_id: i64,
+    term: TermFilter<'_>,
+) -> Result<f64, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT date, weighting FROM grades
+             WHERE class_id = ?1 AND exam_id IS NULL",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![class_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_err)?;
+    let mut sum = 0.0;
+    for row in rows {
+        let (date, weighting) = row.map_err(to_err)?;
+        if let Some((t, boundary)) = term
+            && term_of_date(&date, boundary) != t
+        {
+            continue;
+        }
+        sum += weighting;
+    }
+    Ok(sum)
+}
+
 /// Gesamtgewicht aller Noten eines Schülers in der Klasse: Summe der effektiven Gewichte
 /// (Klassenarbeitsnoten mit `exams.weighting`, Einzelnoten mit `grades.weighting`) —
 /// jede Noten-Zeile genau einmal. Ab Migration 0010 fach-los (die Klasse hat genau ein Fach).
@@ -2274,20 +2313,75 @@ fn student_class_weight_total(
     class_id: i64,
     student_id: i64,
 ) -> Result<f64, String> {
-    conn.query_row(
-        "SELECT COALESCE(SUM(CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END), 0.0)
-         FROM grades g
-         LEFT JOIN exams e ON g.exam_id = e.id
-         WHERE g.student_id = ?1 AND g.class_id = ?2",
-        params![student_id, class_id],
-        |row| row.get(0),
-    )
-    .map_err(to_err)
+    student_class_weight_total_term(conn, class_id, student_id, &HashSet::new(), None)
+}
+
+/// Alle Noten eines Schülers in der Klasse als `(exam_id, value, date, effektives Gewicht)`,
+/// gefiltert: Noten der Leistungen in `excluded` entfallen (Szenario-Modus bzw. beim
+/// Halbjahres-Filter die Leistungen des anderen Halbjahrs); bei `term = Some(..)` entfallen
+/// zusätzlich die Einzelnoten (`exam_id IS NULL`) des anderen Halbjahrs. Die Halbjahres-
+/// Ableitung läuft zentral über `terms::term_of_date`.
+fn student_grade_rows_filtered(
+    conn: &Connection,
+    class_id: i64,
+    student_id: i64,
+    excluded: &HashSet<i64>,
+    term: TermFilter<'_>,
+) -> Result<Vec<StudentGradeRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.exam_id, g.value, g.date, CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END
+             FROM grades g
+             LEFT JOIN exams e ON g.exam_id = e.id
+             WHERE g.student_id = ?1 AND g.class_id = ?2",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![student_id, class_id], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+            ))
+        })
+        .map_err(to_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (exam_id, value, date, weight) = row.map_err(to_err)?;
+        if exam_id.is_some_and(|id| excluded.contains(&id)) {
+            continue;
+        }
+        if exam_id.is_none()
+            && let Some((t, boundary)) = term
+            && term_of_date(&date, boundary) != t
+        {
+            continue;
+        }
+        out.push((exam_id, value, date, weight));
+    }
+    Ok(out)
+}
+
+/// Wie `student_class_weight_total`, aber gefiltert wie `student_grade_rows_filtered`
+/// (Noten der Leistungen in `excluded` und Einzelnoten des anderen Halbjahrs bei `term`
+/// ausgenommen — Ableitung des Halbjahrs über `terms::term_of_date`).
+fn student_class_weight_total_term(
+    conn: &Connection,
+    class_id: i64,
+    student_id: i64,
+    excluded: &HashSet<i64>,
+    term: TermFilter<'_>,
+) -> Result<f64, String> {
+    let rows = student_grade_rows_filtered(conn, class_id, student_id, excluded, term)?;
+    Ok(rows.iter().map(|(_, _, _, w)| *w).sum())
 }
 
 /// Alle Noten eines Schülers in der Klasse als `(Notenwert, effektives Gewicht)`-Paare.
 /// Klassenarbeitsnoten mit `exams.weighting`, Einzelnoten mit `grades.weighting` —
 /// jede Noten-Zeile genau einmal gewichtet (keine Doppelgewichtung).
+/// Nur in Tests direkt genutzt (Produktiv-Code ruft die `_filtered`-Variante).
+#[cfg(test)]
 fn student_notes_with_weights(
     conn: &Connection,
     class_id: i64,
@@ -2299,38 +2393,30 @@ fn student_notes_with_weights(
 /// Wie `student_notes_with_weights`, aber ohne die Noten der Leistungen in `excluded`
 /// (Szenario-Modus der Klassen-Übersicht: deaktivierte Leistungen fließen nicht in den
 /// Schnitt ein; Einzelnoten `exam_id IS NULL` bleiben unberührt).
+/// Nur in Tests direkt genutzt.
+#[cfg(test)]
 fn student_notes_with_weights_excluding(
     conn: &Connection,
     class_id: i64,
     student_id: i64,
     excluded: &HashSet<i64>,
 ) -> Result<Vec<(f64, f64)>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT g.exam_id, g.value, CASE WHEN g.exam_id IS NULL THEN g.weighting ELSE e.weighting END
-             FROM grades g
-             LEFT JOIN exams e ON g.exam_id = e.id
-             WHERE g.student_id = ?1 AND g.class_id = ?2",
-        )
-        .map_err(to_err)?;
-    let rows = stmt
-        .query_map(params![student_id, class_id], |row| {
-            Ok((
-                row.get::<_, Option<i64>>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, f64>(2)?,
-            ))
-        })
-        .map_err(to_err)?;
-    let mut pairs = Vec::new();
-    for row in rows {
-        let (exam_id, value, weight) = row.map_err(to_err)?;
-        if exam_id.is_some_and(|id| excluded.contains(&id)) {
-            continue;
-        }
-        pairs.push((value, weight));
-    }
-    Ok(pairs)
+    student_notes_with_weights_filtered(conn, class_id, student_id, excluded, None)
+}
+
+/// Wie `student_notes_with_weights_excluding`, aber zusätzlich gefiltert auf ein Halbjahr:
+/// bei `term = Some((t, grenze))` entfallen auch die Einzelnoten des anderen Halbjahrs
+/// (KA-Noten entfernter Leistungen werden ohnehin über `excluded` ausgeblendet).
+/// Die Halbjahres-Ableitung läuft zentral über `terms::term_of_date`.
+fn student_notes_with_weights_filtered(
+    conn: &Connection,
+    class_id: i64,
+    student_id: i64,
+    excluded: &HashSet<i64>,
+    term: TermFilter<'_>,
+) -> Result<Vec<(f64, f64)>, String> {
+    let rows = student_grade_rows_filtered(conn, class_id, student_id, excluded, term)?;
+    Ok(rows.into_iter().map(|(_, value, _, weight)| (value, weight)).collect())
 }
 
 /// EIN Aufruf für die Matrix: Spalten = Leistungen der Klasse (id, Fach, Art, Datum,
@@ -2345,20 +2431,38 @@ fn student_notes_with_weights_excluding(
 /// die übrigen Spalten rechnen gegen das Gesamtgewicht OHNE die ausgeschlossenen
 /// Leistungen. IDs, die nicht zu Leistungen dieser Klasse gehören, werden ignoriert.
 /// Gespeicherte Daten (grades, exams) werden dadurch nicht verändert.
+/// `term` (optional, „hj1“/„hj2“): Halbjahres-Filter — bei aktivierter Funktion
+/// (app_settings `term_feature_enabled = 1`) entfallen die Leistungsspalten des anderen
+/// Halbjahrs komplett aus `columns` und fließen nicht in `rows[].average`, `class_average`
+/// und `weight_percent` ein; Einzelnoten werden nach dem abgeleiteten Halbjahr ihres Datums
+/// gefiltert (zentral über `terms::term_of_date`). Bei deaktivierter Funktion oder `None`
+/// wird der Parameter ignoriert — Verhalten exakt wie ohne Halbjahres-Funktion.
 #[tauri::command]
 pub fn class_overview(
     state: State<'_, AppState>,
     class_id: i64,
     excluded_exam_ids: Option<Vec<i64>>,
+    term: Option<String>,
 ) -> Result<ClassOverview, String> {
     let conn = lock_conn(&state)?;
-    class_overview_impl_excluded(&conn, class_id, excluded_exam_ids.as_deref())
+    class_overview_impl_term(&conn, class_id, excluded_exam_ids.as_deref(), term.as_deref())
 }
 
+/// Nur in Tests direkt genutzt (der Command ruft die `_term`-Variante).
+#[cfg(test)]
 fn class_overview_impl_excluded(
     conn: &Connection,
     class_id: i64,
     excluded_exam_ids: Option<&[i64]>,
+) -> Result<ClassOverview, String> {
+    class_overview_impl_term(conn, class_id, excluded_exam_ids, None)
+}
+
+fn class_overview_impl_term(
+    conn: &Connection,
+    class_id: i64,
+    excluded_exam_ids: Option<&[i64]>,
+    term: Option<&str>,
 ) -> Result<ClassOverview, String> {
     if !class_exists(conn, class_id)? {
         return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
@@ -2409,7 +2513,7 @@ fn class_overview_impl_excluded(
 
     // Szenario-Modus: nur IDs, die tatsächlich Leistungen DIESER Klasse sind, wirken als
     // Ausschluss — fremde/unbekannte IDs werden deterministisch ignoriert.
-    let excluded: HashSet<i64> = match excluded_exam_ids {
+    let mut excluded: HashSet<i64> = match excluded_exam_ids {
         Some(ids) => ids
             .iter()
             .copied()
@@ -2418,11 +2522,30 @@ fn class_overview_impl_excluded(
         None => HashSet::new(),
     };
 
+    // Halbjahres-Filter (nur wenn die Funktion aktiv ist, sonst None): Leistungen des
+    // anderen Halbjahrs entfallen komplett aus den Spalten und werden wie Szenario-
+    // Ausschlüsse behandelt (Schnitte + Gesamtgewicht ohne sie). Ableitung zentral über
+    // term_of_date — keine Inline-Datum-Vergleiche.
+    let term_filter = terms::resolve_term_filter(conn, term)?;
+    let term_ref = term_filter
+        .as_ref()
+        .map(|(t, boundary)| (*t, boundary.as_str()));
+    let mut raw_columns = raw_columns;
+    if let Some((t, boundary)) = term_ref {
+        for col in &raw_columns {
+            if term_of_date(&col.2, boundary) != t {
+                excluded.insert(col.0);
+            }
+        }
+        raw_columns.retain(|(_, _, date, ..)| term_of_date(date, boundary) == t);
+    }
+
     // Prozentwirkung je Leistung: Gewichtung / Gesamtgewicht der Klasse
     // (alle Leistungen der Klasse + alle Einzelnoten der Klasse, inklusive dieser Spalte).
     // Im Szenario-Modus zählt das Gesamtgewicht OHNE die deaktivierten Leistungen
-    // (Einzelnoten-Gewichtungen zählen weiterhin).
-    let total = if excluded.is_empty() {
+    // (Einzelnoten-Gewichtungen zählen weiterhin); im Halbjahres-Filter zählen nur die
+    // Einzelnoten des aktiven Halbjahrs.
+    let total = if excluded.is_empty() && term_ref.is_none() {
         class_weight_total(conn, class_id)?
     } else {
         let exams_sum: f64 = raw_columns
@@ -2430,14 +2553,7 @@ fn class_overview_impl_excluded(
             .filter(|(id, ..)| !excluded.contains(id))
             .map(|(_, _, _, weighting, ..)| *weighting)
             .sum();
-        let grades_sum: f64 = conn
-            .query_row(
-                "SELECT COALESCE(SUM(weighting), 0.0) FROM grades
-                 WHERE class_id = ?1 AND exam_id IS NULL",
-                params![class_id],
-                |row| row.get(0),
-            )
-            .map_err(to_err)?;
+        let grades_sum = individual_grades_weight_sum(conn, class_id, term_ref)?;
         exams_sum + grades_sum
     };
     let columns = raw_columns
@@ -2537,6 +2653,12 @@ fn class_overview_impl_excluded(
     let mut individual_grades: HashMap<i64, Vec<IndividualGrade>> = HashMap::new();
     for row in individual_rows {
         let grade = row.map_err(to_err)?;
+        // Halbjahres-Filter: Einzelnoten des anderen Halbjahrs entfallen (term_of_date).
+        if let Some((t, boundary)) = term_ref
+            && term_of_date(&grade.date, boundary) != t
+        {
+            continue;
+        }
         individual_grades
             .entry(grade.student_id)
             .or_default()
@@ -2555,8 +2677,10 @@ fn class_overview_impl_excluded(
         let individual = individual_grades.remove(&student_id).unwrap_or_default();
         // Gewichteter Schnitt des Schülers im Backend: KA-Noten mit exams.weighting,
         // Einzelnoten mit grades.weighting — jede Note genau einmal; im Szenario-Modus
-        // ohne die deaktivierten Leistungen (Einzelnoten zählen weiterhin).
-        let pairs = student_notes_with_weights_excluding(conn, class_id, student_id, &excluded)?;
+        // ohne die deaktivierten Leistungen, im Halbjahres-Filter zusätzlich ohne die
+        // Einzelnoten des anderen Halbjahrs.
+        let pairs =
+            student_notes_with_weights_filtered(conn, class_id, student_id, &excluded, term_ref)?;
         for (value, weight) in &pairs {
             all_pairs.push((*value, *weight));
         }
@@ -3959,20 +4083,36 @@ pub struct StudentScoreOverview {
 /// Schüler müssen existieren und der Schüler muss zur Klasse gehören.
 /// Ab Migration 0010 fach-los: eine Klasse = ein Fach (classes.subject_id), die Seite
 /// liefert genau dieses eine Fach statt einer Fachliste.
+/// `term` (optional, „hj1“/„hj2“): Halbjahres-Filter wie in `class_overview` — bei
+/// aktivierter Funktion entfallen Leistungen/Einzelnoten des anderen Halbjahrs und fließen
+/// nicht in `average` und `weight_percent` ein; bei deaktivierter Funktion wird der
+/// Parameter ignoriert.
 #[tauri::command]
 pub fn student_score_overview(
     state: State<'_, AppState>,
     class_id: i64,
     student_id: i64,
+    term: Option<String>,
 ) -> Result<StudentScoreOverview, String> {
     let conn = lock_conn(&state)?;
-    student_score_overview_impl(&conn, class_id, student_id)
+    student_score_overview_impl_term(&conn, class_id, student_id, term.as_deref())
 }
 
+/// Nur in Tests direkt genutzt (der Command ruft die `_term`-Variante).
+#[cfg(test)]
 pub(crate) fn student_score_overview_impl(
     conn: &Connection,
     class_id: i64,
     student_id: i64,
+) -> Result<StudentScoreOverview, String> {
+    student_score_overview_impl_term(conn, class_id, student_id, None)
+}
+
+pub(crate) fn student_score_overview_impl_term(
+    conn: &Connection,
+    class_id: i64,
+    student_id: i64,
+    term: Option<&str>,
 ) -> Result<StudentScoreOverview, String> {
     if !class_exists(conn, class_id)? {
         return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
@@ -4039,8 +4179,24 @@ pub(crate) fn student_score_overview_impl(
     let exam_rows = stmt
         .query_map(params![class_id], map_exam)
         .map_err(to_err)?;
-    let exams: Vec<Exam> = exam_rows.collect::<Result<Vec<_>, _>>().map_err(to_err)?;
+    let mut exams: Vec<Exam> = exam_rows.collect::<Result<Vec<_>, _>>().map_err(to_err)?;
     drop(stmt);
+
+    // Halbjahres-Filter: Leistungen des anderen Halbjahrs entfallen (term_of_date);
+    // ihre IDs landen im Ausschluss-Set, damit ihre Noten nicht in Schnitt/Gewicht zählen.
+    let term_filter = terms::resolve_term_filter(conn, term)?;
+    let term_ref = term_filter
+        .as_ref()
+        .map(|(t, boundary)| (*t, boundary.as_str()));
+    let mut excluded_exams: HashSet<i64> = HashSet::new();
+    if let Some((t, boundary)) = term_ref {
+        for e in &exams {
+            if term_of_date(&e.date, boundary) != t {
+                excluded_exams.insert(e.id);
+            }
+        }
+        exams.retain(|e| term_of_date(&e.date, boundary) == t);
+    }
 
     // Noten des Schülers je Leistung als Lookup exam_id -> (value, note).
     let mut stmt = conn
@@ -4081,10 +4237,14 @@ pub(crate) fn student_score_overview_impl(
     let individual_rows = stmt
         .query_map(params![class_id, student_id], map_individual_grade)
         .map_err(to_err)?;
-    let individual_grades_raw: Vec<IndividualGrade> = individual_rows
+    let mut individual_grades_raw: Vec<IndividualGrade> = individual_rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(to_err)?;
     drop(stmt);
+    // Halbjahres-Filter: Einzelnoten des anderen Halbjahrs entfallen (term_of_date).
+    if let Some((t, boundary)) = term_ref {
+        individual_grades_raw.retain(|g| term_of_date(&g.date, boundary) == t);
+    }
 
     // Punktwerte des Schülers als Lookup task_id -> points (alle Aufgaben der Klasse).
     let mut stmt = conn
@@ -4108,8 +4268,10 @@ pub(crate) fn student_score_overview_impl(
     }
     drop(stmt);
 
-    // Gesamtgewicht der Noten des Schülers in der Klasse (Basis für die Prozentanteile).
-    let total_weight = student_class_weight_total(conn, class_id, student_id)?;
+    // Gesamtgewicht der Noten des Schülers in der Klasse (Basis für die Prozentanteile);
+    // im Halbjahres-Filter nur die Noten des aktiven Halbjahrs.
+    let total_weight =
+        student_class_weight_total_term(conn, class_id, student_id, &excluded_exams, term_ref)?;
 
     let mut score_exams: Vec<StudentScoreExam> = Vec::with_capacity(exams.len());
     for exam in exams {
@@ -4194,8 +4356,10 @@ pub(crate) fn student_score_overview_impl(
         .collect();
 
     // Voraussichtliche Endnote: bestehende Berechnung (gewichteter Mittelwert über alle
-    // Noten des Schülers in der Klasse), nichts Neues.
-    let pairs = student_notes_with_weights(conn, class_id, student_id)?;
+    // Noten des Schülers in der Klasse), nichts Neues — im Halbjahres-Filter ohne die
+    // Noten des anderen Halbjahrs.
+    let pairs =
+        student_notes_with_weights_filtered(conn, class_id, student_id, &excluded_exams, term_ref)?;
     let average = weighted_average(&pairs);
 
     Ok(StudentScoreOverview {
@@ -4309,18 +4473,33 @@ pub struct ClassScoreOverview {
 
 /// EIN read-only Aufruf für die Score-Seite einer Klasse. Validierung wie überall:
 /// die Klasse muss existieren (archivierte Klassen sind bewusst zugelassen).
+/// `term` (optional, „hj1“/„hj2“): Halbjahres-Filter wie in `class_overview` — bei
+/// aktivierter Funktion entfallen Spalten/Einzelnoten des anderen Halbjahrs und fließen
+/// nicht in die Endnoten und `weight_percent` ein; bei deaktivierter Funktion wird der
+/// Parameter ignoriert.
 #[tauri::command]
 pub fn class_score_overview(
     state: State<'_, AppState>,
     class_id: i64,
+    term: Option<String>,
 ) -> Result<ClassScoreOverview, String> {
     let conn = lock_conn(&state)?;
-    class_score_overview_impl(&conn, class_id)
+    class_score_overview_impl_term(&conn, class_id, term.as_deref())
 }
 
+/// Nur in Tests direkt genutzt (der Command ruft die `_term`-Variante).
+#[cfg(test)]
 pub(crate) fn class_score_overview_impl(
     conn: &Connection,
     class_id: i64,
+) -> Result<ClassScoreOverview, String> {
+    class_score_overview_impl_term(conn, class_id, None)
+}
+
+pub(crate) fn class_score_overview_impl_term(
+    conn: &Connection,
+    class_id: i64,
+    term: Option<&str>,
 ) -> Result<ClassScoreOverview, String> {
     if !class_exists(conn, class_id)? {
         return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
@@ -4391,8 +4570,25 @@ pub(crate) fn class_score_overview_impl(
     let exam_rows = stmt
         .query_map(params![class_id], map_exam)
         .map_err(to_err)?;
-    let exams: Vec<Exam> = exam_rows.collect::<Result<Vec<_>, _>>().map_err(to_err)?;
+    let mut exams: Vec<Exam> = exam_rows.collect::<Result<Vec<_>, _>>().map_err(to_err)?;
     drop(stmt);
+
+    // Halbjahres-Filter: Leistungen des anderen Halbjahrs entfallen aus den Spalten
+    // (und damit aus Matrix, Punktesummen und Gesamtgewicht) — term_of_date; ihre IDs
+    // landen im Ausschluss-Set, damit ihre Noten nicht in die Endnoten zählen.
+    let term_filter = terms::resolve_term_filter(conn, term)?;
+    let term_ref = term_filter
+        .as_ref()
+        .map(|(t, boundary)| (*t, boundary.as_str()));
+    let mut excluded_exams: HashSet<i64> = HashSet::new();
+    if let Some((t, boundary)) = term_ref {
+        for e in &exams {
+            if term_of_date(&e.date, boundary) != t {
+                excluded_exams.insert(e.id);
+            }
+        }
+        exams.retain(|e| term_of_date(&e.date, boundary) == t);
+    }
 
     // Noten der Klasse als Lookup (exam_id, student_id) -> (value, note).
     let mut stmt = conn
@@ -4534,7 +4730,14 @@ pub(crate) fn class_score_overview_impl(
     let mut individual_grades: Vec<ClassScoreIndividualGrade> = Vec::new();
     for row in individual_rows {
         let (grade, first_name, last_name) = row.map_err(to_err)?;
-        let total = student_class_weight_total(conn, class_id, grade.student_id)?;
+        // Halbjahres-Filter: Einzelnoten des anderen Halbjahrs entfallen (term_of_date).
+        if let Some((t, boundary)) = term_ref
+            && term_of_date(&grade.date, boundary) != t
+        {
+            continue;
+        }
+        let total =
+            student_class_weight_total_term(conn, class_id, grade.student_id, &excluded_exams, term_ref)?;
         individual_grades.push(ClassScoreIndividualGrade {
             weight_percent: weight_share(grade.weighting, total),
             grade,
@@ -4546,8 +4749,15 @@ pub(crate) fn class_score_overview_impl(
 
     // Spalten + Matrix (fach-los: eine Klasse = ein Fach, Migration 0010).
     // Prozentwirkung der Leistung: Gewichtung / Gesamtgewicht der Klasse (identisch zu
-    // den Spalten der Klassen-Übersicht class_overview).
-    let class_total = class_weight_total(conn, class_id)?;
+    // den Spalten der Klassen-Übersicht class_overview); im Halbjahres-Filter zählt das
+    // Gesamtgewicht nur die Leistungen des aktiven Halbjahrs + dessen Einzelnoten.
+    let class_total = match term_ref {
+        Some((t, boundary)) => {
+            let exams_sum: f64 = exams.iter().map(|e| e.weighting).sum();
+            exams_sum + individual_grades_weight_sum(conn, class_id, Some((t, boundary)))?
+        }
+        None => class_weight_total(conn, class_id)?,
+    };
     let mut columns: Vec<ClassScoreExamColumn> = Vec::with_capacity(exams.len());
     for exam in &exams {
         let tasks = tasks_by_exam.get(&exam.id).cloned().unwrap_or_default();
@@ -4596,7 +4806,8 @@ pub(crate) fn class_score_overview_impl(
     // (class_overview) bzw. die Schüler-Score-Seite — fach-los (eine Klasse = ein Fach).
     let mut students: Vec<ClassScoreStudent> = Vec::with_capacity(student_rows.len());
     for (student_id, first_name, last_name, comment) in student_rows {
-        let all_pairs = student_notes_with_weights(conn, class_id, student_id)?;
+        let all_pairs =
+            student_notes_with_weights_filtered(conn, class_id, student_id, &excluded_exams, term_ref)?;
         students.push(ClassScoreStudent {
             student_id,
             first_name,
@@ -6712,6 +6923,181 @@ mod tests {
         for col in &baseline.columns {
             assert!((col.weight_percent.unwrap() - 2.0 / 6.0).abs() < 1e-12);
         }
+    }
+
+    /// Hilfs-DB für die Halbjahres-Tests (Grenze 01-31): Klasse 1 '10a', Schüler 1 (Ada)
+    /// und 2 (Alan, ohne Noten). Leistungen: 1 (2024-01-10, HJ1), 2 (2024-04-10, HJ2),
+    /// Gewicht je 1. Noten von Ada: KA 1 = 1,0, KA 2 = 4,0, Einzelnoten 3 (2024-01-20, HJ1,
+    /// 2,0) und 4 (2024-05-01, HJ2, 5,0), Gewicht je 1.
+    fn seeded_terms_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute("INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-01-10', 'Klausur', 1.0), (2, 1, '2024-04-10', 'Test', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1.0, '2024-01-10'), (2, 1, 1, 2, 4.0, '2024-04-10')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (3, 1, 1, NULL, 2.0, '2024-01-20', 1.0, 'muendlich'),
+                    (4, 1, 1, NULL, 5.0, '2024-05-01', 1.0, 'heft')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn class_overview_term_filter_removes_other_term_columns_and_averages() {
+        let conn = seeded_terms_conn();
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+
+        // Ohne Filter: beide Spalten, Schnitt (1+4+2+5)/4 = 3,0, jede Spalte 1/4.
+        let all = class_overview_impl_term(&conn, 1, None, None).unwrap();
+        assert_eq!(all.columns.len(), 2);
+        let ada = all.rows.iter().find(|r| r.student_id == 1).unwrap();
+        assert!((ada.average.unwrap() - 3.0).abs() < 1e-12);
+        assert!((all.class_average.unwrap() - 3.0).abs() < 1e-12);
+        assert_eq!(ada.individual_grades.len(), 2);
+        for col in &all.columns {
+            assert!((col.weight_percent.unwrap() - 0.25).abs() < 1e-12);
+        }
+
+        // HJ1: nur Leistung 1 als Spalte, nur Einzelnote 3; Schnitt (1+2)/2 = 1,5;
+        // Prozentwirkung 1/(1+1) = 0,5.
+        let hj1 = class_overview_impl_term(&conn, 1, None, Some("hj1")).unwrap();
+        assert_eq!(hj1.columns.len(), 1);
+        assert_eq!(hj1.columns[0].exam_id, 1);
+        let ada = hj1.rows.iter().find(|r| r.student_id == 1).unwrap();
+        assert!((ada.average.unwrap() - 1.5).abs() < 1e-12);
+        assert!((hj1.class_average.unwrap() - 1.5).abs() < 1e-12);
+        assert_eq!(ada.individual_grades.len(), 1);
+        assert_eq!(ada.individual_grades[0].id, 3);
+        assert!((hj1.columns[0].weight_percent.unwrap() - 0.5).abs() < 1e-12);
+        // Schüler ohne Noten bleibt ohne Schnitt.
+        let alan = hj1.rows.iter().find(|r| r.student_id == 2).unwrap();
+        assert_eq!(alan.average, None);
+        assert!(alan.individual_grades.is_empty());
+
+        // HJ2: nur Leistung 2, nur Einzelnote 4; Schnitt (4+5)/2 = 4,5.
+        let hj2 = class_overview_impl_term(&conn, 1, None, Some("hj2")).unwrap();
+        assert_eq!(hj2.columns.len(), 1);
+        assert_eq!(hj2.columns[0].exam_id, 2);
+        let ada = hj2.rows.iter().find(|r| r.student_id == 1).unwrap();
+        assert!((ada.average.unwrap() - 4.5).abs() < 1e-12);
+        assert!((hj2.class_average.unwrap() - 4.5).abs() < 1e-12);
+        assert_eq!(ada.individual_grades.len(), 1);
+        assert_eq!(ada.individual_grades[0].id, 4);
+        assert!((hj2.columns[0].weight_percent.unwrap() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn class_overview_term_filter_is_noop_when_feature_disabled() {
+        let conn = seeded_terms_conn();
+        // Funktion deaktiviert (Default): term-Parameter wird ignoriert, kein Fehler.
+        let baseline = class_overview_impl_term(&conn, 1, None, None).unwrap();
+        let filtered = class_overview_impl_term(&conn, 1, None, Some("hj1")).unwrap();
+        assert_eq!(filtered.columns.len(), baseline.columns.len());
+        assert_eq!(filtered.class_average, baseline.class_average);
+        assert_eq!(
+            filtered.rows[0].average,
+            baseline.rows[0].average
+        );
+        assert_eq!(filtered.rows[0].individual_grades.len(), 2);
+        // Ungültiger term-String wird ebenfalls ignoriert (aktiv wie inaktiv).
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+        let invalid = class_overview_impl_term(&conn, 1, None, Some("hj3")).unwrap();
+        assert_eq!(invalid.columns.len(), 2);
+        assert!((invalid.rows[0].average.unwrap() - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn class_overview_term_filter_boundary_day_counts_as_hj1_and_combines_with_excluded() {
+        let conn = seeded_terms_conn();
+        // Grenze auf den Tag der Leistung 2 (2024-04-10): gleiches MM-TT zählt zu HJ1.
+        crate::terms::save_term_settings(&conn, true, "04-10").unwrap();
+        let hj1 = class_overview_impl_term(&conn, 1, None, Some("hj1")).unwrap();
+        // Beide Leistungen in HJ1, aber nur Einzelnote 3 (2024-01-20 <= 04-10):
+        // Schnitt (1+4+2)/3 = 7/3.
+        assert_eq!(hj1.columns.len(), 2);
+        assert!((hj1.rows[0].average.unwrap() - 7.0 / 3.0).abs() < 1e-12);
+        assert_eq!(hj1.rows[0].individual_grades.len(), 1);
+        // HJ2: keine Spalten, nur Einzelnote 4 -> Schnitt 5,0.
+        let hj2 = class_overview_impl_term(&conn, 1, None, Some("hj2")).unwrap();
+        assert_eq!(hj2.columns.len(), 0);
+        assert!((hj2.rows[0].average.unwrap() - 5.0).abs() < 1e-12);
+        assert_eq!(hj2.rows[0].individual_grades.len(), 1);
+
+        // Kombination mit Szenario-Ausschluss: HJ1 + Leistung 1 deaktiviert — Spalte 1
+        // bleibt (Szenario-Modus: Spalte sichtbar, weight_percent None), ihr Schnitt-Anteil
+        // entfällt; Einzelnote 3 bleibt: Schnitt = 2,0.
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+        let combo = class_overview_impl_term(&conn, 1, Some(&[1]), Some("hj1")).unwrap();
+        assert_eq!(combo.columns.len(), 1);
+        assert_eq!(combo.columns[0].exam_id, 1);
+        assert_eq!(combo.columns[0].weight_percent, None);
+        assert!((combo.rows[0].average.unwrap() - 2.0).abs() < 1e-12);
+        assert!((combo.class_average.unwrap() - 2.0).abs() < 1e-12);
+        assert_eq!(combo.rows[0].individual_grades.len(), 1);
+    }
+
+    #[test]
+    fn score_overviews_term_filter_columns_grades_and_averages() {
+        let conn = seeded_terms_conn();
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+
+        // Schüler-Score HJ1: nur Leistung 1 + Einzelnote 3, average 1,5, Gewichtsanteile 0,5.
+        let s = student_score_overview_impl_term(&conn, 1, 1, Some("hj1")).unwrap();
+        assert_eq!(s.exams.len(), 1);
+        assert_eq!(s.exams[0].exam_id, 1);
+        assert_eq!(s.individual_grades.len(), 1);
+        assert_eq!(s.individual_grades[0].grade.id, 3);
+        assert!((s.average.unwrap() - 1.5).abs() < 1e-12);
+        assert!((s.exams[0].weight_percent.unwrap() - 0.5).abs() < 1e-12);
+        assert!((s.individual_grades[0].weight_percent.unwrap() - 0.5).abs() < 1e-12);
+
+        // Klassen-Score HJ2: nur Spalte 2, Matrix-Zelle 4,0, Endnote 4,5, Einzelnote 4.
+        let c = class_score_overview_impl_term(&conn, 1, Some("hj2")).unwrap();
+        assert_eq!(c.columns.len(), 1);
+        assert_eq!(c.columns[0].exam_id, 2);
+        assert!((c.columns[0].weight_percent.unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(c.individual_grades.len(), 1);
+        assert_eq!(c.individual_grades[0].grade.id, 4);
+        assert!((c.individual_grades[0].weight_percent.unwrap() - 0.5).abs() < 1e-12);
+        let ada = c.students.iter().find(|s| s.student_id == 1).unwrap();
+        assert!((ada.overall_average.unwrap() - 4.5).abs() < 1e-12);
+        let alan = c.students.iter().find(|s| s.student_id == 2).unwrap();
+        assert_eq!(alan.overall_average, None);
+        let ada_row = &c.matrix[c.students.iter().position(|s| s.student_id == 1).unwrap()];
+        assert!((ada_row[0].as_ref().unwrap().value.unwrap() - 4.0).abs() < 1e-12);
+
+        // Deaktiviert: term-Parameter ist No-Op (identisch zu None).
+        crate::terms::save_term_settings(&conn, false, "01-31").unwrap();
+        let off = student_score_overview_impl_term(&conn, 1, 1, Some("hj2")).unwrap();
+        let none = student_score_overview_impl_term(&conn, 1, 1, None).unwrap();
+        assert_eq!(off.exams.len(), 2);
+        assert_eq!(off.average, none.average);
+        assert!((off.average.unwrap() - 3.0).abs() < 1e-12);
     }
 
     /// Hilfs-DB fürs Dashboard: Klassen 1 '10a' (Ada, Alan) und 2 '10b' (Grace),

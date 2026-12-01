@@ -2,6 +2,7 @@ pub mod commands;
 pub mod grading;
 pub mod migrations;
 pub mod state;
+pub mod terms;
 pub mod window_state;
 
 use std::sync::Mutex;
@@ -24,6 +25,7 @@ use commands::{
     update_subject, weight_percent,
 };
 use state::AppState;
+use terms::{get_term_settings, set_term_settings};
 
 const DB_FILE_NAME: &str = "classmate.db";
 
@@ -88,6 +90,8 @@ pub fn run() {
             reset_database,
             deletion_preview,
             delete_entity,
+            get_term_settings,
+            set_term_settings,
         ])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;

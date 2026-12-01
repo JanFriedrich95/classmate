@@ -10,6 +10,7 @@
     deleteIndividualGrade,
     deleteStudent,
     errorMessage,
+    getTermSettings,
     listGradingSchemes,
     listIndividualGrades,
     listStudents,
@@ -28,7 +29,10 @@
     type GradingScheme,
     type IndividualGrade,
     type Student,
+    type TermSettings,
   } from "$lib/ipc";
+  import { type TermFilter } from "$lib/terms.js";
+  import TermFilterChips from "$lib/components/term-filter-chips.svelte";
   import { classesState } from "$lib/classes-state.svelte.js";
   import {
     compareBestFirst,
@@ -364,6 +368,15 @@
   }
 
   function compareNames(a: ClassOverviewRow, b: ClassOverviewRow): number {
+  // ---------- Halbjahres-Filter (nur sichtbar, wenn die Funktion global aktiv ist) ----------
+  // term_feature_enabled wird einmalig beim Laden der Seite über getTermSettings ermittelt
+  // (nicht pro Tabellenaktion). Der Filter selbst ist sitzungslokal, Default „Alle“ (null);
+  // Umschalten lädt class_overview mit dem term-Parameter neu. Kombinierbar mit den
+  // Szenario-Toggles (excludedExamIds) und der Gewichtungsfunktion.
+  let termSettings = $state<TermSettings | null>(null);
+  let termFilter = $state<TermFilter | null>(null);
+  const termFeatureEnabled = $derived(termSettings?.enabled ?? false);
+
     return (
       a.last_name.localeCompare(b.last_name, "de", { sensitivity: "base" }) ||
       a.first_name.localeCompare(b.first_name, "de", { sensitivity: "base" })
@@ -456,16 +469,18 @@
   let loadedForClassId: number | null = null;
 
   // Start: Fächer und Notenschemata laden; der Klassenbestand liegt zentral in classesState
-  // (die Sidebar lädt ihn parallel). State wird erst nach dem ersten await geschrieben, daher
-  // läuft der Effekt nur einmal.
+  // (die Sidebar lädt ihn parallel). Die Halbjahres-Einstellungen (Sichtbarkeit der
+  // HJ-Chips) werden einmalig hier geladen. State wird erst nach dem ersten await
+  // geschrieben, daher läuft der Effekt nur einmal.
   $effect(() => {
     void (async () => {
       try {
-        const [loadedSchemes] = await Promise.all([
+        const results = await Promise.all([
           listGradingSchemes(),
           classesState.reload(),
         ]);
-        schemes = loadedSchemes;
+        schemes = results[0];
+        termSettings = results[2];
       } catch (e) {
         error = errorMessage(e);
       }
@@ -480,6 +495,7 @@
   async function reloadClassData(classId: number | null) {
     const seq = ++classDataSeq;
     if (classId === null) {
+          getTermSettings(),
       students = [];
       overview = null;
       loadedForClassId = null;
@@ -487,16 +503,17 @@
     }
     const classChanged = loadedForClassId !== classId;
     if (classChanged) {
-      // Klassenwechsel: Szenario-Ausschlüsse sind sitzungslokal je Klasse.
+      // Klassenwechsel: Szenario-Ausschlüsse und Halbjahr-Filter sind sitzungslokal je Klasse.
       excludedExamIds = [];
       loadedForClassId = classId;
     }
-    // Aktuelle Ausschluss-Liste an class_overview durchreichen (Szenario-Modus).
+    // Aktuelle Ausschluss-Liste an class_overview durchreichen (Szenario-Modus) und den
+    // Halbjahr-Filter (null = „Alle“; bei deaktivierter Funktion ignoriert das Backend ihn).
     const excluded = [...excludedExamIds];
     try {
       const [loadedStudents, loadedOverview] = await Promise.all([
         listStudents(classId),
-        classOverview(classId, excluded),
+        classOverview(classId, excluded, term),
       ]);
       if (seq !== classDataSeq) return;
       students = loadedStudents;
@@ -505,10 +522,12 @@
       error = null;
     } catch (e) {
       if (seq !== classDataSeq) return;
+      termFilter = null;
       error = errorMessage(e);
     }
   }
 
+    const term = termFilter;
   /** Baut die Raster-Eingabepuffer für direkte Leistungen (input_mode 'direct') aus den geladenen Werten. */
   function rebuildGradeDrafts() {
     const o = overview;
@@ -1516,6 +1535,14 @@
                           >
                             Schüler
                             {@render sortArrow("name")}
+              <!-- Halbjahr-Filter: nur sichtbar, wenn die Funktion in /config aktiviert ist.
+                   Umschalten lädt die Übersicht mit dem term-Parameter neu (Szenario-Toggles
+                   und Gewichtung bleiben davon unberührt und kombinierbar). -->
+              <TermFilterChips
+                enabled={termFeatureEnabled}
+                bind:term={termFilter}
+                onChange={() => void reloadClassData(selectedClassId)}
+              />
                           </button>
                           <button
                             type="button"
