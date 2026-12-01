@@ -18,12 +18,13 @@ const STORAGE_KEY = "classmate-settings";
 export const START_VIEWS = ["dashboard", "classes", "assessments", "config"] as const;
 export type StartView = (typeof START_VIEWS)[number];
 
-/** Route je Startansicht (Schlüssel = StartView). */
+/** Route je Startansicht (Schlüssel = StartView). „config" zeigt auf den ersten
+ *  Konfigurations-Untereintrag, da /config selbst per Redirect dorthin weiterleitet. */
 export const START_VIEW_ROUTES: Record<StartView, string> = {
   dashboard: "/dashboard",
   classes: "/classes",
   assessments: "/assessments",
-  config: "/config",
+  config: "/config/allgemein",
 };
 
 /** Feste Akzentfarben-Palette (CSS: data-accent auf <html>, siehe app.css). */
