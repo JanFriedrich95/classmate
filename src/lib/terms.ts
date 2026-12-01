@@ -1,6 +1,7 @@
 // Halbjahre (Modell B) — Frontend-Helfer: Filterwerte, Grenz-Optionen und Labels.
-// Die Ableitung selbst passiert ausschließlich im Backend (terms::term_of_date);
-// hier gibt es nur Anzeige/Parameter.
+// Die Ableitung selbst passiert ausschließlich im Backend (terms::term_of_date) —
+// innerhalb des Schuljahres (August bis Juli): HJ1 = August bis Grenze, HJ2 = danach
+// bis Juli (Default-Grenze „01-31“: November liegt im HJ1). Hier gibt es nur Anzeige/Parameter.
 //
 // Reine Funktionen OHNE Abhängigkeiten (wie points-units.ts), damit sie per
 // Node-Testrunner (node --test, pnpm test) ohne Bundler geprüft werden können.

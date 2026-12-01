@@ -56,10 +56,12 @@
   </div>
   <div class="flex flex-col gap-3 p-3">
     <p class="text-xs text-muted-foreground">
-      Leistungen mit Datum bis zur Grenze zählen zu Halbjahr 1, danach zu Halbjahr 2.
-      Die Grenze hat kein Jahr und gilt dauerhaft (z. B. „31. Januar“). Ist die Funktion
-      aktiviert, bieten die Klassen- und Score-Ansichten einen Halbjahr-Filter
-      („Alle | HJ1 | HJ2“); deaktiviert verhält sich die App wie bisher ohne Halbjahre.
+      Das Schuljahr läuft von August bis Juli: Leistungen mit Datum von August bis zur
+      Grenze zählen zu Halbjahr 1, danach (bis Juli) zu Halbjahr 2 — z. B. bei Grenze
+      „31. Januar“ ist der November im Halbjahr 1. Die Grenze hat kein Jahr und gilt
+      dauerhaft. Ist die Funktion aktiviert, bieten die Klassen- und Score-Ansichten einen
+      Halbjahr-Filter („Alle | HJ1 | HJ2“); deaktiviert verhält sich die App wie bisher
+      ohne Halbjahre.
     </p>
     <div class="flex items-center gap-2">
       <Switch id="term-feature-enabled" bind:checked={enabled} size="sm" />
@@ -69,7 +71,7 @@
     </div>
     <div class="flex flex-wrap items-center gap-2">
       <Label for="term-boundary" class="text-xs text-muted-foreground">
-        Grenze (Ende von Halbjahr 1)
+        Grenze (Ende von Halbjahr 1, z. B. „31. Januar“)
       </Label>
       <Select.Root
         type="single"

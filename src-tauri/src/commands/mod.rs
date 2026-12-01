@@ -7012,6 +7012,39 @@ mod tests {
     }
 
     #[test]
+    fn class_overview_term_filter_school_year_november_is_hj1() {
+        // Regression: Schuljahr läuft August–Juli — eine November-Leistung gehört mit
+        // Default-Grenze „01-31“ ins HJ1 (nicht ins HJ2 wie im Kalenderjahr).
+        let conn = seeded_terms_conn();
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (3, 1, '2024-11-10', 'Klausur', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (5, 1, 1, 3, 3.0, '2024-11-10')",
+            [],
+        )
+        .unwrap();
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+
+        // HJ1 enthält Januar- UND November-Leistung: Spalten 1 und 3,
+        // Schnitt (1,0 + 3,0 + Einzelnote 2,0)/3 = 2,0.
+        let hj1 = class_overview_impl_term(&conn, 1, None, Some("hj1")).unwrap();
+        let ids: Vec<i64> = hj1.columns.iter().map(|c| c.exam_id).collect();
+        assert_eq!(ids, [1, 3]);
+        assert!((hj1.rows[0].average.unwrap() - 2.0).abs() < 1e-12);
+
+        // HJ2 enthält nur die April-Leistung: Schnitt (4,0 + 5,0)/2 = 4,5.
+        let hj2 = class_overview_impl_term(&conn, 1, None, Some("hj2")).unwrap();
+        let ids: Vec<i64> = hj2.columns.iter().map(|c| c.exam_id).collect();
+        assert_eq!(ids, [2]);
+        assert!((hj2.rows[0].average.unwrap() - 4.5).abs() < 1e-12);
+    }
+
+    #[test]
     fn class_overview_term_filter_is_noop_when_feature_disabled() {
         let conn = seeded_terms_conn();
         // Funktion deaktiviert (Default): term-Parameter wird ignoriert, kein Fehler.

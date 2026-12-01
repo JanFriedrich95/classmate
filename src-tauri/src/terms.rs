@@ -2,9 +2,12 @@
 //!
 //! Design: Eine Klasse repräsentiert ein Schuljahr (Jahrgangswechsel via `promote_class`).
 //! Halbjahre werden NICHT als Feld an exams/grades gespeichert, sondern aus dem Datum über
-//! eine konfigurierbare Halbjahresgrenze abgeleitet: `Datum <= Grenze -> HJ1`, sonst `HJ2`.
-//! Die Grenze ist „MM-TT“ ohne Jahr und damit dauerhaft gültig (z. B. „01-31“ = 31. Januar).
-//! Es gibt keine Migration auf Datenbestände, kein neues Feld, keine Zuordnungs-UI.
+//! eine konfigurierbare Halbjahresgrenze abgeleitet — innerhalb des SCHULJAHRES, das von
+//! August bis Juli läuft (nicht Kalenderjahr!): `Datum <= Grenze -> HJ1`, sonst `HJ2`.
+//! Default-Grenze „01-31“ (31. Januar) heißt damit: HJ1 = 01.08.–31.01., HJ2 = 01.02.–31.07.
+//! (Ein November-Datum liegt also im HJ1.) Die Grenze ist „MM-TT“ ohne Jahr (Kalenderdatum)
+//! und damit dauerhaft gültig. Es gibt keine Migration auf Datenbestände, kein neues Feld,
+//! keine Zuordnungs-UI.
 //!
 //! Die beiden Einstellungen liegen als Keys in der bestehenden `app_settings`-Tabelle
 //! (Migration 0005, Key-Value — keine neue Tabelle, keine Schema-Migration):
@@ -103,16 +106,44 @@ pub fn is_valid_boundary(boundary: &str) -> bool {
     (1..=days_in_month).contains(&day)
 }
 
-/// Ordnet ein ISO-Datum („JJJJ-MM-TT“) einem Halbjahr zu — string-basiert vergleichbar:
-/// Das „MM-TT“ des Datums wird lexikografisch mit der Grenze „MM-TT“ verglichen;
-/// `Datum-MM-TT <= Grenze -> Hj1`, sonst `Hj2` (gleiches MM-TT zählt also zu HJ1).
+/// Wandelt ein Kalender-„MM-TT“ in einen innerhalb des Schuljahres (August–Juli)
+/// lexikografisch vergleichbaren Schlüssel „KK-TT“ um: August → 01, …, Dezember → 05,
+/// Januar → 06, …, Juli → 12. Dadurch sortiert „08-01“ (Schuljahresanfang) vor „01-31“
+/// (Mitte des Schuljahres) und „02-01“ (nach der Default-Grenze) danach.
+/// Liefert `None` bei ungültigem Format (keine zwei Ziffern, kein Bindestrich, Monat > 12).
+fn school_year_key(mm_tt: &str) -> Option<String> {
+    if mm_tt.len() != 5 || mm_tt.as_bytes()[2] != b'-' {
+        return None;
+    }
+    let digits = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+    let (mm, dd) = (&mm_tt[0..2], &mm_tt[3..5]);
+    if !digits(mm) || !digits(dd) {
+        return None;
+    }
+    let (Ok(month), Ok(_day)) = (mm.parse::<u32>(), dd.parse::<u32>()) else {
+        return None;
+    };
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let key_month = if month >= 8 { month - 7 } else { month + 5 };
+    Some(format!("{key_month:02}-{dd}"))
+}
+
+/// Ordnet ein ISO-Datum („JJJJ-MM-TT“) einem Halbjahr zu — string-basiert vergleichbar
+/// innerhalb des Schuljahres (August bis Juli, siehe `school_year_key`): Das „MM-TT“ des
+/// Datums und der Grenze werden in Schuljahres-Schlüssel umgerechnet und lexikografisch
+/// verglichen; `Datum <= Grenze -> Hj1`, sonst `Hj2` (gleiches MM-TT zählt also zu HJ1).
+/// Beispiel Default-Grenze „01-31“: HJ1 = 01.08.–31.01. (inkl. November/Dezember),
+/// HJ2 = 01.02.–31.07.
 ///
 /// Ungültige Eingaben werden deterministisch behandelt:
 /// - Ungültige Grenze (kein valides „MM-TT“, z. B. „02-30“ oder „kaputt“): Es wird die
 ///   Default-Grenze „01-31“ verwendet (so verhält sich die Funktion wie frisch installiert).
-/// - Ungültiges Datum (nicht das Format „JJJJ-MM-TT“ mit Bindestrichen an Position 4 und 7):
-///   Es zählt als HJ2 (wie ein Datum nach der Grenze). In der Praxis sind alle gespeicherten
-///   Daten über `valid_date` ISO-validiert, der Fall dient nur der Deterministik.
+/// - Ungültiges Datum (nicht das Format „JJJJ-MM-TT“ mit Bindestrichen an Position 4 und 7
+///   bzw. kein parsebares „MM-TT“): Es zählt als HJ2 (wie ein Datum nach der Grenze).
+///   In der Praxis sind alle gespeicherten Daten über `valid_date` ISO-validiert,
+///   der Fall dient nur der Deterministik.
 pub fn term_of_date(date: &str, boundary: &str) -> Term {
     let boundary = if is_valid_boundary(boundary) {
         boundary
@@ -120,13 +151,17 @@ pub fn term_of_date(date: &str, boundary: &str) -> Term {
         DEFAULT_TERM_BOUNDARY
     };
     let bytes = date.as_bytes();
-    let mm_tt = if date.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
-        &date[5..10]
-    } else {
+    if date.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         // Ungültiges Datum -> deterministisch HJ2 (nach der Grenze).
         return Term::Hj2;
-    };
-    if mm_tt <= boundary { Term::Hj1 } else { Term::Hj2 }
+    }
+    match (school_year_key(&date[5..10]), school_year_key(boundary)) {
+        (Some(d), Some(b)) => {
+            if d <= b { Term::Hj1 } else { Term::Hj2 }
+        }
+        // Ungültiges Datum (kein parsebares MM-TT) -> deterministisch HJ2.
+        _ => Term::Hj2,
+    }
 }
 
 /// Liest einen String-Key aus `app_settings`; `Ok(None)` wenn nicht gesetzt.
@@ -249,17 +284,34 @@ mod tests {
     }
 
     #[test]
-    fn term_of_date_boundary_01_31() {
+    fn term_of_date_boundary_01_31_school_year_august_to_july() {
         let b = "01-31";
-        // Vor der Grenze -> HJ1.
-        assert_eq!(term_of_date("2024-01-15", b), Term::Hj1);
+        // Schuljahr läuft August–Juli: HJ1 = 01.08.–31.01., HJ2 = 01.02.–31.07.
+        // August–Dezember gehören zum HJ1 (November/Dezember NICHT HJ2!):
+        assert_eq!(term_of_date("2024-08-01", b), Term::Hj1);
+        assert_eq!(term_of_date("2024-11-15", b), Term::Hj1);
+        assert_eq!(term_of_date("2024-12-31", b), Term::Hj1);
+        // Januar bis zur Grenze -> HJ1; grenzgenau (gleiches MM-TT) zählt zu HJ1.
         assert_eq!(term_of_date("2024-01-01", b), Term::Hj1);
-        // Grenzgenau (gleiches MM-TT) zählt zu HJ1.
+        assert_eq!(term_of_date("2024-01-15", b), Term::Hj1);
         assert_eq!(term_of_date("2024-01-31", b), Term::Hj1);
         assert_eq!(term_of_date("2025-01-31", b), Term::Hj1);
-        // Nach der Grenze -> HJ2.
+        // Februar–Juli -> HJ2.
         assert_eq!(term_of_date("2024-02-01", b), Term::Hj2);
-        assert_eq!(term_of_date("2024-12-31", b), Term::Hj2);
+        assert_eq!(term_of_date("2024-06-30", b), Term::Hj2);
+        assert_eq!(term_of_date("2024-07-31", b), Term::Hj2);
+    }
+
+    #[test]
+    fn term_of_date_boundary_in_august_wraps_school_year() {
+        // Grenze „31-08“: HJ1 = nur August; Januar–Juli liegen danach (HJ2).
+        let b = "08-31";
+        assert_eq!(term_of_date("2024-08-01", b), Term::Hj1);
+        assert_eq!(term_of_date("2024-08-31", b), Term::Hj1); // grenzgenau -> HJ1
+        assert_eq!(term_of_date("2024-09-01", b), Term::Hj2);
+        assert_eq!(term_of_date("2024-12-24", b), Term::Hj2);
+        assert_eq!(term_of_date("2025-01-10", b), Term::Hj2);
+        assert_eq!(term_of_date("2025-07-31", b), Term::Hj2);
     }
 
     #[test]
@@ -276,9 +328,10 @@ mod tests {
 
     #[test]
     fn term_of_date_invalid_inputs_are_deterministic() {
-        // Ungültige Grenze -> Default „01-31“.
+        // Ungültige Grenze -> Default „01-31“ (Schuljahr: HJ1 = Aug–Jan).
         assert_eq!(term_of_date("2024-01-31", "02-30"), Term::Hj1);
         assert_eq!(term_of_date("2024-02-01", "02-30"), Term::Hj2);
+        assert_eq!(term_of_date("2024-11-20", "kaputt"), Term::Hj1); // November -> HJ1
         assert_eq!(term_of_date("2024-06-15", "kaputt"), Term::Hj2);
         assert_eq!(term_of_date("2024-01-15", ""), Term::Hj1);
         // Ungültiges Datum (kein ISO-Format) -> deterministisch HJ2.
@@ -286,6 +339,7 @@ mod tests {
         assert_eq!(term_of_date("2024-1-5", "01-31"), Term::Hj2);
         assert_eq!(term_of_date("", "01-31"), Term::Hj2);
         assert_eq!(term_of_date("2024-01-31T10:00", "01-31"), Term::Hj2);
+        assert_eq!(term_of_date("2024-ab-cd", "01-31"), Term::Hj2); // kein parsebares MM-TT
     }
 
     #[test]

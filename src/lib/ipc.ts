@@ -452,8 +452,9 @@ export function setTermSettings(enabled: boolean, boundary: string): Promise<Ter
  * `term` („hj1“/„hj2“, optional): Halbjahres-Filter — bei aktivierter Funktion
  * (term_feature_enabled = 1) entfallen die Leistungsspalten des anderen Halbjahrs aus
  * columns und aus allen Schnitt-Berechnungen (rows[].average, class_average,
- * weight_percent); Einzelnoten werden nach abgeleitetem Halbjahr ihres Datums gefiltert.
- * Bei deaktivierter Funktion oder `null` wird der Parameter ignoriert.
+ * weight_percent); Einzelnoten werden nach abgeleitetem Halbjahr ihres Datums gefiltert
+ * (zentral über `terms::term_of_date`, Schuljahr August–Juli: HJ1 = August bis Grenze,
+ * HJ2 = danach bis Juli). Bei deaktivierter Funktion oder `null` wird der Parameter ignoriert.
  */
 export function classOverview(
   classId: number,
