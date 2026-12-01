@@ -73,7 +73,7 @@
   import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
-  import SigmaIcon from "@lucide/svelte/icons/sigma";
+  import DiameterIcon from "@lucide/svelte/icons/diameter";
   import ListXIcon from "@lucide/svelte/icons/list-x";
   import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
   import UsersIcon from "@lucide/svelte/icons/users";
@@ -1525,7 +1525,7 @@
                             aria-label="Nach Schnitt sortieren"
                             title="Nach Schnitt sortieren (Klick: beste zuerst → schlechteste zuerst → Standard)"
                           >
-                            <SigmaIcon class="size-3.5" aria-hidden="true" />
+                            <DiameterIcon class="size-3.5" aria-hidden="true" />
                             {@render sortArrow("average")}
                           </button>
                           <button
@@ -1643,7 +1643,7 @@
                           aria-pressed={activeSort.key === "average"}
                           title="Schnitt (KA + Einzelnoten) — gewichteter Schnitt über alle Noten des Schülers; klicken zum Sortieren"
                         >
-                          <SigmaIcon class="size-4" aria-hidden="true" />
+                          <DiameterIcon class="size-4" aria-hidden="true" />
                           {@render sortArrow("average")}
                         </button>
                       </TableHead>
