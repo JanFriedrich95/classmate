@@ -10,6 +10,7 @@
   import { scoreColorClass } from "$lib/score-color.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { formatWeighting, formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { formatDateDe as formatDate } from "$lib/date-format.js";
   import { cn } from "$lib/utils.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
@@ -78,12 +79,6 @@
     const mm = String(now.getMonth() + 1).padStart(2, "0");
     return `${dd}.${mm}.${now.getFullYear()}`;
   })();
-
-  /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
-  function formatDate(iso: string): string {
-    const [year, month, day] = iso.split("-");
-    return `${day}.${month}.${year}`;
-  }
 
   /** Wert gemäß dem Notenschema der Klasse formatieren; „–“ wenn keine vorliegt. */
   function formatGrade(value: number | null): string {

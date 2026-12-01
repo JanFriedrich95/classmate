@@ -10,6 +10,7 @@
     type GradingScheme,
   } from "$lib/ipc";
   import { formatSchemeValue } from "$lib/grading-model.js";
+  import { formatDateDe as formatDate } from "$lib/date-format.js";
   import { classesState } from "$lib/classes-state.svelte.js";
   import { effectiveClassColor } from "$lib/class-colors";
   import { cn } from "$lib/utils.js";
@@ -78,12 +79,6 @@
     const month = String(now.getMonth() + 1).padStart(2, "0");
     const day = String(now.getDate()).padStart(2, "0");
     return `${now.getFullYear()}-${month}-${day}`;
-  }
-
-  /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
-  function formatDate(iso: string): string {
-    const [year, month, day] = iso.split("-");
-    return `${day}.${month}.${year}`;
   }
 
   /** Ganze Tage zwischen ISO-Datum und heute (positiv = Zukunft). */

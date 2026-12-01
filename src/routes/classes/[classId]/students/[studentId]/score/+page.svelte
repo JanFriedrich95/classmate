@@ -11,6 +11,7 @@
   import { scoreColorClass } from "$lib/score-color.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { formatDateDe as formatDate } from "$lib/date-format.js";
   import { cn } from "$lib/utils.js";
   import * as Card from "$lib/components/ui/card/index.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
@@ -73,12 +74,6 @@
 
   /** Mindestens eine Note erfasst? (steuert den Leer-Hinweis für den ganzen Schüler) */
   const hasAnyGrades = $derived(data?.average !== null);
-
-  /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
-  function formatDate(iso: string): string {
-    const [year, month, day] = iso.split("-");
-    return `${day}.${month}.${year}`;
-  }
 
   /** Wert gemäß dem Notenschema der Klasse formatieren (Noten: 1 Nachkommastelle, Punkte: bis 2); „–“ wenn keine vorliegt. */
   function formatGrade(value: number | null): string {

@@ -41,6 +41,7 @@
   import { scoreColorClass } from "$lib/score-color.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { formatWeighting, formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { formatDateDe as formatDate, formatDateShortDe } from "$lib/date-format.js";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { cn } from "$lib/utils.js";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -196,12 +197,6 @@
     const month = String(now.getMonth() + 1).padStart(2, "0");
     const day = String(now.getDate()).padStart(2, "0");
     return `${year}-${month}-${day}`;
-  }
-
-  /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
-  function formatDate(iso: string): string {
-    const [year, month, day] = iso.split("-");
-    return `${day}.${month}.${year}`;
   }
 
   /**
@@ -984,6 +979,27 @@
   }
 
   /**
+   * Vollmetadaten eines Leistungs-Spaltenkopfs als Tooltip-Text (title-Attribut am th):
+   * Fach, Art, vollständiger Titel, vollständiges Datum, Gewichtung mit Prozentanteil
+   * und Erfassungsmodus. Der Kopf selbst zeigt nur die kompakte Kurzform.
+   */
+  function columnHeaderTitle(col: ClassOverviewColumn): string {
+    const title = col.title ? ` — ${col.title}` : "";
+    const mode =
+      col.input_mode === "direct"
+        ? "Erfassung: Note direkt im Raster"
+        : col.max_points !== null
+          ? `Erfassung: Punkte (max. ${formatNumDe(col.max_points)})`
+          : "Erfassung: Punkte";
+    return [
+      `${col.subject_name} · ${col.kind}${title}`,
+      formatDate(col.date),
+      `Gewichtung ${formatWeightingWithPercent(col.weighting, col.weight_percent)}`,
+      mode,
+    ].join(" · ");
+  }
+
+  /**
    * Farbklasse für einen Notenwert/Schnitt gemäß dem Schema der Klasse (grün = gut bis rot =
    * schlecht). null = keine Färbung (fehlende Note oder Toggle in den Einstellungen aus).
    */
@@ -1387,11 +1403,14 @@
             {/if}
 
               <div class="rounded-md border [&>[data-slot=table-container]]:max-h-[65vh] [&>[data-slot=table-container]]:overflow-y-auto">
-                <Table>
+                <!-- table-fixed: Spaltenbreiten kommen ausschließlich aus der Kopfzeile (w-56/w-24/w-16),
+                     nie aus Zell- oder Kopftext — lange Leistungstitel treiben keine Spalte breit. -->
+                <Table class="table-fixed">
                   <TableHeader>
                     <TableRow class="hover:bg-transparent">
+                      <!-- Namensspalte: sticky left UND top (Ecke z-30), opaque bg, rechter Trenn-Border. -->
                       <TableHead
-                        class="sticky top-0 z-10 h-auto w-56 bg-muted/50 px-3 py-1.5 font-medium"
+                        class="sticky left-0 top-0 z-30 h-auto w-56 border-r bg-muted px-3 py-1.5 font-medium"
                         aria-sort={activeSort.key === "name"
                           ? activeSort.dir === "asc"
                             ? "ascending"
@@ -1415,71 +1434,78 @@
                       </TableHead>
                       {#each overview.columns as col (col.exam_id)}
                         {@const excluded = excludedSet.has(col.exam_id)}
+                        <!-- Kompakter Zweizeilen-Kopf (feste Breite w-24, bemessen am Zellinhalt):
+                             Zeile 1 = Art + optionaler Titel (Ellipse bei Überlänge),
+                             Zeile 2 = Kurzdatum TT.MM. + Gewichtung als schlichte Zahl (× 1 / × 2,5),
+                             kein Fach/Prozent/Volltitel. Vollmetadaten im title-Tooltip des th.
+                             Icon-Aktionen (Gewichtung, Szenario-Toggle) rechts gestapelt und
+                             treiben die Breite nicht. -->
                         <TableHead
                           class={cn(
-                            "sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium whitespace-nowrap",
+                            "sticky top-0 z-20 h-auto w-24 bg-muted px-1 py-1 text-center font-medium",
                             excluded && "text-muted-foreground",
                           )}
+                          title={columnHeaderTitle(col)}
                         >
-                          <span class={cn(excluded && "line-through")}>
-                            {col.subject_name} · {col.kind} · {col.date}
-                          </span>
-                          ·
-                          <Popover.Root
-                            open={weightOpen[col.exam_id] ?? false}
-                            onOpenChange={(open) => {
-                              weightOpen[col.exam_id] = open;
-                              if (open) openWeightPopover(col);
-                            }}
-                          >
-                            <Popover.Trigger
-                              class={cn(
-                                "tabular-nums underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-                                excluded && "line-through",
-                              )}
-                              title="Gewichtung inline anpassen"
-                              aria-label={`Gewichtung von ${col.subject_name} ${col.kind} (${col.date}) anpassen`}
-                            >
-                              {excluded
-                                ? formatWeighting(col.weighting)
-                                : formatWeightingWithPercent(col.weighting, col.weight_percent)}
-                            </Popover.Trigger>
-                            <Popover.Content side="bottom" align="center" class="w-72 p-3">
-                              {@render weightPopoverContent(col)}
-                            </Popover.Content>
-                          </Popover.Root>
-                          <WeightingInfo />
-                          {#if col.input_mode === "direct"}
-                            <span
-                              class="ml-1 rounded-sm border px-1 text-[10px] font-normal text-muted-foreground"
-                              title="Einfache Leistung: Note wird direkt in dieser Spalte erfasst"
-                            >
-                              direkt
-                            </span>
-                          {/if}
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            class="ml-0.5 size-6"
-                            aria-pressed={excluded}
-                            aria-label={excluded
-                              ? `${col.kind} (${col.date}) wieder aktivieren`
-                              : `${col.kind} (${col.date}) deaktivieren (Szenario)`}
-                            title={excluded
-                              ? "Leistung wieder in die Schnitte einbeziehen"
-                              : "Leistung aus den Schnitten ausblenden (Szenario — gespeicherte Noten bleiben unverändert)"}
-                            onclick={() => void toggleExamExcluded(col.exam_id)}
-                          >
-                            {#if excluded}
-                              <EyeOffIcon class="size-3.5" />
-                            {:else}
-                              <EyeIcon class="size-3.5" />
-                            {/if}
-                          </Button>
+                          <div class="flex items-center justify-center gap-0.5">
+                            <div class="min-w-0 flex-1">
+                              <p class={cn("truncate text-xs leading-tight", excluded && "line-through")}>
+                                {col.kind}{col.title ? ` · ${col.title}` : ""}
+                              </p>
+                              <p class="mt-0.5 flex items-center justify-center gap-1 text-[10px] leading-tight text-muted-foreground tabular-nums">
+                                <span>{formatDateShortDe(col.date)}</span>
+                                <Popover.Root
+                                  open={weightOpen[col.exam_id] ?? false}
+                                  onOpenChange={(open) => {
+                                    weightOpen[col.exam_id] = open;
+                                    if (open) openWeightPopover(col);
+                                  }}
+                                >
+                                  <Popover.Trigger
+                                    class={cn(
+                                      "underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                      excluded && "line-through",
+                                    )}
+                                    title="Gewichtung inline anpassen"
+                                    aria-label={`Gewichtung von ${col.subject_name} ${col.kind} (${col.date}) anpassen`}
+                                  >
+                                    × {formatWeighting(col.weighting)}
+                                  </Popover.Trigger>
+                                  <Popover.Content side="bottom" align="center" class="w-72 p-3">
+                                    {@render weightPopoverContent(col)}
+                                  </Popover.Content>
+                                </Popover.Root>
+                              </p>
+                            </div>
+                            <div class="flex shrink-0 flex-col items-center gap-0.5">
+                              <WeightingInfo />
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                class="size-6"
+                                aria-pressed={excluded}
+                                aria-label={excluded
+                                  ? `${col.kind} (${col.date}) wieder aktivieren`
+                                  : `${col.kind} (${col.date}) deaktivieren (Szenario)`}
+                                title={excluded
+                                  ? "Leistung wieder in die Schnitte einbeziehen"
+                                  : "Leistung aus den Schnitten ausblenden (Szenario — gespeicherte Noten bleiben unverändert)"}
+                                onclick={() => void toggleExamExcluded(col.exam_id)}
+                              >
+                                {#if excluded}
+                                  <EyeOffIcon class="size-3.5" />
+                                {:else}
+                                  <EyeIcon class="size-3.5" />
+                                {/if}
+                              </Button>
+                            </div>
+                          </div>
                         </TableHead>
                       {/each}
+                      <!-- Schnitt-Spalte: sticky right (Offset = Breite der Fehlend-Spalte w-16),
+                           linker Trenn-Border, opaque bg — bleibt beim horizontalen Scrollen sichtbar. -->
                       <TableHead
-                        class="sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium"
+                        class="sticky top-0 right-16 z-20 h-auto w-24 border-l bg-muted px-2 py-1.5 text-center font-medium whitespace-normal"
                         aria-sort={activeSort.key === "average"
                           ? activeSort.dir === "asc"
                             ? "ascending"
@@ -1502,8 +1528,9 @@
                           {/if}
                         </button>
                       </TableHead>
+                      <!-- Fehlend-Spalte: äußerste rechte Spalte, sticky right-0. -->
                       <TableHead
-                        class="sticky top-0 z-10 h-auto bg-muted/50 px-3 py-1.5 text-center font-medium"
+                        class="sticky top-0 right-0 z-20 h-auto w-16 bg-muted px-2 py-1.5 text-center font-medium whitespace-normal"
                         aria-sort={activeSort.key === "missing"
                           ? activeSort.dir === "asc"
                             ? "ascending"
@@ -1530,7 +1557,8 @@
                   <TableBody>
                     {#each visibleRows as row (row.student_id)}
                       <TableRow class="group hover:bg-muted">
-                        <TableCell class="w-56 max-w-56 px-3 py-1.5">
+                        <!-- Namensspalte in der Zeile: sticky left, opaque bg inkl. Hover-Farbe. -->
+                        <TableCell class="sticky left-0 z-10 w-56 max-w-56 border-r bg-background px-3 py-1.5 group-hover:bg-muted">
                           {#if editingStudentId === row.student_id}
                             <!-- Inline-Umbenennen direkt in der Zeile (aus dem Drei-Punkte-Menü gestartet). -->
                             <div class="flex flex-col gap-1">
@@ -1685,7 +1713,7 @@
                                   bind:value={gradeDrafts[key]}
                                   onblur={() => void handleGradeBlur(row, i, col)}
                                   class={cn(
-                                    "h-7 w-16 px-1 text-center tabular-nums",
+                                    "h-7 w-14 px-1 text-center tabular-nums",
                                     value === null && "text-muted-foreground",
                                     gradeColorClass(value),
                                     excluded && "line-through",
@@ -1774,14 +1802,14 @@
                         {/each}
                         <TableCell
                           class={cn(
-                            "px-3 py-1.5 text-center tabular-nums",
+                            "sticky right-16 z-10 border-l bg-background px-3 py-1.5 text-center tabular-nums group-hover:bg-muted",
                             row.average === null && "text-muted-foreground",
                             gradeColorClass(row.average),
                           )}
                         >
                           {formatGrade(row.average)}
                         </TableCell>
-                        <TableCell class="px-3 py-1.5 text-center tabular-nums">
+                        <TableCell class="sticky right-0 z-10 bg-background px-3 py-1.5 text-center tabular-nums group-hover:bg-muted">
                           {row.missing}
                         </TableCell>
                       </TableRow>

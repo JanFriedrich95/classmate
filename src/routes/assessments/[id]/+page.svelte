@@ -24,6 +24,7 @@
     type Subject,
   } from "$lib/ipc";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { formatDateDe as formatDate } from "$lib/date-format.js";
   import {
     effectiveThresholds,
     formatNumDe,
@@ -248,12 +249,6 @@
   /** Durchschnitt mit zwei Nachkommastellen (deutsches Komma). */
   function formatAvg(n: number): string {
     return (Math.round(n * 100) / 100).toFixed(2).replace(".", ",");
-  }
-
-  /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
-  function formatDate(iso: string): string {
-    const [year, month, day] = iso.split("-");
-    return `${day}.${month}.${year}`;
   }
 
   /**

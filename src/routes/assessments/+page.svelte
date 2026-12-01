@@ -18,6 +18,7 @@
   } from "$lib/ipc";
   import { formatNumDe, schemeGradeBoundaries } from "$lib/grading-model.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
+  import { formatDateDe as formatDate } from "$lib/date-format.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
@@ -301,12 +302,6 @@
       event.preventDefault();
       openDetail(assessment);
     }
-  }
-
-  /** ISO-Datum (JJJJ-MM-TT) als TT.MM.JJJJ. */
-  function formatDate(iso: string): string {
-    const [year, month, day] = iso.split("-");
-    return `${day}.${month}.${year}`;
   }
 
   /**
