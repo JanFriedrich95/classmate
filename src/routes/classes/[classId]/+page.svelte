@@ -39,7 +39,7 @@
     schemeValueError,
   } from "$lib/grading-model.js";
   import { scoreColorClass } from "$lib/score-color.js";
-  import { appSettings } from "$lib/app-settings.svelte.js";
+  import { appSettings, DEFAULT_NAME_COL_WIDTH } from "$lib/app-settings.svelte.js";
   import { formatWeighting, formatWeightingWithPercent } from "$lib/weighting-model.js";
   import { formatDateDe as formatDate, formatDateShortDe } from "$lib/date-format.js";
   import { examKindIcon } from "$lib/exam-kinds.js";
@@ -306,14 +306,11 @@
     "bg-[color-mix(in_srgb,var(--color-amber-500)_10%,var(--color-background))] group-hover:bg-[color-mix(in_srgb,var(--color-amber-500)_20%,var(--color-background))]";
 
   // ---------- Namensspalte per Drag in der Breite anpassbar ----------
-  // Feste Breite (persistiert in appSettings, null = automatisch inhaltsangepasst). Als Inline-Style
-  // auf Kopf und Zellen gesetzt — in Auto-Layout sperrt width+min-width+max-width die Spalte exakt
-  // auf diesen Wert, zu lange Namen werden per Ellipse abgeschnitten (truncate + Tooltip an der Zelle).
-  const nameColStyle = $derived(
-    appSettings.nameColumnWidth === null
-      ? null
-      : `width:${appSettings.nameColumnWidth}px;min-width:${appSettings.nameColumnWidth}px;max-width:${appSettings.nameColumnWidth}px`,
-  );
+  // Feste Breite (persistiert in appSettings, Default 224 px) als Breite der <col> im Colgroup —
+  // im table-fixed-Layout ist die Spaltenbreite damit autoritativ; zu lange Namen werden per
+  // Ellipse abgeschnitten (truncate + Tooltip an der Zelle). Doppelklick am Griff setzt den Default.
+  // Die Tabellen-min-width hält jede Leistungs-/Schnitt-Spalte bei mindestens 96 px (kein Quetschen).
+  const tableMinWidth = $derived(appSettings.nameColumnWidth + (overview?.columns.length ?? 0) * 96 + 96);
 
   let nameColDragStartX = 0;
   let nameColDragBaseWidth = 0;
@@ -323,9 +320,7 @@
     if (event.button !== 0) return;
     event.preventDefault();
     nameColDragStartX = event.clientX;
-    // Basis: persistierte Breite, sonst die aktuell gerenderte (automatische) Breite des Kopfs.
-    const th = (event.currentTarget as HTMLElement).closest("th");
-    nameColDragBaseWidth = appSettings.nameColumnWidth ?? th?.getBoundingClientRect().width ?? 224;
+    nameColDragBaseWidth = appSettings.nameColumnWidth;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     window.addEventListener("pointermove", onNameColResizeMove);
@@ -1273,6 +1268,18 @@
             {selectedScheme.name}
           </span>
         {/if}
+        <!-- Toggle „Volle Breite“: wechselt diese Seite zwischen maximaler Breite (kein Container-Cap,
+             persistiert in appSettings) und dem bisherigen max-w-6xl-Container-Layout. -->
+        <div class="flex items-center gap-1.5">
+          <Switch
+            id="class-full-width"
+            size="sm"
+            bind:checked={appSettings.classPageFullWidth}
+          />
+          <Label for="class-full-width" class="text-xs font-normal text-muted-foreground">
+            Volle Breite
+          </Label>
+        </div>
         <Button
           variant="ghost"
           size="sm"
@@ -1467,23 +1474,29 @@
             {/if}
 
               <div class="rounded-md border [&>[data-slot=table-container]]:max-h-[65vh] [&>[data-slot=table-container]]:overflow-y-auto">
-                <!-- Auto-Layout mit w-full (Basis der Table-Komponente): Die Tabelle füllt immer die
-                     volle Container-Breite; der Überschuss verteilt sich auf die Leistungsspalten (sie
-                     dürfen mitwachsen, Notenzellen bleiben zentriert). min-w-24 je Leistungs-/Schnitt-
-                     Spalte und max-w-72 für die Namensspalte begrenzen das Wachstum — reicht der Platz
-                     nicht, scrollt der Container horizontal (sticky left: Name, sticky right: Schnitt),
-                     ohne die Notenzellen zu quetschen. Reines CSS, reagiert ohne Neuladen auf Resize. -->
-                <Table>
+                <!-- table-fixed + colgroup: Spaltenbreiten kommen autoritativ aus den <col>-Elementen.
+                     w-full (Basis der Table-Komponente) füllt die Container-Breite; der Überschuss
+                     verteilt sich gleichmäßig auf die Leistungs-<col>s (auto), Notenzellen bleiben
+                     zentriert. Die reaktive min-width (Name + n×96 + Schnitt) sorgt dafür, dass bei
+                     Platzmangel der Container horizontal scrollt (sticky left: Name, sticky right:
+                     Schnitt) statt die Zellen zu quetschen. Reines CSS, reagiert ohne Neuladen auf Resize. -->
+                <Table class="table-fixed" style={`min-width:${tableMinWidth}px`}>
+                  <colgroup>
+                    <col style={`width:${appSettings.nameColumnWidth}px`} />
+                    {#each overview.columns as _col (_col.exam_id)}
+                      <col />
+                    {/each}
+                    <col style="width:6rem" />
+                  </colgroup>
                   <TableHeader>
                     <TableRow class="hover:bg-transparent">
                       <!-- Namensspalte: sticky left UND top (Ecke z-30), opaque bg, rechter Trenn-Border.
-                           Breite inhaltsangepasst (längster sichtbarer Name + Zeilen-Aktionen, max-w-72 mit
-                           Ellipse/Tooltip bei sehr langen Namen). Sortier-Umschalter für alle drei
-                           Kriterien (Name, Schnitt, Fehlend) am Namenskopf — die Fehlend-Stufe läuft hier
-                           mit, ohne eigene Spalte. -->
+                           Breite autoritativ über die <col> (Drag-Resize, persistiert); zu lange Namen
+                           per Ellipse + Tooltip. Sortier-Umschalter für alle drei Kriterien (Name,
+                           Schnitt, Fehlend) am Namenskopf — die Fehlend-Stufe läuft hier mit, ohne
+                           eigene Spalte. -->
                       <TableHead
-                        class="sticky left-0 top-0 z-30 h-auto max-w-72 overflow-hidden border-r bg-muted px-3 py-1.5 font-medium"
-                        style={nameColStyle ?? undefined}
+                        class="sticky left-0 top-0 z-30 h-auto overflow-hidden border-r bg-muted px-3 py-1.5 font-medium"
                         aria-sort={activeSort.key === "name"
                           ? activeSort.dir === "asc"
                             ? "ascending"
@@ -1538,22 +1551,23 @@
                           role="separator"
                           aria-orientation="vertical"
                           aria-label="Breite der Namensspalte anpassen"
-                          title="Ziehen zum Anpassen der Spaltenbreite — Doppelklick: automatisch (inhaltsangepasst)"
+                          title={`Ziehen zum Anpassen der Spaltenbreite — Doppelklick: Standardbreite (${DEFAULT_NAME_COL_WIDTH} px)`}
                           onpointerdown={startNameColResize}
-                          ondblclick={() => (appSettings.nameColumnWidth = null)}
+                          ondblclick={() => (appSettings.nameColumnWidth = DEFAULT_NAME_COL_WIDTH)}
                         ></div>
                       </TableHead>
                       {#each overview.columns as col (col.exam_id)}
                         {@const excluded = excludedSet.has(col.exam_id)}
                         {@const KindIcon = examKindIcon(col.kind)}
-                        <!-- Kompakter Dreizeilen-Kopf: Zeile 1 = Art als Icon (zentrale Map in
+                        <!-- Kompakter Dreizeilen-Kopf (Breite über die auto-<col>, sie teilt den
+                             Überschuss gleichmäßig): Zeile 1 = Art als Icon (zentrale Map in
                              exam-kinds.ts) + Gewichtung als schlichte Zahl (× 1 / × 2,5, Popover-Trigger)
-                             + kleine Icon-Reihe daneben (Gewichtungs-Info, Szenario-Toggle) — treibt die
-                             Breite nicht (min-w-24); Zeile 2 = Titel (Ellipse bei Überlänge, max-w-36);
-                             Zeile 3 = Kurzdatum TT.MM. Vollmetadaten im title-Tooltip des th. -->
+                             + kleine Icon-Reihe daneben (Gewichtungs-Info, Szenario-Toggle);
+                             Zeile 2 = Titel (Ellipse bei Überlänge); Zeile 3 = Kurzdatum TT.MM.
+                             Vollmetadaten im title-Tooltip des th. -->
                         <TableHead
                           class={cn(
-                            "sticky top-0 z-20 h-auto min-w-24 w-24 max-w-36 bg-muted px-1 py-1 text-center font-medium",
+                            "sticky top-0 z-20 h-auto bg-muted px-1 py-1 text-center font-medium",
                             excluded && "text-muted-foreground",
                           )}
                           title={columnHeaderTitle(col)}
@@ -1614,7 +1628,7 @@
                            rechts fixierte Spalte), linker Trenn-Border, opaque bg — bleibt beim
                            horizontalen Scrollen sichtbar. Kopf = Icon statt Text. -->
                       <TableHead
-                        class="sticky top-0 right-0 z-20 h-auto min-w-24 w-24 border-l bg-muted px-2 py-1.5 text-center font-medium"
+                        class="sticky top-0 right-0 z-20 h-auto border-l bg-muted px-2 py-1.5 text-center font-medium"
                         aria-sort={activeSort.key === "average"
                           ? activeSort.dir === "asc"
                             ? "ascending"
@@ -1642,13 +1656,12 @@
                            (Hover legt sich als stärkere Stufe darüber, siehe MISSING_ROW_CLASS). -->
                       <TableRow class={cn("group", rowMissing ? MISSING_ROW_CLASS : "hover:bg-muted")}>
                         <!-- Namensspalte in der Zeile: sticky left, opaque bg inkl. Hover-Farbe (bei
-                             fehlenden Noten die opake Amber-Variante), inhaltsangepasste Breite. -->
+                             fehlenden Noten die opake Amber-Variante); Breite über die <col>. -->
                         <TableCell
                           class={cn(
-                            "sticky left-0 z-10 max-w-72 border-r px-3 py-1.5",
+                            "sticky left-0 z-10 border-r px-3 py-1.5",
                             rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
                           )}
-                          style={nameColStyle ?? undefined}
                         >
                           {#if editingStudentId === row.student_id}
                             <!-- Inline-Umbenennen direkt in der Zeile (aus dem Drei-Punkte-Menü gestartet). -->
@@ -1794,7 +1807,7 @@
                           {@const key = `${row.student_id}:${col.exam_id}`}
                           {@const excluded = excludedSet.has(col.exam_id)}
                           {#if col.input_mode === "direct"}
-                            <TableCell class={cn("min-w-24 px-2 py-1 text-center", excluded && "opacity-40")}>
+                            <TableCell class={cn("px-2 py-1 text-center", excluded && "opacity-40")}>
                               <div class="relative flex items-center justify-center gap-0.5">
                                 <Input
                                   type="text"
@@ -1847,7 +1860,7 @@
                           {:else}
                             <TableCell
                               class={cn(
-                                "min-w-24 px-3 py-1.5 text-center tabular-nums",
+                                "px-3 py-1.5 text-center tabular-nums",
                                 value === null && "text-muted-foreground",
                                 gradeColorClass(value),
                                 excluded && "opacity-40",
@@ -1895,7 +1908,7 @@
                              Spalte), opaque bg, Wert bold. -->
                         <TableCell
                           class={cn(
-                            "sticky right-0 z-10 min-w-24 border-l px-3 py-1.5 text-center font-bold tabular-nums",
+                            "sticky right-0 z-10 border-l px-3 py-1.5 text-center font-bold tabular-nums",
                             rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
                             row.average === null && "text-muted-foreground",
                             gradeColorClass(row.average),

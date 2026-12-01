@@ -39,24 +39,28 @@ export const ACCENTS = [
 ] as const;
 export type Accent = (typeof ACCENTS)[number];
 
-/** Grenzen für die Breite der Namensspalte im Notenraster (Drag-Resize, in px). */
+/** Grenzen und Default für die Breite der Namensspalte im Notenraster (Drag-Resize, in px). */
 export const NAME_COL_WIDTH_MIN = 160;
 export const NAME_COL_WIDTH_MAX = 480;
+export const DEFAULT_NAME_COL_WIDTH = 224;
 
 type PersistedSettings = {
   startView: StartView;
   accent: Accent;
   /** Notenwerte farblich kennzeichnen (grün bis rot), Default an. */
   colorGrades: boolean;
-  /** Breite der Namensspalte im Notenraster in px; null = automatisch (inhaltsangepasst). */
-  nameColumnWidth: number | null;
+  /** Breite der Namensspalte im Notenraster in px (Drag-Resize, siehe Klassen-Detailseite). */
+  nameColumnWidth: number;
+  /** Klassen-Detailseite nutzt die volle Fensterbreite statt des max-w-6xl-Containers. */
+  classPageFullWidth: boolean;
 };
 
 const DEFAULT_SETTINGS: PersistedSettings = {
   startView: "dashboard",
   accent: "indigo",
   colorGrades: true,
-  nameColumnWidth: null,
+  nameColumnWidth: DEFAULT_NAME_COL_WIDTH,
+  classPageFullWidth: true,
 };
 
 function isStartView(value: unknown): value is StartView {
@@ -74,7 +78,8 @@ function loadSettings(): PersistedSettings {
     if (raw === null) return DEFAULT_SETTINGS;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return DEFAULT_SETTINGS;
-    const { startView, accent, colorGrades, nameColumnWidth } = parsed as Record<string, unknown>;
+    const { startView, accent, colorGrades, nameColumnWidth, classPageFullWidth } =
+      parsed as Record<string, unknown>;
     return {
       startView: isStartView(startView) ? startView : DEFAULT_SETTINGS.startView,
       accent: isAccent(accent) ? accent : DEFAULT_SETTINGS.accent,
@@ -83,6 +88,8 @@ function loadSettings(): PersistedSettings {
         typeof nameColumnWidth === "number" && Number.isFinite(nameColumnWidth)
           ? Math.min(NAME_COL_WIDTH_MAX, Math.max(NAME_COL_WIDTH_MIN, Math.round(nameColumnWidth)))
           : DEFAULT_SETTINGS.nameColumnWidth,
+      classPageFullWidth:
+        typeof classPageFullWidth === "boolean" ? classPageFullWidth : DEFAULT_SETTINGS.classPageFullWidth,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -94,12 +101,19 @@ function createAppSettings() {
   let startView = $state<StartView>(initial.startView);
   let accent = $state<Accent>(initial.accent);
   let colorGrades = $state<boolean>(initial.colorGrades);
-  let nameColumnWidth = $state<number | null>(initial.nameColumnWidth);
+  let nameColumnWidth = $state<number>(initial.nameColumnWidth);
+  let classPageFullWidth = $state<boolean>(initial.classPageFullWidth);
 
   function persist() {
     if (!browser) return;
     try {
-      const settings: PersistedSettings = { startView, accent, colorGrades, nameColumnWidth };
+      const settings: PersistedSettings = {
+        startView,
+        accent,
+        colorGrades,
+        nameColumnWidth,
+        classPageFullWidth,
+      };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch {
       // localStorage nicht verfügbar: Zustand nur im Speicher halten.
@@ -131,11 +145,15 @@ function createAppSettings() {
     get nameColumnWidth() {
       return nameColumnWidth;
     },
-    set nameColumnWidth(value: number | null) {
-      nameColumnWidth =
-        value === null
-          ? null
-          : Math.min(NAME_COL_WIDTH_MAX, Math.max(NAME_COL_WIDTH_MIN, Math.round(value)));
+    set nameColumnWidth(value: number) {
+      nameColumnWidth = Math.min(NAME_COL_WIDTH_MAX, Math.max(NAME_COL_WIDTH_MIN, Math.round(value)));
+      persist();
+    },
+    get classPageFullWidth() {
+      return classPageFullWidth;
+    },
+    set classPageFullWidth(value: boolean) {
+      classPageFullWidth = value;
       persist();
     },
   };

@@ -23,8 +23,10 @@
   });
 
   // Seiten, deren Inhalt sich der Fensterbreite anpasst (kein 6xl-Cap): die Klassen-Detailseite
-  // mit dem Notenraster — dort bringt jeder zusätzliche Pixel Spaltenbreite und Lesbarkeit.
-  const fullWidthPage = $derived(/^\/classes\/\d+\/?$/.test(page.url.pathname));
+  // mit dem Notenraster, solange dort der Toggle „Volle Breite“ aktiv ist (appSettings).
+  const fullWidthPage = $derived(
+    /^\/classes\/\d+\/?$/.test(page.url.pathname) && appSettings.classPageFullWidth,
+  );
   const containerClass = $derived(
     cn("mx-auto w-full px-6", fullWidthPage ? "max-w-none" : "max-w-6xl"),
   );
