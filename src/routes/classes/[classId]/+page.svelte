@@ -73,7 +73,7 @@
   import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
-  import DiameterIcon from "@lucide/svelte/icons/diameter";
+
   import ListXIcon from "@lucide/svelte/icons/list-x";
   import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
   import UsersIcon from "@lucide/svelte/icons/users";
@@ -1344,15 +1344,18 @@
               </div>
             {/if}
             <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-              <!-- Kachel „x Schüler“: klickbar, öffnet den Verwaltungs-Dialog („Schüler verwalten“). -->
+              <!-- Kachel „x Schüler“: klickbar, öffnet den Verwaltungs-Dialog („Schüler verwalten“).
+                   Button füllt die Grid-Zelle (h-full w-full), die Karte füllt den Button — sonst
+                   schrumpft die Karte auf ihren Inhalt und das Icon verankert am Button statt an
+                   der Karte (optisch „in die Ecke gequetscht“). -->
               <button
                 type="button"
-                class="relative rounded-xl text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                class="relative block h-full w-full rounded-xl text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                 onclick={() => openManageDialog("manage")}
                 aria-label={`Schüler verwalten (${studentCount} Schüler): anlegen, Liste einfügen, umbenennen, löschen`}
                 title="Schüler verwalten (anlegen, Liste einfügen, umbenennen, löschen)"
               >
-                <Card.Root size="sm">
+                <Card.Root size="sm" class="relative h-full w-full">
                   <Card.Content class="gap-1">
                     <p class="text-2xl font-semibold leading-none tabular-nums">{studentCount}</p>
                     <Card.Description class="text-xs">Schüler in der Klasse</Card.Description>
@@ -1525,7 +1528,8 @@
                             aria-label="Nach Schnitt sortieren"
                             title="Nach Schnitt sortieren (Klick: beste zuerst → schlechteste zuerst → Standard)"
                           >
-                            <DiameterIcon class="size-3.5" aria-hidden="true" />
+                            <!-- Ø = Durchschnittszeichen (kein Icon: Lucide-diameter hat den Strich im falschen Winkel) -->
+                            <span class="text-xs font-semibold leading-none" aria-hidden="true">Ø</span>
                             {@render sortArrow("average")}
                           </button>
                           <button
@@ -1643,7 +1647,8 @@
                           aria-pressed={activeSort.key === "average"}
                           title="Schnitt (KA + Einzelnoten) — gewichteter Schnitt über alle Noten des Schülers; klicken zum Sortieren"
                         >
-                          <DiameterIcon class="size-4" aria-hidden="true" />
+                          <!-- Ø = Durchschnittszeichen statt Icon (Lucide-diameter-Strich im falschen Winkel) -->
+                          <span class="text-base font-semibold leading-none" aria-hidden="true">Ø</span>
                           {@render sortArrow("average")}
                         </button>
                       </TableHead>
