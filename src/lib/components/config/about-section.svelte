@@ -22,9 +22,7 @@
 
   const TECH_STACK = "Tauri v2 · SvelteKit 2 / Svelte 5 · rusqlite / SQLite · Tailwind CSS v4 · shadcn-svelte";
   const LICENSE_URL = "https://opensource.org/licenses/MIT";
-
-  // Lizenz ist in package.json hinterlegt (MIT); ein Repository-Link ist es nicht —
-  // daher dort ein Platzhalter statt eines toten Links.
+  const REPO_URL = "https://github.com/JanFriedrich95/classmate";
   async function openExternal(event: MouseEvent, url: string) {
     event.preventDefault();
     try {
@@ -72,7 +70,18 @@
       </div>
       <div class="flex items-center justify-between gap-2">
         <dt class="shrink-0 text-muted-foreground">Repository</dt>
-        <dd class="text-xs text-muted-foreground italic">noch nicht hinterlegt</dd>
+        <dd>
+          <a
+            href={REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            onclick={(event) => void openExternal(event, REPO_URL)}
+            class="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+          >
+            github.com/JanFriedrich95/classmate
+            <ExternalLinkIcon class="size-3" />
+          </a>
+        </dd>
       </div>
     </dl>
   </Card.Content>

@@ -19,6 +19,8 @@ export type ClassActionsOptions = {
   onChanged?: () => void | Promise<void>;
   /** Navigation nach Mutation — z. B. zur Detailansicht der neuen/wiederhergestellten Klasse. */
   onNavigate?: (classId: number) => void | Promise<void>;
+  /** Nach dem Löschen einer Klasse — z. B. von deren Detailseite weg navigieren. */
+  onDeleted?: (classId: number) => void | Promise<void>;
 };
 
 /**
@@ -164,6 +166,7 @@ export function createClassActions(options: ClassActionsOptions = {}) {
       await deleteClass(cls.id);
       state.classToDelete = null;
       await afterMutation();
+      await options.onDeleted?.(cls.id);
     } catch (e) {
       state.dialogError = errorMessage(e);
     }

@@ -28,6 +28,8 @@ export interface ScoreColorLevel {
    * Modi lesbar bleibt. Keine Vollflächen.
    */
   classes: string;
+  /** Nur die Textfarbe der Stufe (ohne Hintergrund) — z. B. für große Zahlen auf Kacheln. */
+  textClasses: string;
   /** Solide Füllung für Balken (z. B. Segmente des Notenspiegels), funktioniert in beiden Modi. */
   barClasses: string;
 }
@@ -45,31 +47,37 @@ export const SCORE_COLOR_LEVELS: readonly ScoreColorLevel[] = [
   {
     minQuality: (100 / SCORE_COLOR_LEVEL_COUNT) * 5,
     classes: "bg-green-500/10 text-green-700 dark:text-green-400",
+    textClasses: "text-green-700 dark:text-green-400",
     barClasses: "bg-green-500 dark:bg-green-400",
   },
   {
     minQuality: (100 / SCORE_COLOR_LEVEL_COUNT) * 4,
     classes: "bg-lime-500/10 text-lime-700 dark:text-lime-400",
+    textClasses: "text-lime-700 dark:text-lime-400",
     barClasses: "bg-lime-500 dark:bg-lime-400",
   },
   {
     minQuality: (100 / SCORE_COLOR_LEVEL_COUNT) * 3,
     classes: "bg-yellow-500/10 text-yellow-700 dark:text-yellow-400",
+    textClasses: "text-yellow-700 dark:text-yellow-400",
     barClasses: "bg-yellow-500 dark:bg-yellow-400",
   },
   {
     minQuality: (100 / SCORE_COLOR_LEVEL_COUNT) * 2,
     classes: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
+    textClasses: "text-amber-700 dark:text-amber-400",
     barClasses: "bg-amber-500 dark:bg-amber-400",
   },
   {
     minQuality: (100 / SCORE_COLOR_LEVEL_COUNT) * 1,
     classes: "bg-orange-500/10 text-orange-700 dark:text-orange-400",
+    textClasses: "text-orange-700 dark:text-orange-400",
     barClasses: "bg-orange-500 dark:bg-orange-400",
   },
   {
     minQuality: 0,
     classes: "bg-red-500/10 text-red-700 dark:text-red-400",
+    textClasses: "text-red-700 dark:text-red-400",
     barClasses: "bg-red-500 dark:bg-red-400",
   },
 ];
@@ -120,6 +128,16 @@ export function scoreColorLevel(value: number | null, scheme: ScoreScheme | null
 export function scoreColorClass(value: number | null, scheme: ScoreScheme | null): string | null {
   const level = scoreColorLevel(value, scheme);
   return level === null ? null : SCORE_COLOR_LEVELS[level].classes;
+}
+
+/**
+ * Nur die Textfarbe (ohne dezente Hinterlegung) für einen Notenwert/Schnitt gemäß Schema —
+ * für Stellen, an denen kein Hintergrund gewünscht ist (z. B. die Klassenschnitt-Kachel in
+ * der Klassenansicht). null wie bei scoreColorClass.
+ */
+export function scoreColorTextClass(value: number | null, scheme: ScoreScheme | null): string | null {
+  const level = scoreColorLevel(value, scheme);
+  return level === null ? null : SCORE_COLOR_LEVELS[level].textClasses;
 }
 
 /**

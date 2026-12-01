@@ -25,21 +25,26 @@
 	<DialogPrimitive.Content
 		bind:ref
 		data-slot="dialog-content"
-		class={cn(
-			"bg-popover text-popover-foreground fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 overflow-y-auto rounded-lg border p-6 shadow-lg duration-200 sm:max-w-lg data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
-			className
-		)}
+		class="pointer-events-none fixed inset-0 z-50 flex overflow-y-auto p-4 duration-200 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0"
 		{...restProps}
 	>
-		{@render children?.()}
-		{#if showCloseButton}
-			<DialogPrimitive.Close
-				data-slot="dialog-close"
-				class="ring-offset-popover focus:ring-ring hover:bg-accent hover:text-accent-foreground absolute top-4 right-4 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
-			>
-				<XIcon />
-				<span class="sr-only">Schließen</span>
-			</DialogPrimitive.Close>
-		{/if}
+		<div
+			data-slot="dialog-panel"
+			class={cn(
+				"bg-popover text-popover-foreground pointer-events-auto relative m-auto grid w-full max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-2rem)] gap-4 overflow-y-auto rounded-lg border p-6 shadow-lg sm:max-w-lg",
+				className
+			)}
+		>
+			{@render children?.()}
+			{#if showCloseButton}
+				<DialogPrimitive.Close
+					data-slot="dialog-close"
+					class="ring-offset-popover focus:ring-ring hover:bg-accent hover:text-accent-foreground absolute top-4 right-4 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus:ring-2 focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
+				>
+					<XIcon />
+					<span class="sr-only">Schließen</span>
+				</DialogPrimitive.Close>
+			{/if}
+		</div>
 	</DialogPrimitive.Content>
 </DialogPortal>

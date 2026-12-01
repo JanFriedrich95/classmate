@@ -9,6 +9,7 @@ ClassMate ist eine Desktop-App zur **Notenverwaltung für Lehrkräfte**. Alle Da
 - **Schülerverwaltung** — Schüler:innen pro Klasse einzeln oder per Bulk-Import anlegen, bearbeiten und löschen.
 - **Klassenarbeiten & Prüfungen** — Leistungen mit Datum, Fach, Aufgaben und Maximalpunkten erfassen; erreichte Punkte pro Schüler:in eintragen (Score-Ansicht).
 - **Score-Seiten (Schüler & Klasse)** — Gesamtübersicht mit voraussichtlichen Endnoten je Fach, Notenmatrix bzw. Leistungs-/Einzelnoten-Detail, optional mit Kommentaren.
+- **Notenraster mit Szenario-Ansicht** — Leistungen gezielt deaktivieren und Gewichtungen inline anpassen, um die Auswirkung auf den Schnitt zu simulieren; dazu Halbjahresfilter und gespeicherte Views pro Klasse.
 - **PDF-Export der Score-Seiten** — Button „PDF exportieren“ auf beiden Score-Seiten; Rust-seitig via Typst direkt zu PDF (siehe „PDF-Export der Score-Seiten“ unten).
 - **Einzelnoten mit Gewichtung** — Jede Note trägt ein frei wählbares Gewicht. Der Fachschnitt ist der gewichtete Mittelwert `Σ(Notenwert × Gewichtung) / Σ(Gewichtung)`; die prozentuale Wirkung einer Note ergibt sich aus `Gewichtung / Gesamtgewicht`.
 - **Notenschemata** — Eigene Schemata mit Schwellenwerten, in zwei Richtungen: `grade` (Noten 1–6, kleiner = besser) und `points` (Notenpunkte 15–0 nach KMK, größer = besser). Prozentwerte werden über die Schwellentabelle in Notenwerte umgerechnet.
@@ -36,6 +37,7 @@ ClassMate ist eine Desktop-App zur **Notenverwaltung für Lehrkräfte**. Alle Da
 pnpm install          # Abhängigkeiten installieren
 pnpm tauri dev        # Dev-App starten (Frontend auf Port 1420)
 pnpm check            # Frontend-Type-Check (svelte-check)
+pnpm test             # Frontend-Unit-Tests (node --test)
 ```
 
 Rust-Code prüfen:
@@ -44,6 +46,7 @@ Rust-Code prüfen:
 cd src-tauri
 cargo check
 cargo clippy
+cargo test
 ```
 
 ## PDF-Export der Score-Seiten
@@ -54,7 +57,7 @@ Gestaltung (am bisherigen HTML-Export orientiert): Kopf mit Klasse/Schüler, Fac
 
 ## Build & CI
 
-- Lokaler Build: `pnpm tauri build`
+- Lokaler Build: `pnpm tauri build` — Windows-Installer als **NSIS**-Paket (siehe `bundle.targets` in `src-tauri/tauri.conf.json`)
 - **GitHub Actions** (`.github/workflows/build.yml`): Automatischer Build bei Push auf `main`, bei Tags `v*` und manuell über `workflow_dispatch`. Matrix: `ubuntu-22.04` und `windows-latest`, mit pnpm-/Cargo-Cache und `tauri-apps/tauri-action` für die Build-Artefakte.
 
 ## AI Disclaimer

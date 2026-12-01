@@ -766,7 +766,13 @@
       <div>
         <dt class="text-xs text-muted-foreground">Klasse</dt>
         <dd>
-          {className(assessment.class_id)}
+          <a
+            class="underline underline-offset-2 hover:text-foreground"
+            href={`/classes/${assessment.class_id}`}
+            title={`Zur Klasse ${className(assessment.class_id)}`}
+          >
+            {className(assessment.class_id)}
+          </a>
           {#if assessmentClassArchived}
             <span
               class="ml-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"

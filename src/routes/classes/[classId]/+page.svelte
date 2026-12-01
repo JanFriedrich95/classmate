@@ -34,6 +34,8 @@
   import { type TermFilter } from "$lib/terms.js";
   import TermFilterChips from "$lib/components/term-filter-chips.svelte";
   import { classesState } from "$lib/classes-state.svelte.js";
+  import { createClassActions } from "$lib/class-actions.svelte.js";
+  import ClassActionDialogs from "$lib/components/class-action-dialogs.svelte";
   import {
     compareBestFirst,
     formatNumDe,
@@ -42,7 +44,7 @@
     schemeScaleLabel,
     schemeValueError,
   } from "$lib/grading-model.js";
-  import { scoreColorClass } from "$lib/score-color.js";
+  import { scoreColorClass, scoreColorTextClass } from "$lib/score-color.js";
   import { appSettings, DEFAULT_NAME_COL_WIDTH } from "$lib/app-settings.svelte.js";
   import { formatWeighting, formatWeightingWithPercent } from "$lib/weighting-model.js";
   import { formatDateDe as formatDate, formatDateShortDe } from "$lib/date-format.js";
@@ -80,6 +82,10 @@
 
   import ListXIcon from "@lucide/svelte/icons/list-x";
   import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
+  import EllipsisVerticalIcon from "@lucide/svelte/icons/ellipsis-vertical";
+  import ArchiveIcon from "@lucide/svelte/icons/archive";
+  import ArchiveRestoreIcon from "@lucide/svelte/icons/archive-restore";
+  import GraduationCapIcon from "@lucide/svelte/icons/graduation-cap";
   import UsersIcon from "@lucide/svelte/icons/users";
   import NotebookPenIcon from "@lucide/svelte/icons/notebook-pen";
   import MessageSquareIcon from "@lucide/svelte/icons/message-square";
@@ -285,6 +291,16 @@
   /** Ist die gewählte Klasse archiviert? (Steuert das Archiv-Badge im Kopfbereich.) */
   const selectedIsArchived = $derived(selectedClass?.archived ?? false);
 
+  // ---------- Klassen-Aktionen (Drei-Punkte-Menü oben rechts im Kopf) ----------
+  // Bearbeiten/Archivieren/Hochstufen/Löschen inkl. Dialoge über das gemeinsame Composable.
+  // Nach jeder Mutation werden die Klassendaten neu geladen; Hochstufen navigiert zur neuen
+  // Klasse, Löschen zurück zur Klassenübersicht.
+  const classActions = createClassActions({
+    onChanged: () => void reloadClassData(selectedClassId),
+    onNavigate: (id) => void goto(`/classes/${id}`),
+    onDeleted: () => void goto("/classes"),
+  });
+
   /** Notenschema der gewählten Klasse (Bewertungssystem für Anzeige, Validierung, Sortierung). */
   const selectedScheme = $derived(
     schemes.find((s) => s.id === (overview?.grading_scheme_id ?? selectedClass?.grading_scheme_id)) ?? null,
@@ -352,6 +368,15 @@
   let excludedExamIds = $state<number[]>([]);
   const excludedSet = $derived(new Set(excludedExamIds));
 
+  // ---------- Halbjahres-Filter (nur sichtbar, wenn die Funktion global aktiv ist) ----------
+  // term_feature_enabled wird einmalig beim Laden der Seite über getTermSettings ermittelt
+  // (nicht pro Tabellenaktion). Der Filter selbst ist sitzungslokal, Default „Alle“ (null);
+  // Umschalten lädt class_overview mit dem term-Parameter neu. Kombinierbar mit den
+  // Szenario-Toggles (excludedExamIds) und der Gewichtungsfunktion.
+  let termSettings = $state<TermSettings | null>(null);
+  let termFilter = $state<TermFilter | null>(null);
+  const termFeatureEnabled = $derived(termSettings?.enabled ?? false);
+
   // ---------- Gewichtung inline im Spaltenkopf (Popover, kein Dialog) ----------
   // Offen-Zustand, Eingabepuffer, Live-Prozent und Fehler je Leistung (Schlüssel exam_id).
   let weightOpen = $state<Record<number, boolean>>({});
@@ -368,15 +393,6 @@
   }
 
   function compareNames(a: ClassOverviewRow, b: ClassOverviewRow): number {
-  // ---------- Halbjahres-Filter (nur sichtbar, wenn die Funktion global aktiv ist) ----------
-  // term_feature_enabled wird einmalig beim Laden der Seite über getTermSettings ermittelt
-  // (nicht pro Tabellenaktion). Der Filter selbst ist sitzungslokal, Default „Alle“ (null);
-  // Umschalten lädt class_overview mit dem term-Parameter neu. Kombinierbar mit den
-  // Szenario-Toggles (excludedExamIds) und der Gewichtungsfunktion.
-  let termSettings = $state<TermSettings | null>(null);
-  let termFilter = $state<TermFilter | null>(null);
-  const termFeatureEnabled = $derived(termSettings?.enabled ?? false);
-
     return (
       a.last_name.localeCompare(b.last_name, "de", { sensitivity: "base" }) ||
       a.first_name.localeCompare(b.first_name, "de", { sensitivity: "base" })
@@ -478,6 +494,7 @@
         const results = await Promise.all([
           listGradingSchemes(),
           classesState.reload(),
+          getTermSettings(),
         ]);
         schemes = results[0];
         termSettings = results[2];
@@ -495,7 +512,6 @@
   async function reloadClassData(classId: number | null) {
     const seq = ++classDataSeq;
     if (classId === null) {
-          getTermSettings(),
       students = [];
       overview = null;
       loadedForClassId = null;
@@ -505,11 +521,13 @@
     if (classChanged) {
       // Klassenwechsel: Szenario-Ausschlüsse und Halbjahr-Filter sind sitzungslokal je Klasse.
       excludedExamIds = [];
+      termFilter = null;
       loadedForClassId = classId;
     }
     // Aktuelle Ausschluss-Liste an class_overview durchreichen (Szenario-Modus) und den
     // Halbjahr-Filter (null = „Alle“; bei deaktivierter Funktion ignoriert das Backend ihn).
     const excluded = [...excludedExamIds];
+    const term = termFilter;
     try {
       const [loadedStudents, loadedOverview] = await Promise.all([
         listStudents(classId),
@@ -522,12 +540,10 @@
       error = null;
     } catch (e) {
       if (seq !== classDataSeq) return;
-      termFilter = null;
       error = errorMessage(e);
     }
   }
 
-    const term = termFilter;
   /** Baut die Raster-Eingabepuffer für direkte Leistungen (input_mode 'direct') aus den geladenen Werten. */
   function rebuildGradeDrafts() {
     const o = overview;
@@ -1075,6 +1091,15 @@
     return scoreColorClass(value, selectedScheme);
   }
 
+  /**
+   * Nur die Textfarbe für einen Notenwert/Schnitt (ohne Hintergrund) — z. B. Klassenschnitt-Kachel.
+   * null = keine Färbung (fehlende Note oder Toggle in den Einstellungen aus).
+   */
+  function gradeColorTextClass(value: number | null): string | null {
+    if (!appSettings.colorGrades) return null;
+    return scoreColorTextClass(value, selectedScheme);
+  }
+
   /** Prozent als ganze Zahl mit Leerzeichen („43 %“); „–“ wenn nicht berechenbar. */
   function formatPercent(value: number | null): string {
     if (value === null) return "–";
@@ -1307,6 +1332,41 @@
         >
           <ChartColumnIcon /> Klassen-Score
         </Button>
+        <!-- Drei-Punkte-Menü: Klassen-Aktionen (Bearbeiten, Archivieren/Wiederherstellen,
+             Hochstufen, Löschen) — Dialoge rendert ClassActionDialogs am Seitenende. -->
+        <DropdownMenu.Root>
+          <DropdownMenu.Trigger
+            class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            aria-label={`Aktionen für Klasse ${selectedClass.name}`}
+            title={`Aktionen für Klasse ${selectedClass.name}`}
+          >
+            <EllipsisVerticalIcon class="size-4" />
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Content align="end" class="w-56">
+            {#if selectedIsArchived}
+              <DropdownMenu.Item onclick={() => classActions.openRestore(selectedClass)}>
+                <ArchiveRestoreIcon /> Wiederherstellen…
+              </DropdownMenu.Item>
+            {:else}
+              <DropdownMenu.Item onclick={() => void classActions.openEditClass(selectedClass)}>
+                <PencilIcon /> Bearbeiten…
+              </DropdownMenu.Item>
+              <DropdownMenu.Item onclick={() => classActions.openArchiveConfirm(selectedClass)}>
+                <ArchiveIcon /> Archivieren…
+              </DropdownMenu.Item>
+              <DropdownMenu.Item onclick={() => classActions.openPromote(selectedClass)}>
+                <GraduationCapIcon /> Hochstufen…
+              </DropdownMenu.Item>
+            {/if}
+            <DropdownMenu.Separator />
+            <DropdownMenu.Item
+              variant="destructive"
+              onclick={() => classActions.openDelete(selectedClass)}
+            >
+              <Trash2Icon /> Löschen…
+            </DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu.Root>
       </div>
 
       {#if overview}
@@ -1425,10 +1485,11 @@
               </Popover.Root>
               <Card.Root size="sm">
                 <Card.Content class="gap-1">
+                  <!-- Nur die Zahl wird farbig (Textfarbe), ohne Hintergrund-Hervorhebung. -->
                   <p
                     class={cn(
                       "-mx-1 rounded-md px-1 text-2xl font-semibold leading-none tabular-nums",
-                      gradeColorClass(classAverage),
+                      gradeColorTextClass(classAverage),
                     )}
                   >
                     {formatGrade(classAverage)}
@@ -1473,6 +1534,14 @@
                 placeholder="Schüler suchen …"
                 aria-label="Schüler nach Vor- oder Nachname filtern"
                 class="h-8 w-56"
+              />
+              <!-- Halbjahr-Filter: nur sichtbar, wenn die Funktion in /config aktiviert ist.
+                   Umschalten lädt die Übersicht mit dem term-Parameter neu (Szenario-Toggles
+                   und Gewichtung bleiben davon unberührt und kombinierbar). -->
+              <TermFilterChips
+                enabled={termFeatureEnabled}
+                bind:term={termFilter}
+                onChange={() => void reloadClassData(selectedClassId)}
               />
               <div class="flex items-center gap-2">
                 <Switch id="only-missing" bind:checked={onlyMissing} size="sm" />
@@ -1535,14 +1604,6 @@
                           >
                             Schüler
                             {@render sortArrow("name")}
-              <!-- Halbjahr-Filter: nur sichtbar, wenn die Funktion in /config aktiviert ist.
-                   Umschalten lädt die Übersicht mit dem term-Parameter neu (Szenario-Toggles
-                   und Gewichtung bleiben davon unberührt und kombinierbar). -->
-              <TermFilterChips
-                enabled={termFeatureEnabled}
-                bind:term={termFilter}
-                onChange={() => void reloadClassData(selectedClassId)}
-              />
                           </button>
                           <button
                             type="button"
@@ -1684,6 +1745,7 @@
                   <TableBody>
                     {#each visibleRows as row (row.student_id)}
                       {@const rowMissing = row.missing > 0}
+                      {@const individualCount = row.individual_grades.length}
                       <!-- Zeile mit mindestens einer fehlenden Note: dezente Amber-Hinterlegung
                            (Hover legt sich als stärkere Stufe darüber, siehe MISSING_ROW_CLASS). -->
                       <TableRow class={cn("group", rowMissing ? MISSING_ROW_CLASS : "hover:bg-muted")}>
@@ -1751,6 +1813,36 @@
                             >
                               {row.last_name}, {row.first_name}
                             </span>
+                            <!-- Einzelnoten-Indikator: Sobald Einzelnoten erfasst sind (Daten kommen
+                                 aus class_overview, reloadClassData nach jeder Änderung), dauerhaft
+                                 sichtbar mit Anzahl-Badge; Klick öffnet direkt den Einzelnoten-Dialog.
+                                 Ohne Einzelnoten dezent wie die übrigen Icon-Buttons (erst bei Hover). -->
+                            <button
+                              type="button"
+                              class={cn(
+                                "relative inline-flex size-8 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                individualCount > 0
+                                  ? "text-foreground"
+                                  : "text-muted-foreground opacity-40 group-hover:opacity-100 focus-within:opacity-100",
+                              )}
+                              onclick={() => void openGradesDialog(row)}
+                              aria-label={individualCount > 0
+                                ? `${individualCount} ${individualCount === 1 ? "Einzelnote" : "Einzelnoten"} von ${row.first_name} ${row.last_name} — Dialog öffnen`
+                                : `Einzelnoten für ${row.first_name} ${row.last_name} erfassen`}
+                              title={individualCount > 0
+                                ? `${individualCount} ${individualCount === 1 ? "Einzelnote" : "Einzelnoten"} erfasst — Dialog öffnen`
+                                : "Einzelnoten erfassen"}
+                            >
+                              <NotebookPenIcon class="size-4" aria-hidden="true" />
+                              {#if individualCount > 0}
+                                <span
+                                  aria-hidden="true"
+                                  class="absolute -top-1 -right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[9px] font-semibold leading-none text-primary-foreground tabular-nums"
+                                >
+                                  {individualCount}
+                                </span>
+                              {/if}
+                            </button>
                             <!-- Icon-Buttons neben dem Namen: dezent (opacity-40), bei Zeilen-Hover
                                  voll sichtbar. size-8 wie bisher, daher keine Änderung der Zeilenhöhe. -->
                             <div
@@ -2457,5 +2549,8 @@
     {/if}
   </Dialog.Content>
 </Dialog.Root>
+
+<!-- Dialoge der Klassen-Aktionen (Bearbeiten/Löschen/Archivieren/Hochstufen/Wiederherstellen). -->
+<ClassActionDialogs actions={classActions} />
 
 </div>
