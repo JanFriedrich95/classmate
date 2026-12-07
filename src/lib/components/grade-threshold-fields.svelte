@@ -18,40 +18,44 @@
   import { Switch } from "$lib/components/ui/switch/index.js";
 
   /**
-   * Schwellen-Felder „Note 1 ab X“ / „Note 6 bis Y“ (nur 'grade'-Schemata) mit
-   * Toggle-Switch zwischen den Eingabemoden „Prozent“ und „Punkte“ (absolut).
+   * Schwellen-Felder „Note 1 ab X“ / „Note 6 bis Y“ (nur 'grade'-Schemata) im
+   * Notenschlüssel-Bereich der Detailseite, mit Toggle-Switch zwischen den
+   * Eingabemoden „Prozent“ und „Punkte“ (absolut).
    *
    * Der Toggle ist NUR Eingabe-Darstellung: Gespeichert wird über die bindbaren
    * `grade1From`/`grade6Upto` weiterhin ausschließlich der Prozentsatz (gleiche DB-
-   * Spalten, keine Migration). Beim Umschalten werden die aktuellen Werte über
-   * maxPoints der Leistung in die andere Einheit umgerechnet (x P = x / maxPoints *
-   * 100 %); die interne Genauigkeit bleibt in den Prozent-Werten erhalten, die
-   * Anzeige rundet auf 4 Nachkommastellen. Der zuletzt genutzte Modus ist eine
-   * sitzungslokale UI-Präferenz (threshold-unit-mode.svelte.ts).
+   * Spalten, keine Migration). Beim Umschalten werden die aktuellen Werte über den
+   * Punkte-Nenner (Summe der Aufgaben-Maxima) in die andere Einheit umgerechnet
+   * (x P = x / Nenner * 100 %); die interne Genauigkeit bleibt in den Prozent-Werten
+   * erhalten, die Anzeige rundet auf 4 Nachkommastellen. Der zuletzt genutzte Modus
+   * ist eine sitzungslokale UI-Präferenz (threshold-unit-mode.svelte.ts).
    *
-   * Randfall: maxPoints = 0 oder nicht gesetzt -> Punkt-Modus deaktiviert, Prozent
-   * bleibt nutzbar.
+   * Randfall: Nenner = 0 oder nicht gesetzt (keine Aufgaben angelegt) -> Punkt-Modus
+   * deaktiviert (Hinweis als Tooltip am Schalter), Prozent bleibt nutzbar.
    */
   let {
     scheme,
-    maxPoints,
+    pointsDenominator,
     grade1From = $bindable<number | null>(null),
     grade6Upto = $bindable<number | null>(null),
     invalidField = $bindable<"grade1" | "grade6" | null>(null),
+    onCommit,
   }: {
     scheme: GradingScheme;
-    /** max_points der Leistung; null/0 -> Punkt-Modus deaktiviert. */
-    maxPoints: number | null;
+    /** Nenner in Punkten (Summe der Aufgaben-Maxima); null/0 -> Punkt-Modus deaktiviert. */
+    pointsDenominator: number | null;
     /** Schwelle „1 ab“ in Prozent (null = Schema-Default). */
     grade1From?: number | null;
     /** Schwelle „6 bis“ in Prozent (null = Schema-Default). */
     grade6Upto?: number | null;
     /** Feld mit zuletzt ungültiger Eingabe (für die Fehlermeldung des Parent-Dialogs). */
     invalidField?: "grade1" | "grade6" | null;
+    /** Optional: feuert beim Verlassen eines der beiden Felder (Persistierung durch den Aufrufer). */
+    onCommit?: () => void;
   } = $props();
 
   let mode = $state<ThresholdUnitMode>(getThresholdUnitMode());
-  const pointsAvailable = $derived(isPointsModeAvailable(maxPoints));
+  const pointsAvailable = $derived(isPointsModeAvailable(pointsDenominator));
   // Ohne gültiges maxPoints fällt der Modus dezent auf Prozent zurück.
   const activeMode = $derived(pointsAvailable ? mode : "percent");
   const unitLabel = $derived(activeMode === "points" ? "P" : "%");
@@ -65,7 +69,8 @@
   /** Prozentwert -> Anzeigetext in der aktiven Einheit (leer bei null). */
   function formatValue(percent: number | null): string {
     if (percent === null || !Number.isFinite(percent)) return "";
-    const shown = activeMode === "points" ? percentToPoints(percent, maxPoints ?? 0) : percent;
+    const shown =
+      activeMode === "points" ? percentToPoints(percent, pointsDenominator ?? 0) : percent;
     return formatNumDe(shown, 4);
   }
 
@@ -89,11 +94,11 @@
     }
   });
 
-  // Modus- oder maxPoints-Wechsel: beide Felder aus den Prozent-Werten neu anzeigen
+  // Modus- oder Nenner-Wechsel: beide Felder aus den Prozent-Werten neu anzeigen
   // (Umrechnung in die jeweils andere Einheit, interne Genauigkeit bleibt erhalten).
   $effect(() => {
     void activeMode;
-    void maxPoints;
+    void pointsDenominator;
     untrack(() => {
       last1 = grade1From;
       last6 = grade6Upto;
@@ -118,7 +123,7 @@
     if (text === "") return { percent: null, invalid: false };
     const n = Number(text);
     if (!Number.isFinite(n)) return { percent: null, invalid: true };
-    const percent = activeMode === "points" ? pointsToPercent(n, maxPoints ?? 0) : n;
+    const percent = activeMode === "points" ? pointsToPercent(n, pointsDenominator ?? 0) : n;
     if (percent === null || percent < 0 || percent > 100) return { percent: null, invalid: true };
     return { percent, invalid: false };
   }
@@ -147,32 +152,33 @@
 </script>
 
 <div class="flex flex-col gap-1.5">
-  <div class="flex flex-wrap items-center justify-between gap-2">
-    <span id="threshold-unit-label" class="text-xs text-muted-foreground">Einheit der Schwellen</span>
-    <div class="flex items-center gap-1.5">
-      <span class={cn("text-xs", activeMode === "percent" ? "font-medium" : "text-muted-foreground")}>Prozent</span>
-      <Switch
-        id="threshold-unit-mode"
-        size="sm"
-        checked={activeMode === "points"}
-        disabled={!pointsAvailable}
-        onCheckedChange={(checked) => setMode(checked ? "points" : "percent")}
-        aria-labelledby="threshold-unit-label"
-        title={pointsAvailable
-          ? "Zwischen Prozent und absoluten Punkten umschalten"
-          : "Punkt-Modus nicht verfügbar: max_points ist 0 oder nicht gesetzt"}
-      />
-      <span class={cn("text-xs", activeMode === "points" ? "font-medium" : "text-muted-foreground")}>Punkte</span>
+  <!-- Kompakte Zeile: Einheiten-Schalter und beide Schwellenfelder nebeneinander. -->
+  <div class="flex flex-wrap items-end gap-x-4 gap-y-2">
+    <div class="flex flex-col gap-1.5">
+      <span id="threshold-unit-label" class="text-xs text-muted-foreground">Einheit der Schwellen</span>
+      <div class="flex h-8 items-center gap-1.5">
+        <span class={cn("text-xs", activeMode === "percent" ? "font-medium" : "text-muted-foreground")}>Prozent</span>
+        <Switch
+          id="threshold-unit-mode"
+          size="sm"
+          checked={activeMode === "points"}
+          disabled={!pointsAvailable}
+          onCheckedChange={(checked) => setMode(checked ? "points" : "percent")}
+          aria-labelledby="threshold-unit-label"
+          title={pointsAvailable
+            ? "Zwischen Prozent und absoluten Punkten umschalten"
+            : "Punkt-Modus nicht verfügbar: noch keine Aufgaben angelegt (Summe der Maxima = 0) — die Schwellen können nur in Prozent eingegeben werden."}
+        />
+        <span class={cn("text-xs", activeMode === "points" ? "font-medium" : "text-muted-foreground")}>Punkte</span>
+      </div>
     </div>
-  </div>
-  <div class="grid grid-cols-2 gap-3">
     <div class="flex flex-col gap-1.5">
       <Label
         for="threshold-grade1"
         class="text-xs text-muted-foreground truncate"
-        title={`Schwelle „Note 1 ab X ${unitLabel}“ — Schema „${scheme.name}“`}
+        title={`Schwelle „Beste Note ab X ${unitLabel}“ — Schema „${scheme.name}“`}
       >
-        Note 1 ab X {unitLabel}
+        Beste Note ab X {unitLabel}
       </Label>
       <Input
         id="threshold-grade1"
@@ -180,18 +186,19 @@
         inputmode="decimal"
         bind:value={text1}
         oninput={(e) => onInput1(e.currentTarget.value)}
-        aria-label={`Schwelle Note 1 ab X ${activeMode === "points" ? "Punkten" : "Prozent"}, Schema ${scheme.name} (leer = Schema-Default)`}
+        onblur={() => onCommit?.()}
+        aria-label={`Schwelle „Beste Note ab X ${activeMode === "points" ? "Punkten" : "Prozent"}“, Schema ${scheme.name} (leer = Schema-Default)`}
         aria-invalid={invalid1 || undefined}
-        class="h-8"
+        class="h-8 w-24"
       />
     </div>
     <div class="flex flex-col gap-1.5">
       <Label
         for="threshold-grade6"
         class="text-xs text-muted-foreground truncate"
-        title={`Schwelle „Note 6 bis Y ${unitLabel}“ — Schema „${scheme.name}“`}
+        title={`Schwelle „Schlechteste Note bis Y ${unitLabel}“ — Schema „${scheme.name}“`}
       >
-        Note 6 bis Y {unitLabel}
+        Schlechteste Note bis Y {unitLabel}
       </Label>
       <Input
         id="threshold-grade6"
@@ -199,21 +206,18 @@
         inputmode="decimal"
         bind:value={text6}
         oninput={(e) => onInput6(e.currentTarget.value)}
-        aria-label={`Schwelle Note 6 bis Y ${activeMode === "points" ? "Punkten" : "Prozent"}, Schema ${scheme.name} (leer = Schema-Default)`}
+        onblur={() => onCommit?.()}
+        aria-label={`Schwelle „Schlechteste Note bis Y ${activeMode === "points" ? "Punkten" : "Prozent"}“, Schema ${scheme.name} (leer = Schema-Default)`}
         aria-invalid={invalid6 || undefined}
-        class="h-8"
+        class="h-8 w-24"
       />
     </div>
   </div>
-  {#if !pointsAvailable}
+  {#if activeMode === "points"}
     <p class="text-xs text-muted-foreground">
-      Punkt-Modus nicht verfügbar: „Erreichbare Punkte gesamt“ (max_points) ist 0 oder nicht
-      gesetzt — die Schwellen können nur in Prozent eingegeben werden.
-    </p>
-  {:else if activeMode === "points"}
-    <p class="text-xs text-muted-foreground">
-      Umrechnung über max_points = {formatNumDe(maxPoints ?? 0)} P: x P = x / {formatNumDe(maxPoints ?? 0)} × 100 %.
-      Gespeichert wird weiterhin der Prozentsatz.
+      Umrechnung über die Summe der Aufgaben-Maxima = {formatNumDe(pointsDenominator ?? 0)} P:
+      x P = x / {formatNumDe(pointsDenominator ?? 0)} × 100 %. Gespeichert wird weiterhin der
+      Prozentsatz.
     </p>
   {/if}
 </div>

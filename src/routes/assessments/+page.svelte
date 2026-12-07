@@ -5,25 +5,22 @@
     addExam,
     errorMessage,
     listClasses,
+    listExamKinds,
     listExamOverview,
     listExams,
-    listGradingSchemes,
     listSubjects,
     weightPercent,
     type Class,
     type Exam,
-    type GradingScheme,
+    type ExamKind,
     type InputMode,
     type Subject,
   } from "$lib/ipc";
-  import { formatNumDe, schemeGradeBoundaries } from "$lib/grading-model.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
-  import { EXAM_KINDS } from "$lib/exam-kinds.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
   import { assessmentViews, ALL_FILTER } from "$lib/assessment-views.svelte.js";
   import { assessmentComparator } from "$lib/assessment-views.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
-  import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -45,8 +42,9 @@
   import BookmarkIcon from "@lucide/svelte/icons/bookmark";
   import BookmarkCheckIcon from "@lucide/svelte/icons/bookmark-check";
 
-  /** Wählbare Leistungsarten — zentral in exam-kinds.ts gepflegt. */
-  const assessmentKinds = EXAM_KINDS;
+  /** Wählbare Leistungsarten — konfigurierbar (exam_kinds), geladen via listExamKinds. */
+  let examKinds = $state<ExamKind[]>([]);
+  const assessmentKinds = $derived(examKinds.map((k) => k.name));
 
   /** Sentinel-Wert der Filter-Selects für „keine Einschränkung“. */
   const ALL = ALL_FILTER;
@@ -60,7 +58,6 @@
 
   let classes = $state<Class[]>([]);
   let subjects = $state<Subject[]>([]);
-  let schemes = $state<GradingScheme[]>([]);
   let assessments = $state<Exam[]>([]);
 
   // Filterzeile: Der Filter-/Sortierzustand lebt zentral im Singleton `assessmentViews`
@@ -81,28 +78,15 @@
   // geöffnet wurde: Die Klasse ist dann vorbelegt und im Dialog sichtbar, aber deaktiviert.
   let createClassLocked = $state(false);
   let formClassId = $state<number | null>(null);
-  let formKind = $state<string>(assessmentKinds[0]);
+  let formKind = $state<string>("");
   let formDate = $state(todayIso());
   let formTitle = $state("");
   let formWeighting = $state<number | null>(1);
   // Erfassungsmodus (Migration 0008): 'points' (berechnet aus Punkten, Default) oder
-  // 'direct' (einfache Leistung — Note direkt im Raster).
+  // 'direct' (einfache Leistung — Note direkt im Raster). Die Bewertungsparameter
+  // (erreichbare Punkte, Notenschlüssel) werden nicht mehr hier erfasst, sondern auf
+  // der Detailseite der Leistung.
   let formInputMode = $state<InputMode>("points");
-  // Notenschlüssel: erreichbare Punkte gesamt (optional, nur bei 'points').
-  let formMaxPoints = $state<number | null>(null);
-  // Schwellen-Overrides in PROZENT (null = Schema-Default); die Einheit (Prozent/Punkte)
-  // ist reine Anzeige in der Komponente GradeThresholdFields.
-  let formGrade1From = $state<number | null>(null);
-  let formGrade6Upto = $state<number | null>(null);
-  // Welches Schwellenfeld zuletzt eine ungültige Eingabe enthielt.
-  let formThresholdInvalid = $state<"grade1" | "grade6" | null>(null);
-
-  /** Notenschema der im Anlege-Dialog gewählten Klasse (steuert Schwellenfelder/KMK-Referenz). */
-  const createScheme = $derived(
-    schemes.find(
-      (s) => s.id === classes.find((c) => c.id === formClassId)?.grading_scheme_id,
-    ) ?? null,
-  );
 
   /** Fach der gewählten Klasse (Migration 0010: eine Klasse = ein Fach, nicht mehr wählbar). */
   const formClass = $derived(classes.find((c) => c.id === formClassId) ?? null);
@@ -113,20 +97,9 @@
   const inputModeOptions: { value: InputMode; label: string }[] = [
     { value: "points", label: "Berechnete Leistung (aus Punkten)" },
     { value: "direct", label: "Einfache Leistung (Note direkt)" },
+    { value: "average", label: "Durchschnittsleistung (mündliche Einzelnoten)" },
   ];
 
-  /** Schwellen-Werte mit den Schema-Defaults der Klasse vorbelegen (in Prozent). */
-  function prefillThresholdDrafts(scheme: GradingScheme | null) {
-    if (scheme && scheme.kind === "grade") {
-      const [d1, d6] = schemeGradeBoundaries(scheme);
-      formGrade1From = d1;
-      formGrade6Upto = d6;
-    } else {
-      formGrade1From = null;
-      formGrade6Upto = null;
-    }
-    formThresholdInvalid = null;
-  }
   // Live aufgelöste Prozentwirkung der Gewichtung im Anlege-Formular (debounced via Backend).
   let createPercent = $state<number | null>(null);
   // Prozentwirkung je Zeile der Liste, Schlüssel assessment.id.
@@ -175,14 +148,14 @@
   $effect(() => {
     void (async () => {
       try {
-        const [loadedClasses, loadedSubjects, loadedSchemes] = await Promise.all([
+        const [loadedClasses, loadedSubjects, loadedKinds] = await Promise.all([
           listClasses(),
           listSubjects(),
-          listGradingSchemes(),
+          listExamKinds(),
         ]);
         classes = loadedClasses;
         subjects = loadedSubjects;
-        schemes = loadedSchemes;
+        examKinds = loadedKinds;
         error = null;
         // Shortcut aus der Klassenübersicht (?create=1&class=<id>): Anlege-Dialog direkt mit
         // der Klasse vorbelegen. Parameter werden nach dem ersten await gelesen (damit der
@@ -229,18 +202,16 @@
   function openCreateDialog(presetClassId: number | null = null) {
     createError = null;
     formDate = todayIso();
-    formKind = assessmentKinds[0];
+    formKind = assessmentKinds[0] ?? "";
     formTitle = "";
     formWeighting = 1;
     formInputMode = "points";
-    formMaxPoints = null;
     createClassLocked = presetClassId !== null;
     if (presetClassId !== null) {
       formClassId = presetClassId;
     } else {
       formClassId ??= classes[0]?.id ?? null;
     }
-    prefillThresholdDrafts(createScheme);
     createPercent = null;
     scheduleCreatePercent();
     createOpen = true;
@@ -253,32 +224,6 @@
       createError = "Bitte eine Klasse auswählen.";
       return;
     }
-    // Schwellen nur bei 'points' + 'grade'-Schema übergeben; sonst null (Backend normalisiert ohnehin).
-    let grade1From: number | null = null;
-    let grade6Upto: number | null = null;
-    if (formInputMode === "points" && createScheme?.kind === "grade") {
-      // Die Felder selbst (Einheit Prozent/Punkte, Umrechnung) liegen in GradeThresholdFields;
-      // hier nur die serverseitige Schwelle: Prozent 0..=100 bzw. 0..maxPoints im Punkt-Modus.
-      if (formThresholdInvalid === "grade1") {
-        createError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis „Erreichbare Punkte gesamt“).";
-        return;
-      }
-      if (formThresholdInvalid === "grade6") {
-        createError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis „Erreichbare Punkte gesamt“).";
-        return;
-      }
-      grade1From = formGrade1From;
-      grade6Upto = formGrade6Upto;
-    }
-    // Notenschlüssel: leer = nicht gesetzt; sonst positive Zahl (Backend validiert).
-    let maxPoints: number | null = null;
-    if (formInputMode === "points") {
-      if (formMaxPoints !== null && (!Number.isFinite(formMaxPoints) || formMaxPoints <= 0)) {
-        createError = "„Erreichbare Punkte gesamt“ muss eine positive Zahl sein oder leer bleiben.";
-        return;
-      }
-      maxPoints = formMaxPoints;
-    }
     try {
       const created = await addExam({
         classId,
@@ -286,10 +231,13 @@
         kind: formKind,
         title: formTitle.trim() || null,
         weighting: formWeighting,
-        maxPoints,
+        // Bewertungsparameter werden nicht im Modal erfasst: max_points und die
+        // Schwellen bleiben null (Schema-Defaults der Klasse greifen) und werden auf
+        // der Detailseite eingerichtet. Bei 'direct' setzt das Backend sie ohnehin null.
+        maxPoints: null,
         inputMode: formInputMode,
-        grade1From,
-        grade6Upto,
+        grade1From: null,
+        grade6Upto: null,
       });
       createOpen = false;
       await loadAssessments(assessmentViews.includeArchived);
@@ -653,7 +601,6 @@
             disabled={createClassLocked}
             onValueChange={(value) => {
               formClassId = valueToId(value);
-              prefillThresholdDrafts(createScheme);
               scheduleCreatePercent();
             }}
           >
@@ -740,23 +687,8 @@
             {/if}
           </div>
         </div>
-        {#if formInputMode === "points"}
-          <div class="flex flex-col gap-1.5">
-            <Label for="create-max-points" class="text-xs text-muted-foreground">Erreichbare Punkte gesamt</Label>
-            <Input
-              id="create-max-points"
-              type="number"
-              step="any"
-              min="0"
-              bind:value={formMaxPoints}
-              placeholder="optional"
-              aria-label="Erreichbare Punkte gesamt (max_points, Nenner für den Prozentwert; optional)"
-              class="h-8"
-            />
-          </div>
-        {/if}
         <div class="col-span-2 flex flex-col gap-1.5">
-          <Label for="create-input-mode" class="text-xs text-muted-foreground">Erfassung</Label>
+          <Label for="create-input-mode" class="text-xs text-muted-foreground">Bewertungstyp</Label>
           <Select.Root
             type="single"
             items={inputModeOptions}
@@ -778,45 +710,16 @@
           Einfache Leistung: Es werden keine Punkte und Aufgaben erfasst — die Note wird direkt im
           Notenraster der Klasse eingetragen (Klassen → Übersicht).
         </p>
-      {:else if createScheme?.kind === "grade"}
-        <GradeThresholdFields
-          scheme={createScheme}
-          maxPoints={formMaxPoints}
-          bind:grade1From={formGrade1From}
-          bind:grade6Upto={formGrade6Upto}
-          bind:invalidField={formThresholdInvalid}
-        />
+      {:else if formInputMode === "average"}
         <p class="text-xs text-muted-foreground">
-          Schema „{createScheme.name}“: Felder mit den Schema-Defaults vorausgefüllt; leer lassen =
-          Default der Klasse verwenden. Die Noten-Vorschau bei der Punkterfassung rechnet mit diesen
-          Schwellen live mit. Gespeichert werden die Schwellen immer als Prozentsatz.
+          Durchschnittsleistung: Beliebig viele mündliche Einzelnoten je Schüler über das Halbjahr
+          erfassen — der Durchschnitt erscheint als eine Spalte in der Klassenübersicht und zählt
+          mit der Gewichtung dieser Leistung in die Gesamtnote ein.
         </p>
-      {:else if createScheme?.kind === "points"}
-        <div class="flex flex-col gap-1.5">
-          <p class="text-xs text-muted-foreground">
-            Schema „{createScheme.name}“ (Notenpunkte): KMK-Tabelle, nicht übersteuerbar.
-          </p>
-          <div class="max-h-40 overflow-y-auto rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow class="hover:bg-transparent">
-                  <TableHead class="h-7 px-2 text-xs">Punkte</TableHead>
-                  <TableHead class="h-7 px-2 text-right text-xs">ab Prozent</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {#each [...createScheme.thresholds].sort((a, b) => b.value - a.value) as t (t.value)}
-                  <TableRow>
-                    <TableCell class="px-2 py-0.5 text-xs tabular-nums">{formatNumDe(t.value)}</TableCell>
-                    <TableCell class="px-2 py-0.5 text-right text-xs tabular-nums">
-                      {formatNumDe(t.min_percent)} %
-                    </TableCell>
-                  </TableRow>
-                {/each}
-              </TableBody>
-            </Table>
-          </div>
-        </div>
+      {:else}
+        <p class="text-xs text-muted-foreground">
+          Nach dem Anlegen richten Sie erreichbare Punkte und Notenschlüssel auf der Detailseite ein.
+        </p>
       {/if}
       {#if classes.length === 0}
         <p class="text-xs text-muted-foreground">

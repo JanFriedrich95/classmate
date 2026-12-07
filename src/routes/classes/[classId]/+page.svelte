@@ -11,6 +11,7 @@
     deleteStudent,
     errorMessage,
     getTermSettings,
+    listExamKinds,
     listGradingSchemes,
     listIndividualGrades,
     listStudents,
@@ -25,6 +26,7 @@
     type ClassOverviewCell,
     type ClassOverviewColumn,
     type ClassOverviewRow,
+    type ExamKind,
     type GradeType,
     type GradingScheme,
     type IndividualGrade,
@@ -32,7 +34,10 @@
     type TermSettings,
   } from "$lib/ipc";
   import { type TermFilter } from "$lib/terms.js";
+  import { handleGridKeydown } from "$lib/grid-navigation.js";
+  import { quarterChars } from "$lib/quarter-chars.svelte.js";
   import TermFilterChips from "$lib/components/term-filter-chips.svelte";
+  import EmptyState from "$lib/components/empty-state.svelte";
   import { classesState } from "$lib/classes-state.svelte.js";
   import { createClassActions } from "$lib/class-actions.svelte.js";
   import ClassActionDialogs from "$lib/components/class-action-dialogs.svelte";
@@ -51,6 +56,7 @@
   import { examKindIcon } from "$lib/exam-kinds.js";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { cn } from "$lib/utils.js";
+  import { compareStudentsByName, sortStudentsByName } from "$lib/utils/sortStudents.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Textarea } from "$lib/components/ui/textarea/index.js";
@@ -61,6 +67,7 @@
   import * as Select from "$lib/components/ui/select/index.js";
   import * as Popover from "$lib/components/ui/popover/index.js";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
+  import { Separator } from "$lib/components/ui/separator/index.js";
   import {
     Table,
     TableBody,
@@ -79,8 +86,8 @@
   import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
+  import ClipboardListIcon from "@lucide/svelte/icons/clipboard-list";
 
-  import ListXIcon from "@lucide/svelte/icons/list-x";
   import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
   import EllipsisVerticalIcon from "@lucide/svelte/icons/ellipsis-vertical";
   import ArchiveIcon from "@lucide/svelte/icons/archive";
@@ -104,6 +111,8 @@
   let students = $state<Student[]>([]);
   let schemes = $state<GradingScheme[]>([]);
   let overview = $state<ClassOverview | null>(null);
+  // Leistungsarten für die Icon-Auflösung der Spaltenköpfe (exam_kinds.icon, Migration 0014).
+  let examKinds = $state<ExamKind[]>([]);
 
   /** Klassen-ID aus der Route /classes/[classId]; null bei ungültiger ID. */
   const selectedClassId = $derived(Number(page.params.classId) || null);
@@ -313,7 +322,6 @@
 
   // `sort = null` ist der Default-Zustand: Nachname aufsteigend.
   let sort = $state<{ key: SortKey; dir: SortDir } | null>(null);
-  let overviewQuery = $state("");
   let onlyMissing = $state(false);
 
   // ---------- Markierung von Schülerzeilen mit fehlenden Noten (ersetzt die Fehlend-Spalte) ----------
@@ -392,12 +400,8 @@
     missing: number;
   }
 
-  function compareNames(a: ClassOverviewRow, b: ClassOverviewRow): number {
-    return (
-      a.last_name.localeCompare(b.last_name, "de", { sensitivity: "base" }) ||
-      a.first_name.localeCompare(b.first_name, "de", { sensitivity: "base" })
-    );
-  }
+  // Namensvergleich (deutsche Collation) kommt aus dem gemeinsamen Helper.
+  const compareNames = compareStudentsByName<ClassOverviewRow>;
 
   // Pro Schüler: Anzahl fehlender Noten. Der gewichtete Schnitt (`average`) und der
   // Klassenschnitt (`class_average`) werden im Rust-Backend berechnet (KA-Noten mit
@@ -408,6 +412,33 @@
       missing: row.values.filter((v) => v === null).length,
     })),
   );
+
+  // ---------- Fuzzy-Filter (Suchfeld über dem Notenraster) ----------
+
+  // Freitext filtert die Schülerzeilen der Tabelle (siehe visibleRows).
+  let overviewQuery = $state("");
+
+  /**
+   * Fuzzy-Match (case-insensitiv, Subsequence): jedes Zeichen der Eingabe muss in
+   * Reihenfolge im Namen vorkommen — „tmc“ matcht z. B. „Tim Cook". Geprüft wird
+   * „Vorname Nachname" und „Nachname Vorname".
+   */
+  function fuzzyNameMatch(row: ClassOverviewRow, query: string): boolean {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return true;
+    const haystacks = [
+      `${row.first_name} ${row.last_name}`.toLowerCase(),
+      `${row.last_name} ${row.first_name}`.toLowerCase(),
+    ];
+    return haystacks.some((haystack) => {
+      let i = 0;
+      for (const ch of haystack) {
+        if (ch === needle[i]) i++;
+        if (i === needle.length) return true;
+      }
+      return false;
+    });
+  }
 
   // Kachel-Werte, ebenfalls rein aus den ohnehin geladenen Daten berechnet.
   const studentCount = $derived(overview?.rows.length ?? 0);
@@ -439,6 +470,13 @@
   // Effektive Sortierung (Default: Nachname aufsteigend).
   const activeSort = $derived(sort ?? { key: "name" as SortKey, dir: "asc" as SortDir });
 
+  // Sortier-Optionen der Toolbar (Segmented Control rechts über der Schülerliste).
+  const sortOptions: { key: SortKey; label: string; title: string }[] = [
+    { key: "name", label: "Name", title: "Nach Name sortieren (aufsteigend → absteigend → Standard)" },
+    { key: "average", label: "Ø", title: "Nach Schnitt sortieren (beste zuerst → schlechteste zuerst → Standard)" },
+    { key: "missing", label: "Fehlend", title: "Nach fehlenden Noten sortieren (wenigste zuerst → meiste zuerst → Standard)" },
+  ];
+
   /**
    * Dreizustand pro Spalte: asc -> desc -> zurück auf Default (Name asc).
    * Von Default (Name asc) aus toggelt der Klick auf „Schüler" direkt nach desc;
@@ -459,10 +497,7 @@
   const visibleRows = $derived.by(() => {
     const query = overviewQuery.trim().toLowerCase();
     let rows = overviewRows.filter((row) => {
-      if (query) {
-        const haystack = `${row.first_name} ${row.last_name}`.toLowerCase();
-        if (!haystack.includes(query)) return false;
-      }
+      if (query && !fuzzyNameMatch(row, query)) return false;
       if (onlyMissing && row.missing === 0) return false;
       return true;
     });
@@ -495,9 +530,11 @@
           listGradingSchemes(),
           classesState.reload(),
           getTermSettings(),
+          listExamKinds(),
         ]);
         schemes = results[0];
         termSettings = results[2];
+        examKinds = results[3];
       } catch (e) {
         error = errorMessage(e);
       }
@@ -534,7 +571,8 @@
         classOverview(classId, excluded, term),
       ]);
       if (seq !== classDataSeq) return;
-      students = loadedStudents;
+      // Schülerliste direkt nach deutscher Collation sortiert (Backend-ORDER BY ist nur ASCII-NOCASE).
+      students = sortStudentsByName(loadedStudents);
       overview = loadedOverview;
       rebuildGradeDrafts();
       error = null;
@@ -1071,9 +1109,11 @@
     const mode =
       col.input_mode === "direct"
         ? "Erfassung: Note direkt im Raster"
-        : col.max_points !== null
-          ? `Erfassung: Punkte (max. ${formatNumDe(col.max_points)})`
-          : "Erfassung: Punkte";
+        : col.input_mode === "average"
+          ? "Erfassung: Durchschnitt mündlicher Einzelnoten (Detailseite der Leistung)"
+          : col.max_points !== null
+            ? `Erfassung: Punkte (max. ${formatNumDe(col.max_points)})`
+            : "Erfassung: Punkte";
     return [
       `${col.subject_name} · ${col.kind}${title}`,
       formatDate(col.date),
@@ -1151,7 +1191,7 @@
         <p role="alert" class="text-xs text-destructive">{commentError}</p>
       {/if}
       <div class="flex justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" onclick={() => (commentOpen[target.id] = false)}>
+        <Button type="button" variant="ghost" size="sm" onclick={() => (commentOpen[target.id] = false)}>
           Abbrechen
         </Button>
         <Button
@@ -1190,7 +1230,7 @@
       <Button type="submit" size="sm" disabled={selectedClassId === null}>
         <CheckIcon /> Anlegen
       </Button>
-      <Button type="button" variant="outline" size="sm" onclick={cancelAddStudent}>
+      <Button type="button" variant="ghost" size="sm" onclick={cancelAddStudent}>
         <XIcon /> Abbrechen
       </Button>
     </form>
@@ -1220,7 +1260,7 @@
         <p role="alert" class="text-xs text-destructive">{noteError}</p>
       {/if}
       <div class="flex justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" onclick={() => (noteOpen[key] = false)}>
+        <Button type="button" variant="ghost" size="sm" onclick={() => (noteOpen[key] = false)}>
           Abbrechen
         </Button>
         <Button
@@ -1264,7 +1304,7 @@
         <p role="alert" class="text-xs text-destructive">{weightError}</p>
       {/if}
       <div class="flex justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" onclick={() => (weightOpen[examId] = false)}>
+        <Button type="button" variant="ghost" size="sm" onclick={() => (weightOpen[examId] = false)}>
           Abbrechen
         </Button>
         <Button
@@ -1280,8 +1320,11 @@
   {/snippet}
 
   {#if selectedClass}
-    <section class="overflow-hidden rounded-md border bg-background" aria-label={`Klasse ${selectedClass.name}`}>
-      <div class="flex flex-wrap items-center gap-1 border-b px-3 py-2">
+    <!-- overflow-hidden entfernt, damit der sticky Header (top-12, direkt unter dem
+         globalen App-Header) beim Scrollen stehen bleibt; Ecken oben über rounded-t-md. -->
+    <section class="rounded-md border bg-background" aria-label={`Klasse ${selectedClass.name}`}>
+      <!-- Header der Content-Area: sticky + halbtransparent + backdrop-blur (Layering-Effekt). -->
+      <div class="sticky top-12 z-30 flex flex-wrap items-center gap-1 rounded-t-md border-b bg-background/80 px-3 py-2 backdrop-blur">
         <h2 class="mr-auto flex items-center gap-1.5 text-sm font-semibold">
           <span class="size-2.5 shrink-0 rounded-full" style:background-color={classColor} aria-hidden="true"></span>
           {selectedClass.name}
@@ -1336,7 +1379,7 @@
              Hochstufen, Löschen) — Dialoge rendert ClassActionDialogs am Seitenende. -->
         <DropdownMenu.Root>
           <DropdownMenu.Trigger
-            class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground motion-ui hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
             aria-label={`Aktionen für Klasse ${selectedClass.name}`}
             title={`Aktionen für Klasse ${selectedClass.name}`}
           >
@@ -1371,56 +1414,63 @@
 
       {#if overview}
         {#if overview.rows.length === 0}
-          <!-- Leerzustand: Klasse ohne Schüler — zwei Einstiege: inline anlegen oder Liste einfügen. -->
-          <div class="flex flex-col gap-3 p-3">
+          <!-- Leerzustand: Klasse ohne Schüler — CTA führt direkt zum Anlegen. -->
+          <div class="flex flex-col gap-4 p-4">
             {#if addStudentOpen}
               {@render addStudentForm()}
             {:else}
-              <div class="rounded-md border border-dashed px-3 py-6 text-center">
-                <p class="text-sm text-muted-foreground">Noch keine Schüler in dieser Klasse.</p>
-                <div class="mt-3 flex flex-wrap items-center justify-center gap-2">
-                  <Button size="sm" disabled={selectedClassId === null} onclick={openAddStudent}>
-                    <PlusIcon /> Schüler anlegen
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={selectedClassId === null}
-                    onclick={() => openManageDialog("bulk")}
-                  >
-                    <ListPlusIcon /> Liste einfügen
-                  </Button>
-                  {#if overview.columns.length === 0}
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      href={`/assessments?create=1&class=${selectedClassId}`}
-                      title={`Leistung für Klasse ${selectedClass.name} anlegen (Klasse vorbelegt)`}
-                    >
-                      <PlusIcon /> Leistung anlegen
-                    </Button>
-                  {/if}
-                </div>
-              </div>
-            {/if}
-          </div>
-        {:else}
-          <div class="flex flex-col gap-3 p-3">
-            {#if overview.columns.length === 0}
-              <div class="flex flex-wrap items-center gap-2">
-                <p class="mr-auto text-sm text-muted-foreground">
-                  Keine Leistungen für diese Klasse angelegt.
-                </p>
+              <EmptyState
+                icon={UsersIcon}
+                title="Noch keine Schüler erfasst"
+                description="Lege den ersten Schüler direkt an oder füge eine ganze Namensliste auf einmal ein."
+              >
+                <Button size="sm" disabled={selectedClassId === null} onclick={openAddStudent}>
+                  <PlusIcon /> Schüler anlegen
+                </Button>
                 <Button
-                  variant="outline"
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={selectedClassId === null}
+                  onclick={() => openManageDialog("bulk")}
+                >
+                  <ListPlusIcon /> Liste einfügen
+                </Button>
+              </EmptyState>
+            {/if}
+            {#if overview.columns.length === 0}
+              <EmptyState
+                icon={ClipboardListIcon}
+                title="Noch keine Leistungen angelegt"
+                description="Erfasse die erste Klassenarbeit oder mündliche Leistung für diese Klasse."
+              >
+                <Button
                   size="sm"
                   href={`/assessments?create=1&class=${selectedClassId}`}
                   title={`Leistung für Klasse ${selectedClass.name} anlegen (Klasse vorbelegt)`}
                 >
                   <PlusIcon /> Leistung anlegen
                 </Button>
-              </div>
+              </EmptyState>
+            {/if}
+          </div>
+        {:else}
+          <div class="flex flex-col gap-4 p-4">
+            {#if overview.columns.length === 0}
+              <!-- Leerzustand: Klasse hat Schüler, aber noch keine Leistungen. -->
+              <EmptyState
+                icon={ClipboardListIcon}
+                title="Noch keine Leistungen angelegt"
+                description="Ohne Leistung gibt es keine Noten — lege die erste Leistung für diese Klasse an."
+              >
+                <Button
+                  size="sm"
+                  href={`/assessments?create=1&class=${selectedClassId}`}
+                  title={`Leistung für Klasse ${selectedClass.name} anlegen (Klasse vorbelegt)`}
+                >
+                  <PlusIcon /> Leistung anlegen
+                </Button>
+              </EmptyState>
             {/if}
             <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <!-- Kachel „x Schüler“: klickbar, öffnet den Verwaltungs-Dialog („Schüler verwalten“).
@@ -1429,12 +1479,12 @@
                    der Karte (optisch „in die Ecke gequetscht“). -->
               <button
                 type="button"
-                class="relative block h-full w-full rounded-xl text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                class="relative block h-full w-full rounded-xl text-left motion-ui hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
                 onclick={() => openManageDialog("manage")}
                 aria-label={`Schüler verwalten (${studentCount} Schüler): anlegen, Liste einfügen, umbenennen, löschen`}
                 title="Schüler verwalten (anlegen, Liste einfügen, umbenennen, löschen)"
               >
-                <Card.Root size="sm" class="relative h-full w-full">
+                <Card.Root size="sm" class="card-depth relative h-full w-full">
                   <Card.Content class="gap-1">
                     <p class="text-2xl font-semibold leading-none tabular-nums">{studentCount}</p>
                     <Card.Description class="text-xs">Schüler in der Klasse</Card.Description>
@@ -1446,11 +1496,12 @@
               </button>
               <Popover.Root bind:open={examsPopoverOpen}>
                 <Popover.Trigger
-                  class="relative cursor-pointer transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                  class="relative cursor-pointer motion-ui hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
                   aria-label="Leistungen der Klasse auswählen"
                 >
                   {#snippet child({ props })}
-                    <Card.Root size="sm" {...props}>
+                    {@const triggerClass = (props as Record<string, unknown>).class as string | undefined}
+                    <Card.Root size="sm" {...props} class={cn("card-depth", triggerClass)}>
                       <Card.Content class="gap-1">
                         <p class="text-2xl font-semibold leading-none tabular-nums">{examCount}</p>
                         <Card.Description class="text-xs">Leistungen</Card.Description>
@@ -1483,7 +1534,7 @@
                   </ul>
                 </Popover.Content>
               </Popover.Root>
-              <Card.Root size="sm">
+              <Card.Root size="sm" class="card-depth">
                 <Card.Content class="gap-1">
                   <!-- Nur die Zahl wird farbig (Textfarbe), ohne Hintergrund-Hervorhebung. -->
                   <p
@@ -1497,7 +1548,7 @@
                   <Card.Description class="text-xs">Klassenschnitt (gewichtet, KA + Einzelnoten)</Card.Description>
                 </Card.Content>
               </Card.Root>
-              <Card.Root size="sm">
+              <Card.Root size="sm" class="card-depth">
                 <Card.Content class="gap-1">
                   <p class="text-2xl font-semibold leading-none tabular-nums">{formatPercent(completeness)}</p>
                   <Card.Description class="text-xs">Vollständigkeit</Card.Description>
@@ -1518,7 +1569,7 @@
                   gespeicherte Noten bleiben unverändert.
                 </span>
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="sm"
                   class="ml-auto"
                   onclick={() => void resetExcludedExams()}
@@ -1528,36 +1579,68 @@
               </div>
             {/if}
 
+            <!-- Toolbar über der Schülerliste: Primäraktion prominent links (default-Variante),
+                 Suche/Filter/Sortierung gemeinsam rechtsbündig, mit Divider getrennt. -->
             <div class="flex flex-wrap items-center gap-3">
-              <Input
-                bind:value={overviewQuery}
-                placeholder="Schüler suchen …"
-                aria-label="Schüler nach Vor- oder Nachname filtern"
-                class="h-8 w-56"
-              />
-              <!-- Halbjahr-Filter: nur sichtbar, wenn die Funktion in /config aktiviert ist.
-                   Umschalten lädt die Übersicht mit dem term-Parameter neu (Szenario-Toggles
-                   und Gewichtung bleiben davon unberührt und kombinierbar). -->
-              <TermFilterChips
-                enabled={termFeatureEnabled}
-                bind:term={termFilter}
-                onChange={() => void reloadClassData(selectedClassId)}
-              />
-              <div class="flex items-center gap-2">
-                <Switch id="only-missing" bind:checked={onlyMissing} size="sm" />
-                <Label for="only-missing" class="text-sm font-normal text-muted-foreground">
-                  Nur Schüler mit fehlenden Noten
-                </Label>
-              </div>
               <Button
-                variant="outline"
                 size="sm"
-                class="ml-auto"
                 href={`/assessments?create=1&class=${selectedClassId}`}
                 title={`Leistung für Klasse ${selectedClass.name} anlegen (Klasse vorbelegt)`}
               >
                 <PlusIcon /> Leistung anlegen
               </Button>
+              <div class="ml-auto flex flex-wrap items-center gap-2">
+                <!-- Fuzzy-Suche: filtert die Schülerzeilen der Tabelle live nach der Eingabe. -->
+                <Input
+                  bind:value={overviewQuery}
+                  placeholder="Schüler suchen …"
+                  aria-label="Schülerzeilen nach Name filtern (Fuzzy-Suche)"
+                  class="h-8 w-56"
+                />
+                <!-- Halbjahr-Filter: nur sichtbar, wenn die Funktion in /config aktiviert ist.
+                     Umschalten lädt die Übersicht mit dem term-Parameter neu (Szenario-Toggles
+                     und Gewichtung bleiben davon unberührt und kombinierbar). -->
+                <TermFilterChips
+                  enabled={termFeatureEnabled}
+                  bind:term={termFilter}
+                  onChange={() => void reloadClassData(selectedClassId)}
+                />
+                <div class="flex items-center gap-2">
+                  <Switch id="only-missing" bind:checked={onlyMissing} size="sm" />
+                  <Label for="only-missing" class="text-sm font-normal text-muted-foreground">
+                    Nur Schüler mit fehlenden Noten
+                  </Label>
+                </div>
+                <Separator orientation="vertical" class="h-5" aria-hidden="true" />
+                <!-- Sortierung als segmentierte Gruppe (dreistufig: asc → desc → Standard). -->
+                <div
+                  class="flex items-center gap-0.5 rounded-md border bg-background p-0.5"
+                  role="group"
+                  aria-label="Schülerliste sortieren"
+                >
+                  {#each sortOptions as opt (opt.key)}
+                    <button
+                      type="button"
+                      class={cn(
+                        "motion-ui inline-flex h-7 cursor-pointer items-center gap-1 rounded-sm px-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80",
+                        activeSort.key === opt.key
+                          ? "bg-muted font-semibold text-foreground"
+                          : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                      )}
+                      onclick={() => toggleSort(opt.key)}
+                      aria-pressed={activeSort.key === opt.key}
+                      title={opt.title}
+                    >
+                      {#if opt.key === "average"}
+                        <span class="font-semibold leading-none" aria-hidden="true">Ø</span>
+                      {:else}
+                        {opt.label}
+                      {/if}
+                      {@render sortArrow(opt.key)}
+                    </button>
+                  {/each}
+                </div>
+              </div>
             </div>
 
             {#if cellError}
@@ -1594,52 +1677,18 @@
                             : "descending"
                           : "none"}
                       >
+                        <!-- Sortierung läuft über die Toolbar über der Liste; hier nur der Indikator. -->
                         <div class="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            class="inline-flex cursor-pointer items-center gap-1"
-                            onclick={() => toggleSort("name")}
-                            aria-pressed={activeSort.key === "name"}
-                            title="Nach Name sortieren (Klick: aufsteigend → absteigend → Standard)"
-                          >
+                          <span class="inline-flex items-center gap-1">
                             Schüler
                             {@render sortArrow("name")}
-                          </button>
-                          <button
-                            type="button"
-                            class={cn(
-                              "inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground",
-                              activeSort.key === "average" ? "text-foreground" : "text-muted-foreground",
-                            )}
-                            onclick={() => toggleSort("average")}
-                            aria-pressed={activeSort.key === "average"}
-                            aria-label="Nach Schnitt sortieren"
-                            title="Nach Schnitt sortieren (Klick: beste zuerst → schlechteste zuerst → Standard)"
-                          >
-                            <!-- Ø = Durchschnittszeichen (kein Icon: Lucide-diameter hat den Strich im falschen Winkel) -->
-                            <span class="text-xs font-semibold leading-none" aria-hidden="true">Ø</span>
-                            {@render sortArrow("average")}
-                          </button>
-                          <button
-                            type="button"
-                            class={cn(
-                              "inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground",
-                              activeSort.key === "missing" ? "text-foreground" : "text-muted-foreground",
-                            )}
-                            onclick={() => toggleSort("missing")}
-                            aria-pressed={activeSort.key === "missing"}
-                            aria-label="Nach fehlenden Noten sortieren"
-                            title="Nach fehlenden Noten sortieren (Klick: wenigste zuerst → meiste zuerst → Standard)"
-                          >
-                            <ListXIcon class="size-3.5" aria-hidden="true" />
-                            {@render sortArrow("missing")}
-                          </button>
+                          </span>
                         </div>
                         <!-- Drag-Griff am rechten Rand des Namenskopfs: Breite der Spalte per Ziehen
                              anpassen (persistiert); Doppelklick stellt „automatisch“ wieder her.
                              Sticky-Kopf: Griff bleibt beim Scrollen erreichbar. -->
                         <div
-                          class="absolute top-0 right-0 z-10 h-full w-2 cursor-col-resize touch-none bg-transparent transition-colors hover:bg-primary/50 focus-visible:bg-primary/50"
+                          class="absolute top-0 right-0 z-10 h-full w-2 cursor-col-resize touch-none bg-transparent motion-ui hover:bg-primary/50 focus-visible:bg-primary/50"
                           role="separator"
                           aria-orientation="vertical"
                           aria-label="Breite der Namensspalte anpassen"
@@ -1650,7 +1699,7 @@
                       </TableHead>
                       {#each overview.columns as col (col.exam_id)}
                         {@const excluded = excludedSet.has(col.exam_id)}
-                        {@const KindIcon = examKindIcon(col.kind)}
+                        {@const KindIcon = examKindIcon(col.kind, examKinds)}
                         <!-- Kompakter Dreizeilen-Kopf (Breite über die auto-<col>, sie teilt den
                              Überschuss gleichmäßig): Zeile 1 = Art als Icon (zentrale Map in
                              exam-kinds.ts) + Gewichtung als schlichte Zahl (× 1 / × 2,5, Popover-Trigger)
@@ -1675,7 +1724,7 @@
                             >
                               <Popover.Trigger
                                 class={cn(
-                                  "text-[10px] leading-tight tabular-nums underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                  "text-[10px] leading-tight tabular-nums underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80",
                                   excluded && "line-through",
                                 )}
                                 title="Gewichtung inline anpassen"
@@ -1728,32 +1777,35 @@
                           : "none"}
                         title="Schnitt (KA + Einzelnoten)"
                       >
-                        <button
-                          type="button"
-                          class="inline-flex cursor-pointer items-center justify-center gap-1"
-                          onclick={() => toggleSort("average")}
-                          aria-pressed={activeSort.key === "average"}
-                          title="Schnitt (KA + Einzelnoten) — gewichteter Schnitt über alle Noten des Schülers; klicken zum Sortieren"
+                        <!-- Sortierung läuft über die Toolbar; hier nur der Indikator. -->
+                        <span
+                          class="inline-flex items-center justify-center gap-1"
+                          title="Schnitt (KA + Einzelnoten) — gewichteter Schnitt über alle Noten des Schülers; Sortierung über die Toolbar"
                         >
                           <!-- Ø = Durchschnittszeichen statt Icon (Lucide-diameter-Strich im falschen Winkel) -->
                           <span class="text-base font-semibold leading-none" aria-hidden="true">Ø</span>
                           {@render sortArrow("average")}
-                        </button>
+                        </span>
                       </TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {#each visibleRows as row (row.student_id)}
+                    {#each visibleRows as row, ri (row.student_id)}
                       {@const rowMissing = row.missing > 0}
                       {@const individualCount = row.individual_grades.length}
                       <!-- Zeile mit mindestens einer fehlenden Note: dezente Amber-Hinterlegung
                            (Hover legt sich als stärkere Stufe darüber, siehe MISSING_ROW_CLASS). -->
-                      <TableRow class={cn("group", rowMissing ? MISSING_ROW_CLASS : "hover:bg-muted")}>
+                      <TableRow
+                        class={cn(
+                          "group motion-ui",
+                          rowMissing ? MISSING_ROW_CLASS : "hover:bg-muted",
+                        )}
+                      >
                         <!-- Namensspalte in der Zeile: sticky left, opaque bg inkl. Hover-Farbe (bei
                              fehlenden Noten die opake Amber-Variante); Breite über die <col>. -->
                         <TableCell
                           class={cn(
-                            "sticky left-0 z-10 border-r px-3 py-1.5",
+                            "motion-ui sticky left-0 z-10 border-r px-3 py-1.5",
                             rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
                           )}
                         >
@@ -1820,7 +1872,7 @@
                             <button
                               type="button"
                               class={cn(
-                                "relative inline-flex size-8 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                "relative inline-flex size-8 shrink-0 items-center justify-center rounded-md motion-ui hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80",
                                 individualCount > 0
                                   ? "text-foreground"
                                   : "text-muted-foreground opacity-40 group-hover:opacity-100 focus-within:opacity-100",
@@ -1857,7 +1909,7 @@
                                 }}
                               >
                                 <Popover.Trigger
-                                  class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                                  class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground motion-ui hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
                                   aria-label={`Kommentar von ${row.first_name} ${row.last_name}`}
                                   title={row.comment
                                     ? `Kommentar bearbeiten (${row.comment.length} Zeichen)`
@@ -1877,7 +1929,7 @@
                               <!-- Drei-Punkte-Menü je Zeile: alle weiteren Aktionen konsolidiert. -->
                               <DropdownMenu.Root>
                                 <DropdownMenu.Trigger
-                                  class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                                  class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground motion-ui hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
                                   aria-label={`Aktionen für ${row.first_name} ${row.last_name}`}
                                   title={`Aktionen für ${row.first_name} ${row.last_name}`}
                                 >
@@ -1940,6 +1992,10 @@
                                   title="Note direkt erfassen (onBlur speichern)"
                                   bind:value={gradeDrafts[key]}
                                   onblur={() => void handleGradeBlur(row, i, col)}
+                                  onkeydown={(e) =>
+                                    handleGridKeydown(e, { quarterChars })}
+                                  data-row={ri}
+                                  data-col={i}
                                   class={cn(
                                     "h-7 w-14 px-1 text-center tabular-nums",
                                     value === null && "text-muted-foreground",
@@ -1958,7 +2014,7 @@
                                   >
                                     <Popover.Trigger
                                       class={cn(
-                                        "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                        "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80",
                                         cell.note
                                           ? "opacity-100"
                                           : "opacity-0 group-hover:opacity-60 focus-visible:opacity-100",
@@ -1989,10 +2045,19 @@
                                 gradeColorClass(value),
                                 excluded && "opacity-40",
                               )}
-                              title="Berechnete Leistung — Erfassung über die Detailseite der Leistung"
+                              title={col.input_mode === "average"
+                                ? "Durchschnittsleistung — Erfassung der Einzelnoten über die Detailseite der Leistung"
+                                : "Berechnete Leistung — Erfassung über die Detailseite der Leistung"}
                             >
                               <div class="relative flex items-center justify-center gap-0.5">
                                 <span class={cn(excluded && "line-through")}>{formatGrade(value)}</span>
+                                {#if cell?.average?.is_rounded}
+                                  <span
+                                    class="text-xs text-muted-foreground"
+                                    title={`Gerundet — Rohwert ${formatNumDe(cell.average.raw, 2)} (${cell.average.n_grades} ${cell.average.n_grades === 1 ? "Note" : "Noten"})`}
+                                    aria-label={`Gerundet — Rohwert ${formatNumDe(cell.average.raw, 2)} (${cell.average.n_grades} Noten)`}
+                                  >*</span>
+                                {/if}
                                 {#if cell}
                                   <Popover.Root
                                     open={noteOpen[key] ?? false}
@@ -2003,7 +2068,7 @@
                                   >
                                     <Popover.Trigger
                                       class={cn(
-                                        "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                                        "inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80",
                                         cell.note
                                           ? "opacity-100"
                                           : "opacity-0 group-hover:opacity-60 focus-visible:opacity-100",
@@ -2032,7 +2097,7 @@
                              Spalte), opaque bg, Wert bold. -->
                         <TableCell
                           class={cn(
-                            "sticky right-0 z-10 border-l px-3 py-1.5 text-center font-bold tabular-nums",
+                            "motion-ui sticky right-0 z-10 border-l px-3 py-1.5 text-center font-bold tabular-nums",
                             rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
                             row.average === null && "text-muted-foreground",
                             gradeColorClass(row.average),
@@ -2116,7 +2181,7 @@
         <p role="alert" class="mt-2 text-xs text-destructive">{dialogError}</p>
       {/if}
       <div class="mt-4 flex justify-end gap-2">
-        <Button variant="outline" size="sm" onclick={() => (studentToDelete = null)}>Abbrechen</Button>
+        <Button variant="ghost" size="sm" onclick={() => (studentToDelete = null)}>Abbrechen</Button>
         <Button variant="destructive" size="sm" onclick={() => void handleDeleteStudent()}>
           Löschen
         </Button>
@@ -2221,7 +2286,7 @@
                         }}
                       >
                         <Popover.Trigger
-                          class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                          class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground motion-ui hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
                           aria-label={`Kommentar von ${student.first_name} ${student.last_name}`}
                           title={student.comment
                             ? `Kommentar bearbeiten (${student.comment.length} Zeichen)`
@@ -2271,15 +2336,22 @@
           </Table>
         </div>
       {:else}
-        <p class="text-sm text-muted-foreground">
-          Noch keine Schüler in dieser Klasse — über „Liste einfügen“ oder die Anlege-Zeile der Übersicht anlegen.
-        </p>
+        <EmptyState
+          icon={UsersIcon}
+          title="Noch keine Schüler in dieser Klasse"
+          description="Über „Liste einfügen“ oder die Anlege-Zeile der Übersicht anlegen."
+          class="py-6"
+        >
+          <Button type="button" variant="ghost" size="sm" onclick={() => (manageTab = "bulk")}>
+            <ListPlusIcon /> Liste einfügen
+          </Button>
+        </EmptyState>
       {/if}
       {#if studentError}
         <p role="alert" class="text-xs text-destructive">{studentError}</p>
       {/if}
       <Dialog.Footer>
-        <Button type="button" variant="outline" onclick={() => (manageOpen = false)}>Schließen</Button>
+        <Button type="button" variant="ghost" onclick={() => (manageOpen = false)}>Schließen</Button>
       </Dialog.Footer>
     {:else}
       <form class="flex flex-col gap-3" onsubmit={handleBulkImport}>
@@ -2306,7 +2378,7 @@
             id="bulk-text"
             bind:value={bulkText}
             rows={8}
-            placeholder={"tim cook\nsundar pijay\napple nerd\nangela merkel"}
+            placeholder={"Lena Hoffmann\nJonas Weber\nMia Schneider\nNoah Fischer\nEmma Wagner"}
             aria-label="Schülerliste"
             class="max-h-56"
           />
@@ -2348,7 +2420,7 @@
           <p role="alert" class="text-xs text-destructive">{bulkError}</p>
         {/if}
         <Dialog.Footer>
-          <Button type="button" variant="outline" onclick={() => (manageOpen = false)}>Abbrechen</Button>
+          <Button type="button" variant="ghost" onclick={() => (manageOpen = false)}>Abbrechen</Button>
           <Button type="submit" disabled={validStudents.length === 0 || bulkImporting}>
             {bulkImporting ? "Wird angelegt …" : "Übernehmen"}
           </Button>
@@ -2468,7 +2540,7 @@
         {/if}
         <Dialog.Footer>
           {#if editingGradeId !== null}
-            <Button type="button" variant="outline" onclick={cancelEditGrade}>Abbrechen</Button>
+            <Button type="button" variant="ghost" onclick={cancelEditGrade}>Abbrechen</Button>
           {/if}
           <Button type="submit" disabled={formSaving}>
             {formSaving ? "Wird gespeichert …" : editingGradeId !== null ? "Speichern" : "Note anlegen"}
@@ -2543,7 +2615,12 @@
             </Table>
           </div>
         {:else}
-          <p class="text-sm text-muted-foreground">Noch keine Einzelnoten erfasst.</p>
+          <EmptyState
+            icon={NotebookPenIcon}
+            title="Noch keine Einzelnoten erfasst"
+            description="Nutze das Formular oben, um die erste mündliche Note anzulegen."
+            class="py-6"
+          />
         {/if}
       </div>
     {/if}

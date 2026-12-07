@@ -34,7 +34,7 @@ export function stichtagDe(now = new Date()): string {
 }
 
 /** Dateiname-Slug aus einem Namen: „11a“ → „11a“, „Klasse 11 Ä“ → „klasse-11-a“. */
-function slug(stem: string): string {
+export function slug(stem: string): string {
   const slugged = stem
     .toLowerCase()
     .normalize("NFD")

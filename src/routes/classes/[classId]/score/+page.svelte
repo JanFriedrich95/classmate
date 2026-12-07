@@ -16,6 +16,7 @@
   import { formatWeighting, formatWeightingWithPercent } from "$lib/weighting-model.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
   import { cn } from "$lib/utils.js";
+  import { sortStudentsByName } from "$lib/utils/sortStudents.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
@@ -126,6 +127,17 @@
 
   /** Klasse ohne Leistungen (keine Spalten) — dezent in der Detailsektion kennzeichnen. */
   const hasNoExams = $derived((data?.columns.length ?? 0) === 0);
+
+  /**
+   * Schülerzeilen inkl. zugehöriger Matrix-Zeile (`cells`), nach deutscher Collation
+   * sortiert — matrix[i] gehört zu students[i], daher wird paarweise sortiert.
+   * Backend-Reihenfolge ist nur ASCII-NOCASE (siehe sortStudentsByName).
+   */
+  const studentRows = $derived(
+    sortStudentsByName(
+      (data?.students ?? []).map((student, i) => ({ ...student, cells: data?.matrix[i] ?? [] })),
+    ),
+  );
 </script>
 
 <svelte:head>
@@ -198,7 +210,7 @@
             {#if scheme}
               Schema „{scheme.name}“ ({schemeScaleLabel(scheme)})
             {/if}
-            · {data.students.length} Schüler
+            · {studentRows.length} Schüler
             · Stichtag: {stichtag}
           </p>
         </div>
@@ -229,7 +241,7 @@
             — voraussichtliche Endnote (gewichteter Schnitt aller Noten des Schülers in der Klasse)
           </span>
         </h2>
-        {#if data.students.length > 0}
+        {#if studentRows.length > 0}
           <div class="mt-2 rounded-md border bg-background">
             <Table class="table-fixed">
               <TableHeader>
@@ -242,7 +254,7 @@
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {#each data.students as student (student.student_id)}
+                {#each studentRows as student (student.student_id)}
                   <TableRow>
                     <TableCell class="px-2 py-1">
                       <p class="truncate text-sm font-medium" title={`${student.last_name}, ${student.first_name}`}>
@@ -347,8 +359,8 @@
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {#each data.students as student, i (student.student_id)}
-                      {@const row = data.matrix[i] ?? []}
+                    {#each studentRows as student (student.student_id)}
+                      {@const row = student.cells}
                       <TableRow>
                         <TableCell class="px-2 py-1">
                           <p class="truncate text-sm" title={`${student.last_name}, ${student.first_name}`}>

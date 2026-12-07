@@ -1,12 +1,19 @@
 <script lang="ts">
-  import { goto } from "$app/navigation";
+  import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import {
     addExamTask,
+    addGrade,
     deleteExamTask,
+    deleteGrade,
     errorMessage,
+    examGradeAverage,
     examPointOverview,
     listClasses,
+    listExamGrades,
+    listExamOverview,
+    lockExamRows,
+    listExamKinds,
     listExams,
     listGradingSchemes,
     listSubjects,
@@ -17,30 +24,39 @@
     weightPercent,
     type Class,
     type Exam,
+    type ExamKind,
+    type ExamOverviewRow,
     type ExamPointOverview,
     type ExamPointOverviewRow,
     type ExamPointOverviewTask,
+    type Grade,
     type GradingScheme,
     type InputMode,
     type Subject,
   } from "$lib/ipc";
   import { dragHandle, dragHandleZone, type DndEvent } from "svelte-dnd-action";
   import { flip } from "svelte/animate";
-  import { formatWeightingWithPercent } from "$lib/weighting-model.js";
-  import { EXAM_KINDS } from "$lib/exam-kinds.js";
+  import { handleGridKeydown } from "$lib/grid-navigation.js";
+  import { quarterChars } from "$lib/quarter-chars.svelte.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
   import {
     effectiveThresholds,
     formatNumDe,
     formatSchemeValue,
+    parseSchemeValueInput,
     schemeGradeBoundaries,
+    schemeValueError,
     schemeValueForSumThresholds,
   } from "$lib/grading-model.js";
   import { scoreColorBarClass, scoreColorClass } from "$lib/score-color.js";
-  import { appSettings } from "$lib/app-settings.svelte.js";
+  import { appSettings, type TaskStatMode } from "$lib/app-settings.svelte.js";
   import { cn } from "$lib/utils.js";
+  import { sortStudents } from "$lib/utils/sortStudents.js";
+  import { formatStudentName, type NameDisplayMode } from "$lib/utils/student-name.js";
+  import { exportExam, type ScoreExportStatus } from "$lib/exam-export.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
-  import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
+  import ExamHeader from "$lib/components/exam-header.svelte";
+  import StudentSearch from "$lib/components/student-search.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -57,12 +73,27 @@
   } from "$lib/components/ui/table/index.js";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
   import GripVerticalIcon from "@lucide/svelte/icons/grip-vertical";
+  import LockIcon from "@lucide/svelte/icons/lock";
+  import LockOpenIcon from "@lucide/svelte/icons/lock-open";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
 
-  /** Wählbare Leistungsarten — zentral in exam-kinds.ts gepflegt. */
-  const assessmentKinds = EXAM_KINDS;
+  /** Wählbare Leistungsarten — konfigurierbar (exam_kinds), geladen via listExamKinds. */
+  let examKinds = $state<ExamKind[]>([]);
+  const assessmentKinds = $derived(examKinds.map((k) => k.name));
+
+  /** Wählbare Namensformate für Anzeige und Sortierung (persistiert über appSettings). */
+  const nameFormatOptions: { value: NameDisplayMode; label: string }[] = [
+    { value: "firstLast", label: "Vorname Nachname" },
+    { value: "lastFirst", label: "Nachname, Vorname" },
+  ];
+
+  /** Wählbare Darstellungen der Aufgaben-Statistik (persistiert über appSettings). */
+  const taskStatModeOptions: { value: TaskStatMode; label: string }[] = [
+    { value: "absolute", label: "Ø Punkte" },
+    { value: "relative", label: "% von max" },
+  ];
 
   // Notenschlüssel: nur noch max_points (Nenner für den Prozentwert) wird pro Arbeit gesetzt;
   // die Umrechnung in den Notenwert läuft über das Schema der Klasse (overview.scheme).
@@ -78,8 +109,92 @@
   let assessmentMissing = $state(false);
   // Punkte-Übersicht: Aufgaben als Spalten, Schüler als Zeilen (eine Quelle für Raster, Notenspiegel, Statistik).
   let overview = $state<ExamPointOverview | null>(null);
+
+  // Durchschnittsleistung (input_mode 'average', Migration 0017): pro Schüler der
+  // gerundete Durchschnitt (list_exam_overview) + alle Einzelnoten (list_exam_grades).
+  let avgRows = $state<ExamOverviewRow[]>([]);
+  let avgEntries = $state<Grade[]>([]);
+  // Eingabepuffer der „Note erfassen“-Zeile je Schüler (onBlur-Speichern via add_grade).
+  let avgValueDrafts = $state<Record<number, string>>({});
+  let avgDateDrafts = $state<Record<number, string>>({});
+  let avgNoteDrafts = $state<Record<number, string>>({});
+  let avgError = $state<string | null>(null);
+  // Gesamtnotendurchschnitt der Leistung (Backend: Mittel der grades-Einträge mit dieser exam_id);
+  // null = noch keine Note vergeben (Anzeige: Platzhalter „—“).
+  let gradeAverage = $state<number | null>(null);
   // Eingabepuffer der Punktezellen, Schlüssel `${student_id}:${task_id}`; leer = nicht eingetragen.
   let drafts = $state<Record<string, string>>({});
+
+  // View/Edit-Mode der Tabelle (rein lokaler UI-Zustand, nichts wird persistiert):
+  // false = View-Mode (gesperrte Zeilen readonly), true = gesamte Tabelle entsperrt.
+  let editMode = $state(false);
+
+  // ---------- Erfassungs-Pipeline (Suchfeld über dem Punkteraster) ----------
+
+  let searchRef = $state<StudentSearch | null>(null);
+  // Hinweis im Suchfeld-Kontext (z. B. „gesperrt“ bei gesperrten Zeilen).
+  let searchNotice = $state<string | null>(null);
+  // Kurzzeit-Hervorhebung der zuletzt bearbeiteten/gewählten Zeile (ca. 300 ms).
+  let highlightStudentId = $state<number | null>(null);
+  let highlightTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Hebt eine Schülerzeile kurz (300 ms) subtil hervor — Bestätigung nach Auswahl/Zeilenende. */
+  function highlightRow(studentId: number) {
+    highlightStudentId = studentId;
+    clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => (highlightStudentId = null), 300);
+  }
+
+  /**
+   * Auswahl aus dem Suchfeld: gesperrte Zeile -> nur hervorheben + Badge im Suchfeld-Kontext
+   * (kein Sprung in die Zelle); sonst Sprung in die erste LEERE Eingabezelle der Zeile
+   * (vollständig erfasste Zeile: erste Zelle). Der Fokus bleibt bei gesperrten Zeilen im
+   * Suchfeld (das Feld hat ihn durch Enter/Maus bereits).
+   */
+  function selectStudent(studentId: number) {
+    const ri = rows.findIndex((r) => r.student_id === studentId);
+    if (ri < 0) return;
+    const row = rows[ri];
+    if (rowLocked(row)) {
+      highlightRow(studentId);
+      searchNotice = `„${formatStudentName(row, nameMode)}“ ist gesperrt`;
+      return;
+    }
+    const cells = [
+      ...document.querySelectorAll<HTMLInputElement>(`input[data-row="${ri}"][data-col]`),
+    ].filter((input) => !input.readOnly && !input.disabled);
+    if (cells.length === 0) return;
+    const target = cells.find((input) => input.value === "") ?? cells[0];
+    target.focus();
+    target.select();
+  }
+
+  /**
+   * Zeilenende (Enter/Tab/Pfeil-rechts in der letzten Zelle der Zeile): Fokus zurück ins
+   * geleerte Suchfeld, bearbeitete Zeile kurz hervorheben. Mausklicks außerhalb der Zeile
+   * lösen diesen Weg NICHT aus — onRowEnd feuert nur aus dem Keydown-Handler der Zellen.
+   */
+  function handleRowEnd(el: HTMLElement) {
+    const ri = Number(el.dataset.row);
+    const row = rows[ri];
+    if (row) highlightRow(row.student_id);
+    searchRef?.clear();
+    searchRef?.focus();
+  }
+
+  /** Hotkey „/“: fokussiert das Suchfeld von überall auf der Seite (nie aus einem Input heraus). */
+  function handleGlobalKeydown(event: KeyboardEvent) {
+    if (event.key !== "/") return;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    searchRef?.focus();
+  }
 
   let error = $state<string | null>(null);
   // Fehler des Notenschlüssels (inline unter den Eingabefeldern).
@@ -91,24 +206,27 @@
   let editOpen = $state(false);
   let editError = $state<string | null>(null);
   let editClassId = $state<number | null>(null);
-  let editKind = $state<string>(assessmentKinds[0]);
+  let editKind = $state<string>("");
   let editDate = $state("");
   let editTitle = $state("");
   let editWeighting = $state<number | null>(1);
-  // Erfassungsmodus (Migration 0008) und Schwellen-Overrides in PROZENT (null = Default);
-  // die Einheit (Prozent/Punkte) ist reine Anzeige in GradeThresholdFields.
+  // Erfassungsmodus (Migration 0008) im Bearbeiten-Dialog; die Bewertungsparameter
+  // (max_points, Schwellen) werden dort nicht mehr geändert, sondern im
+  // Notenschlüssel-Bereich des Kopfs (siehe key*-Drafts).
   let editInputMode = $state<InputMode>("points");
-  let editGrade1From = $state<number | null>(null);
-  let editGrade6Upto = $state<number | null>(null);
-  // Welches Schwellenfeld zuletzt eine ungültige Eingabe enthielt.
-  let editThresholdInvalid = $state<"grade1" | "grade6" | null>(null);
   // Prozentwirkung der Gewichtung im Kopf (bestehend) und im Edit-Dialog (live, debounced).
   let headerPercent = $state<number | null>(null);
   let editPercent = $state<number | null>(null);
   let percentTimer: ReturnType<typeof setTimeout> | undefined;
 
-  // Notenschlüssel: Eingabepuffer für max_points (leer = nicht gesetzt).
-  let keyMaxDraft = $state("");
+  // Notenschlüssel: Eingabepuffer für die Schwellen-Overrides in PROZENT (null =
+  // Schema-Default); die Einheit (Prozent/Punkte) ist reine Anzeige in
+  // GradeThresholdFields im Kopfbereich. Nenner ist immer die Summe der Aufgaben-Maxima
+  // (max_points wird nicht gepflegt).
+  let keyGrade1Draft = $state<number | null>(null);
+  let keyGrade6Draft = $state<number | null>(null);
+  // Welches Schwellenfeld zuletzt eine ungültige Eingabe enthielt.
+  let keyThresholdInvalid = $state<"grade1" | "grade6" | null>(null);
 
   // Aufgaben-Dialog (anlegen/bearbeiten) und Lösch-Bestätigung.
   let taskDialogOpen = $state(false);
@@ -132,9 +250,16 @@
   // Lösch-Bestätigung der ganzen Leistung (AlertDialog, oben rechts im Kopf).
   let deleteTarget = $state<Exam | null>(null);
 
+  // PDF-Export der Leistungsübersicht: Inline-Status (Erfolg mit Pfad / Fehler) wie auf
+  // den Score-Seiten, plus Busy-Zustand für den Button (siehe ExamHeader).
+  let exportStatus = $state<ScoreExportStatus | null>(null);
+  let exportBusy = $state(false);
+
   const assessmentId = $derived(Number(page.params.id));
   const tasks = $derived(overview?.tasks ?? []);
-  const rows = $derived(overview?.rows ?? []);
+  // Schülerzeilen im gewählten Namensmodus sortiert (deutsche Collation; Backend-Reihenfolge ist nur ASCII-NOCASE).
+  const nameMode = $derived<NameDisplayMode>(appSettings.nameDisplayMode);
+  const rows = $derived(sortStudents(overview?.rows ?? [], nameMode));
   // Summe der Aufgaben-Maxima als Vergleichswert zum Notenschlüssel.
   const tasksMaxSum = $derived(tasks.reduce((acc, t) => acc + t.max_points, 0));
   // Nenner für die Summen-Warnung (Bonuspunkte): max_points, hilfsweise Summe der
@@ -146,6 +271,22 @@
   });
   // Ist die Leistung eine direkte Leistung (Note direkt im Raster, Migration 0008)?
   const isDirect = $derived(assessment?.input_mode === "direct");
+  // Ist die Leistung eine Durchschnittsleistung (mündliche Einzelnoten, Migration 0017)?
+  const isAverage = $derived(assessment?.input_mode === "average");
+  // Schülerzeilen der Durchschnittsleistung, sortiert wie das Punkte-Raster.
+  const avgRowsSorted = $derived(sortStudents(avgRows, nameMode));
+  // Für den Kopf: erfasste Schüler (mit mindestens einer Einzelnote) / Gesamtzahl.
+  const avgCapturedCount = $derived(avgRows.filter((r) => r.value !== null).length);
+  // Einträge je Schüler für die Listenansicht.
+  const avgEntriesByStudent = $derived.by(() => {
+    const map = new Map<number, Grade[]>();
+    for (const g of avgEntries) {
+      const list = map.get(g.student_id) ?? [];
+      list.push(g);
+      map.set(g.student_id, list);
+    }
+    return map;
+  });
   // Effektive Schwellentabelle der Leistung (pro-Leistungs-Overrides bei 'points' + 'grade').
   const effectiveSchemeThresholds = $derived(
     overview && overview.scheme.kind === "grade"
@@ -158,13 +299,6 @@
       ? effectiveGradeThresholdsLocal(overview.scheme, overview.grade1_from, overview.grade6_upto)
       : null,
   );
-  // Notenschema der im Edit-Dialog gewählten Klasse (steuert Schwellenfelder/KMK-Referenz).
-  const editScheme = $derived(
-    schemes.find(
-      (s) => s.id === classes.find((c) => c.id === editClassId)?.grading_scheme_id,
-    ) ?? null,
-  );
-
   /** Klasse des Edit-Dialogs und daraus abgeleitetes Fach (Migration 0010: Fach folgt aus der Klasse). */
   const editClass = $derived(classes.find((c) => c.id === editClassId) ?? null);
   const editSubject = $derived(
@@ -174,6 +308,7 @@
   const inputModeOptions: { value: InputMode; label: string }[] = [
     { value: "points", label: "Berechnete Leistung (aus Punkten)" },
     { value: "direct", label: "Einfache Leistung (Note direkt)" },
+    { value: "average", label: "Durchschnittsleistung (mündliche Einzelnoten)" },
   ];
 
   // Notenspiegel: Verteilung der berechneten Noten über die Werte des Schemas
@@ -201,20 +336,86 @@
     overview?.rows.reduce((acc, r) => acc + r.points.filter((p) => p !== null).length, 0) ?? null,
   );
 
-  // Aufgaben-Statistik: je Aufgabe der Durchschnitt der eingetragenen Punkte.
+  // Darstellungsmodus der Aufgaben-Statistik (persistiert über appSettings, analog Namensformat).
+  const taskStatMode = $derived<TaskStatMode>(appSettings.taskStatMode);
+
+  // Aufgaben-Statistik: je Aufgabe der Durchschnitt der eingetragenen Punkte plus relative
+  // Performance (Ø / max_points in Prozent; null = keine Punkte erfasst oder max_points <= 0).
   const taskStats = $derived.by(() => {
     const o = overview;
-    if (!o) return [] as { task: ExamPointOverviewTask; avg: number | null; count: number }[];
+    if (!o) {
+      return [] as { task: ExamPointOverviewTask; avg: number | null; rel: number | null; count: number }[];
+    }
     return o.tasks.map((task, i) => {
       const values = o.rows.map((r) => r.points[i] ?? null).filter((p): p is number => p !== null);
       const avg = values.length > 0 ? values.reduce((a, b) => a + b, 0) / values.length : null;
-      return { task, avg, count: values.length };
+      const rel = avg !== null && task.max_points > 0 ? (avg / task.max_points) * 100 : null;
+      return { task, avg, rel, count: values.length };
     });
+  });
+
+  // Kennzahlenreihe: Ø Punkte pro Aufgabe (Mittel der Aufgaben-Durchschnitte) inkl. Prozent-Toggle.
+  const avgPerTask = $derived.by(() => {
+    const avgs = taskStats.map((s) => s.avg).filter((a): a is number => a !== null);
+    const rels = taskStats.map((s) => s.rel).filter((r): r is number => r !== null);
+    return {
+      avg: avgs.length > 0 ? avgs.reduce((a, b) => a + b, 0) / avgs.length : null,
+      rel: rels.length > 0 ? rels.reduce((a, b) => a + b, 0) / rels.length : null,
+    };
+  });
+
+  /** Eine Zeile der Notenschlüssel-Tabelle (expandierter Collapsible-Bereich im Kopf). */
+  interface ThresholdTableRow {
+    /** Anzeige der Note/des Notenwerts (z. B. „1,0“). */
+    label: string;
+    /** Schwellwert in Prozent (Backend-Wert, unverändert). */
+    minPercent: number;
+    /** Schwellwert in Punkten: Prozentanteil × Summe der Aufgaben-Maxima (reine Anzeige). */
+    points: number;
+    /** Letzte (schlechteste) Zeile — Anzeige „bis …“ statt „ab …“. */
+    isLast: boolean;
+    /** Schüler mit genau diesem Notenschritt (aus dem bestehenden Notenspiegel). */
+    students: number;
+  }
+
+  // Notenschlüssel-Tabelle: die effektiven Schwellen (beste Note zuerst) je Notenschritt.
+  // Punkte-Spalte = Prozent × Summe der Aufgaben-Maxima — nur Anzeige, keine Neuberechnung
+  // der Notenformel; Schüler-Spalte zählt die vorhandenen grades-Zeilen (0,25-stufig).
+  const thresholdTableRows = $derived.by((): ThresholdTableRow[] => {
+    const o = overview;
+    if (!o) return [];
+    const sorted = [...effectiveSchemeThresholds].sort((a, b) =>
+      o.scheme.kind === "grade" ? a.value - b.value : b.value - a.value,
+    );
+    return sorted.map((t, i) => ({
+      label: formatSchemeValue(o.scheme.kind, t.value),
+      minPercent: t.min_percent,
+      points: (t.min_percent / 100) * tasksMaxSum,
+      isLast: i === sorted.length - 1,
+      students: gradeBuckets.find((b) => b.grade === t.value)?.count ?? 0,
+    }));
+  });
+
+  // Erläuterung unter der Notenschlüssel-Tabelle (ersetzt den bisherigen Info-Icon-Tooltip).
+  const keyExplanation = $derived.by(() => {
+    const o = overview;
+    if (!o) return "";
+    if (o.scheme.kind === "grade" && effectiveBoundaries) {
+      return `Die Note wird linear aus der Punktesumme berechnet: 1,0 ab ${formatNumDe(effectiveBoundaries[0])} %, 6,0 bis ${formatNumDe(effectiveBoundaries[1])} %. Zwischenwerte in 0,25-Schritten. Grenzen sind direkt in diesem Bereich änderbar.`;
+    }
+    return `Die Notenpunkte werden über das Schema „${o.scheme.name}“ aus der Punktesumme berechnet (Prozentanteil → Wert laut Schwellentabelle).`;
   });
 
   // Mapping zwischen den number|null-IDs und den string-Werten der Selects (UI-Grenze).
   function idToValue(id: number | null): string {
     return id === null ? "" : String(id);
+  }
+
+  function todayIso(): string {
+    const now = new Date();
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    return `${now.getFullYear()}-${month}-${day}`;
   }
 
   function valueToId(value: string): number | null {
@@ -329,19 +530,6 @@
     );
   }
 
-  /** Schwellen vorbelegen (in Prozent): gespeicherter Override, sonst Schema-Default der Klasse. */
-  function prefillEditThresholds(scheme: GradingScheme | null, exam: Exam) {
-    if (scheme && scheme.kind === "grade") {
-      const [d1, d6] = schemeGradeBoundaries(scheme);
-      editGrade1From = exam.grade1_from !== null ? exam.grade1_from : d1;
-      editGrade6Upto = exam.grade6_upto !== null ? exam.grade6_upto : d6;
-    } else {
-      editGrade1From = null;
-      editGrade6Upto = null;
-    }
-    editThresholdInvalid = null;
-  }
-
   /** Parst eine Punkte-Eingabe: leer -> null (Eintrag entfernen), sonst Zahl; ungültig -> error. */
   function parsePointsInput(raw: string): { value: number | null } | { error: true } {
     if (raw === "") return { value: null };
@@ -381,36 +569,68 @@
       assessment = null;
       assessmentMissing = true;
       overview = null;
+      gradeAverage = null;
       return;
     }
     try {
       // listExams mit includeArchived: Leistungen archivierter Klassen müssen über das
       // Archiv auflösbar bleiben; die Klassenauswahl für Dropdowns bleibt auf aktive beschränkt.
-      const [loadedClasses, loadedAllClasses, loadedSubjects, loadedSchemes, loadedAssessments] =
-        await Promise.all([
-          listClasses(),
-          listClasses(true),
-          listSubjects(),
-          listGradingSchemes(),
-          listExams(null, null, true),
-        ]);
+      const [
+        loadedClasses,
+        loadedAllClasses,
+        loadedSubjects,
+        loadedSchemes,
+        loadedKinds,
+        loadedAssessments,
+      ] = await Promise.all([
+        listClasses(),
+        listClasses(true),
+        listSubjects(),
+        listGradingSchemes(),
+        listExamKinds(),
+        listExams(null, null, true),
+      ]);
       if (seq !== loadSeq) return;
       classes = loadedClasses;
       allClasses = loadedAllClasses;
       subjects = loadedSubjects;
       schemes = loadedSchemes;
+      examKinds = loadedKinds;
       const found = loadedAssessments.find((e) => e.id === id) ?? null;
       assessment = found;
       assessmentMissing = found === null;
       if (found === null) {
         overview = null;
+        gradeAverage = null;
         return;
       }
-      syncKeyDrafts(found);
+      syncThresholdDrafts(found);
       const loadedOverview = await examPointOverview(found.id);
       if (seq !== loadSeq) return;
       overview = loadedOverview;
       rebuildDrafts();
+      // Durchschnittsleistung: Durchschnitt je Schüler + alle Einzelnoten laden.
+      if (found.input_mode === "average") {
+        const [loadedAvgRows, loadedAvgEntries] = await Promise.all([
+          listExamOverview(found.id),
+          listExamGrades(found.id),
+        ]);
+        if (seq !== loadSeq) return;
+        avgRows = loadedAvgRows;
+        avgEntries = loadedAvgEntries;
+        // Eingabepuffer zurücksetzen (Datum default = heute).
+        avgValueDrafts = {};
+        avgDateDrafts = Object.fromEntries(loadedAvgRows.map((r) => [r.student_id, todayIso()]));
+        avgNoteDrafts = {};
+        avgError = null;
+      } else {
+        avgRows = [];
+        avgEntries = [];
+      }
+      // Jede (Neu-)Ladung startet im View-Mode; der Edit-Mode ist reiner UI-Zustand.
+      editMode = false;
+      // Gesamtnotendurchschnitt der Leistung (grades mit dieser exam_id, Backend-Rechnung).
+      gradeAverage = await examGradeAverage(found.id).catch(() => null);
       // Prozentwirkung der Gewichtung im Kopf (bestehende Gewichtung ersetzt sich selbst).
       headerPercent = await weightPercent(
         found.class_id,
@@ -427,11 +647,9 @@
 
   // ---------- Kopf: Edit-Dialog ----------
 
-  /** Klasse im Edit-Dialog gewechselt: Schwellen-Entwürfe an das Schema der neuen Klasse anpassen. */
+  /** Klasse im Edit-Dialog gewechselt. */
   function handleEditClassChange(value: string) {
     editClassId = valueToId(value);
-    const current = assessment;
-    if (current) prefillEditThresholds(editScheme, current);
   }
 
   function openEditDialog() {
@@ -445,7 +663,6 @@
     editInputMode = current.input_mode;
     editError = null;
     editPercent = null;
-    prefillEditThresholds(editScheme, current);
     scheduleEditPercent();
     editOpen = true;
   }
@@ -458,23 +675,6 @@
       editError = "Bitte eine Klasse auswählen.";
       return;
     }
-    // Schwellen nur bei 'points' + 'grade'-Schema übergeben; sonst null (Backend normalisiert).
-    let grade1From: number | null = null;
-    let grade6Upto: number | null = null;
-    if (editInputMode === "points" && editScheme?.kind === "grade") {
-      // Einheit (Prozent/Punkte) und Umrechnung liegen in GradeThresholdFields; die Werte
-      // sind bereits Prozent. Schwellen bleiben strikt 0..=100 (bzw. 0..maxPoints in Punkten).
-      if (editThresholdInvalid === "grade1") {
-        editError = "„1 ab“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis max_points).";
-        return;
-      }
-      if (editThresholdInvalid === "grade6") {
-        editError = "„6 bis“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis max_points).";
-        return;
-      }
-      grade1From = editGrade1From;
-      grade6Upto = editGrade6Upto;
-    }
     try {
       await updateExam(current.id, {
         classId,
@@ -482,12 +682,13 @@
         kind: editKind,
         title: editTitle.trim() || null,
         weighting: editWeighting,
-        // Notenschlüssel unverändert mitgeben, damit er durch das Speichern nicht geleert wird;
-        // bei 'direct' wird max_points im Backend ohnehin auf null gesetzt.
-        maxPoints: editInputMode === "direct" ? null : current.max_points,
+        // Bewertungsparameter werden hier nicht geändert — die Schwellen liegen im
+        // Kopfbereich. Nenner ist immer die Summe der Aufgaben-Maxima, daher
+        // max_points = null; bei 'direct' setzt das Backend ohnehin null.
+        maxPoints: null,
         inputMode: editInputMode,
-        grade1From,
-        grade6Upto,
+        grade1From: current.grade1_from,
+        grade6Upto: current.grade6_upto,
       });
       editOpen = false;
       await reload(assessmentId);
@@ -496,33 +697,110 @@
     }
   }
 
-  // ---------- Notenschlüssel ----------
+  // ---------- Durchschnittsleistung: mündliche Einzelnoten (input_mode 'average') ----------
 
-  function syncKeyDrafts(e: Exam) {
-    keyMaxDraft = e.max_points === null ? "" : formatNum(e.max_points);
-  }
-
-  function resetKeyDraft() {
+  /**
+   * Erfasst eine mündliche Einzelnote per onBlur der „Note erfassen“-Eingabe (add_grade).
+   * Leer = nichts passiert; ungültiger Wert (nicht auf dem Schema-Raster) -> Fehlermeldung,
+   * Puffer bleibt stehen. Datum/Notiz kommen aus den Nebenfeldern der Zeile (Default: heute).
+   */
+  async function handleAddAvgGrade(studentId: number) {
     const current = assessment;
     if (!current) return;
-    keyMaxDraft = current.max_points === null ? "" : formatNum(current.max_points);
-  }
-
-  /** Speichert das Notenschlüssel-Feld max_points per onBlur (leer = nicht gesetzt). */
-  async function handleKeyBlur() {
-    const current = assessment;
-    if (!current) return;
-    const raw = keyMaxDraft.trim();
-    const parsed = parsePointsInput(raw);
-    if ("error" in parsed) {
-      keyError = `„${raw}“ ist keine gültige Zahl.`;
-      resetKeyDraft();
+    const raw = (avgValueDrafts[studentId] ?? "").trim();
+    if (raw === "") return;
+    const scheme = overview?.scheme;
+    const value = scheme ? parseSchemeValueInput(raw, scheme) : null;
+    if (value === null) {
+      avgError = scheme
+        ? schemeValueError(scheme)
+        : "Notenwert ist ungültig.";
       return;
     }
-    const value = parsed.value;
-    if (value === current.max_points) {
-      // Unverändert: nur Anzeige normalisieren, kein Schreibzugriff.
-      resetKeyDraft();
+    const date = (avgDateDrafts[studentId] ?? "").trim() || todayIso();
+    const note = (avgNoteDrafts[studentId] ?? "").trim();
+    try {
+      await addGrade(current.id, studentId, value, date, note === "" ? null : note);
+      avgError = null;
+      error = null;
+      avgValueDrafts = { ...avgValueDrafts, [studentId]: "" };
+      avgNoteDrafts = { ...avgNoteDrafts, [studentId]: "" };
+      await reload(assessmentId);
+    } catch (e) {
+      avgError = errorMessage(e);
+    }
+  }
+
+  /** Löscht eine mündliche Einzelnote (delete_grade) und lädt die Detailansicht neu. */
+  async function handleDeleteAvgGrade(gradeId: number) {
+    try {
+      await deleteGrade(gradeId);
+      avgError = null;
+      await reload(assessmentId);
+    } catch (e) {
+      avgError = errorMessage(e);
+    }
+  }
+
+  // ---------- Notenschlüssel ----------
+
+  /** Schwellen-Entwürfe aus der Leistung vorbelegen: gespeicherter Override, sonst
+   *  Schema-Default der Klasse (effektive Werte). */
+  function syncThresholdDrafts(e: Exam) {
+    const scheme =
+      schemes.find(
+        (s) => s.id === allClasses.find((c) => c.id === e.class_id)?.grading_scheme_id,
+      ) ?? null;
+    if (scheme && scheme.kind === "grade") {
+      const [d1, d6] = schemeGradeBoundaries(scheme);
+      keyGrade1Draft = e.grade1_from ?? d1;
+      keyGrade6Draft = e.grade6_upto ?? d6;
+    } else {
+      keyGrade1Draft = null;
+      keyGrade6Draft = null;
+    }
+    keyThresholdInvalid = null;
+  }
+
+  function resetThresholdDrafts() {
+    const current = assessment;
+    if (!current) return;
+    syncThresholdDrafts(current);
+  }
+
+  /** Speichert die Schwellen („Beste Note ab“ / „Schlechteste Note bis“) per onBlur der
+   *  Inline-Felder (leer = Schema-Default). Idempotent: unveränderte effektive Werte lösen
+   *  keinen Schreibzugriff aus. Speichert über updateExam (wie der Bearbeiten-Dialog) —
+   *  das Backend berechnet die Noten in derselben Transaktion neu. */
+  async function handleThresholdCommit() {
+    const current = assessment;
+    const o = overview;
+    if (!current || !o || o.scheme.kind !== "grade") return;
+    if (keyThresholdInvalid === "grade1") {
+      keyError = "„Beste Note ab“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis Summe der Aufgaben-Maxima).";
+      resetThresholdDrafts();
+      return;
+    }
+    if (keyThresholdInvalid === "grade6") {
+      keyError = "„Schlechteste Note bis“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis Summe der Aufgaben-Maxima).";
+      resetThresholdDrafts();
+      return;
+    }
+    const invalidRange = (v: number | null) =>
+      v !== null && (!Number.isFinite(v) || v < 0 || v > 100);
+    if (invalidRange(keyGrade1Draft) || invalidRange(keyGrade6Draft)) {
+      keyError = "Schwellen müssen zwischen 0 und 100 Prozent liegen.";
+      resetThresholdDrafts();
+      return;
+    }
+    // Leer (null) = Schema-Default; Vergleich auf effektiver Ebene, damit eine Anzeige
+    // des Defaults nicht als Änderung gewertet wird.
+    const [d1, d6] = schemeGradeBoundaries(o.scheme);
+    const unchanged =
+      (keyGrade1Draft ?? d1) === (current.grade1_from ?? d1) &&
+      (keyGrade6Draft ?? d6) === (current.grade6_upto ?? d6);
+    if (unchanged) {
+      resetThresholdDrafts();
       keyError = null;
       return;
     }
@@ -533,18 +811,18 @@
         kind: current.kind,
         title: current.title,
         weighting: current.weighting,
-        maxPoints: value,
-        // Modus und Schwellen unverändert mitgeben, damit sie nicht auf Defaults zurückgesetzt werden.
+        // Nenner ist immer die Summe der Aufgaben-Maxima — max_points bleibt null.
+        maxPoints: null,
         inputMode: current.input_mode,
-        grade1From: current.grade1_from,
-        grade6Upto: current.grade6_upto,
+        grade1From: keyGrade1Draft,
+        grade6Upto: keyGrade6Draft,
       });
       keyError = null;
       error = null;
       await reload(assessmentId);
     } catch (e) {
       keyError = errorMessage(e);
-      resetKeyDraft();
+      resetThresholdDrafts();
     }
   }
 
@@ -643,6 +921,30 @@
     await goto("/assessments");
   }
 
+  /**
+   * Startet den PDF-Export der Leistungsübersicht: save()-Dialog → export_exam_pdf →
+   * Datei öffnen (Best-Effort). Namensformat und Schüler-Reihenfolge kommen aus der
+   * aktuell angezeigten Tabelle (nameMode / rows), damit das PDF exakt der Detailansicht
+   * entspricht.
+   */
+  async function handleExportPdf() {
+    const current = assessment;
+    if (!current || !overview || exportBusy) return;
+    exportBusy = true;
+    exportStatus = null;
+    try {
+      const stem = current.title ?? `${current.kind} ${className(current.class_id)}`;
+      exportStatus = await exportExam(
+        current.id,
+        stem,
+        nameMode,
+        rows.map((r) => r.student_id),
+      );
+    } finally {
+      exportBusy = false;
+    }
+  }
+
   // ---------- Punkte-Raster ----------
 
   function rebuildDrafts() {
@@ -663,15 +965,49 @@
   function recomputeRow(row: ExamPointOverviewRow) {
     const o = overview;
     if (!o) return;
-    const complete =
-      o.tasks.length > 0 &&
-      row.points.length === o.tasks.length &&
-      row.points.every((p) => p !== null);
-    const sum = complete ? row.points.reduce((acc: number, p) => acc + (p ?? 0), 0) : null;
+    const complete = isRowComplete(row);
+    const sum =
+      complete && o.tasks.length > 0 ? row.points.reduce((acc: number, p) => acc + (p ?? 0), 0) : null;
     const grade = sum === null ? null : schemeValueForSumLocal(sum);
     row.sum = sum;
     row.grade = grade;
   }
+
+  /**
+   * Zeile vollständig erfasst? Gespiegelt zur Backend-Prüfung in exam_point_overview:
+   * für jede Aufgabe existiert ein task_points-Eintrag; bei Leistungen ohne Aufgaben
+   * zählt eine gesetzte Note (grades).
+   */
+  function isRowComplete(row: ExamPointOverviewRow): boolean {
+    const o = overview;
+    if (!o) return false;
+    if (o.tasks.length === 0) return row.grade !== null;
+    return row.points.length === o.tasks.length && row.points.every((p) => p !== null);
+  }
+
+  /** Zeile im View-Mode gesperrt (readonly)? Der Edit-Mode hebt die Sperre rein lokal auf. */
+  function rowLocked(row: ExamPointOverviewRow): boolean {
+    return !editMode && row.row_state === "locked";
+  }
+
+  /**
+   * Best-effort beim Verlassen der Detailansicht: alle vollständigen, noch nicht
+   * gesperrten Zeilen an lock_exam_rows übergeben (deckt z. B. Zeilen ab, die vor
+   * Migration 0013 vollständig erfasst wurden). Primär passiert das Sperren aber direkt
+   * beim Erreichen der Vollständigkeit in handlePointBlur — unter Tauri können asynchrone
+   * invoke-Aufrufe beim Komponenten-Unmount/App-Quit abgebrochen werden, daher darf
+   * das Persistieren nicht allein vom Verlassen der Ansicht abhängen.
+   */
+  beforeNavigate(() => {
+    const o = overview;
+    if (!o) return;
+    const completeIds = o.rows
+      .filter((r) => r.row_state !== "locked" && isRowComplete(r))
+      .map((r) => r.student_id);
+    if (completeIds.length > 0) {
+      void lockExamRows(o.exam_id, completeIds).catch(() => {});
+    }
+  });
 
   /** Speichert eine Punktezelle per onBlur; leer entfernt den Eintrag, fehlende Werte bleiben leer.
    *  Bonuspunkte über dem Aufgaben-Maximum sind erlaubt (amber Warnung in der Zelle, Speichern
@@ -711,6 +1047,18 @@
       row.points[taskIndex] = value;
       recomputeRow(row);
       drafts[key] = value === null ? "" : formatNum(value);
+      // Notendurchschnitt live mitführen (Backend-Rechnung, kein Reload nötig).
+      gradeAverage = await examGradeAverage(o.exam_id).catch(() => gradeAverage);
+      // Zeile soeben vollständig geworden: sofort persistent sperren (nicht erst beim
+      // Verlassen der Ansicht — Tauri bricht invoke-Aufrufe beim Unmount ggf. ab).
+      if (row.row_state !== "locked" && isRowComplete(row)) {
+        try {
+          await lockExamRows(o.exam_id, [row.student_id]);
+          row.row_state = "locked";
+        } catch {
+          row.row_state = "complete";
+        }
+      }
       pointError = null;
       error = null;
     } catch (e) {
@@ -724,6 +1072,8 @@
   <title>ClassMate — {assessment ? assessmentLabel(assessment) : "Leistung"}</title>
 </svelte:head>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
 <a href="/assessments" class="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
   <ArrowLeftIcon class="size-4" /> Alle Leistungen
 </a>
@@ -734,133 +1084,164 @@
   </p>
 {/if}
 
+{#if exportStatus}
+  <p
+    role={exportStatus.kind === "error" ? "alert" : "status"}
+    class="break-all rounded-md border px-3 py-2 text-sm {exportStatus.kind === "error"
+      ? 'border-destructive/50 bg-destructive/10 text-destructive'
+      : 'border-primary/30 bg-primary/5 text-foreground'}"
+  >
+    {exportStatus.text}
+  </p>
+{/if}
+
 {#if assessment}
-  <section class="overflow-hidden rounded-md border bg-background" aria-label="Metadaten">
-    <div class="flex flex-wrap items-center justify-between gap-x-3 border-b px-3 py-2">
-      <h1 class="text-sm font-semibold">{assessmentLabel(assessment)}</h1>
-      <div class="flex items-center gap-1">
-        <span
-          class="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
-          title={isDirect
-            ? "Einfache Leistung: Die Note wird direkt im Notenraster der Klasse erfasst."
-            : "Berechnete Leistung: Die Note wird aus den Aufgabenpunkten über das Notenschema der Klasse berechnet."}
-        >
-          {isDirect ? "Note direkt" : "Aus Punkten berechnet"}
-        </span>
-        <Button variant="outline" size="sm" onclick={openEditDialog}>
-          <PencilIcon /> Bearbeiten
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-          onclick={() => (deleteTarget = assessment)}
-          aria-label={`Leistung löschen: ${assessmentLabel(assessment)}`}
-          title="Leistung löschen"
-        >
-          <Trash2Icon />
-        </Button>
-      </div>
-    </div>
-    <dl class="grid grid-cols-2 gap-x-4 gap-y-2 px-3 py-3 text-sm sm:grid-cols-3 lg:grid-cols-6">
-      <div>
-        <dt class="text-xs text-muted-foreground">Klasse</dt>
-        <dd>
-          <a
-            class="underline underline-offset-2 hover:text-foreground"
-            href={`/classes/${assessment.class_id}`}
-            title={`Zur Klasse ${className(assessment.class_id)}`}
-          >
-            {className(assessment.class_id)}
-          </a>
-          {#if assessmentClassArchived}
-            <span
-              class="ml-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
-              title="Die Klasse dieser Leistung ist archiviert (nur über den Archiv-Bereich erreichbar)."
-            >
-              Archiviert
-            </span>
-          {/if}
-        </dd>
-      </div>
-      <div>
-        <dt class="text-xs text-muted-foreground">Fach</dt>
-        <dd>{subjectName(assessment.subject_id)}</dd>
-      </div>
-      <div>
-        <dt class="text-xs text-muted-foreground">Art</dt>
-        <dd>{assessment.kind}</dd>
-      </div>
-      <div>
-        <dt class="text-xs text-muted-foreground">Datum</dt>
-        <dd class="whitespace-nowrap">{formatDate(assessment.date)}</dd>
-      </div>
-      <div>
-        <dt class="text-xs text-muted-foreground">Thema</dt>
-        <dd>{assessment.title ?? "—"}</dd>
-      </div>
-      <div>
-        <dt class="text-xs text-muted-foreground">
-          <span class="inline-flex items-center gap-1">Gewichtung <WeightingInfo /></span>
-        </dt>
-        <dd class="tabular-nums">
-          {formatWeightingWithPercent(assessment.weighting, headerPercent)}
-        </dd>
-      </div>
-    </dl>
-  </section>
+  <!-- Kopfbereich als eigene Komponente (Zeilen 2-5); Breadcrumb steht direkt darüber. -->
+  <ExamHeader
+    {assessment}
+    classLabel={className(assessment.class_id)}
+    classArchived={assessmentClassArchived}
+    subjectLabel={subjectName(assessment.subject_id)}
+    {headerPercent}
+    {gradeAverage}
+    {avgPerTask}
+    {taskStatMode}
+    {tasksMaxSum}
+    capturedCount={isAverage ? avgCapturedCount : mitgeschrieben}
+    totalCount={isAverage ? avgRows.length : rows.length}
+    {thresholdTableRows}
+    {keyExplanation}
+    schemeKind={overview?.scheme.kind ?? "grade"}
+    scheme={overview?.scheme ?? null}
+    bind:grade1Draft={keyGrade1Draft}
+    bind:grade6Draft={keyGrade6Draft}
+    bind:thresholdInvalid={keyThresholdInvalid}
+    {keyError}
+    onThresholdCommit={() => void handleThresholdCommit()}
+    onEdit={openEditDialog}
+    onDelete={() => (deleteTarget = assessment)}
+    onExportPdf={() => void handleExportPdf()}
+    exportBusy={exportBusy}
+  />
 
-  {#if !isDirect}
-  <section class="overflow-hidden rounded-md border bg-background" aria-label="Notenschlüssel">
-    <div class="border-b px-3 py-2">
-      <h2 class="text-sm font-semibold">Notenschlüssel</h2>
+  {#if isAverage}
+  <section class="overflow-hidden rounded-md border bg-background" aria-label="Durchschnittsleistung — mündliche Einzelnoten">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+      <h2 class="text-sm font-semibold">Mündliche Einzelnoten</h2>
+      <span class="text-xs text-muted-foreground">
+        {#if assessment}Gewichtung {formatNumDe(assessment.weighting)}{/if}
+        — alle Einzelnoten gleichgewichtet; die Spalte in der Klassenübersicht zeigt den gerundeten Durchschnitt (mit „*“ bei Rundung)
+      </span>
     </div>
-    <div class="p-3">
-      <div class="grid gap-3 sm:grid-cols-3">
-        <div class="flex flex-col gap-1.5">
-          <Label for="key-max" class="text-xs text-muted-foreground">Erreichbare Punkte gesamt</Label>
-          <Input
-            id="key-max"
-            type="text"
-            inputmode="decimal"
-            placeholder="optional"
-            aria-label="Erreichbare Punkte gesamt (Nenner für den Prozentwert)"
-            bind:value={keyMaxDraft}
-            onblur={() => void handleKeyBlur()}
-            class="h-8"
-          />
-        </div>
-      </div>
-      {#if overview}
-        <p class="mt-2 text-xs text-muted-foreground">
-          Umrechnung über das Notenschema der Klasse: <span class="font-medium">{overview.scheme.name}</span>
-          ({overview.scheme.kind === "points" ? "Notenpunkte, größer ist besser" : "Noten, kleiner ist besser"})
-          — Prozentanteil der Punktsumme → Wert laut Schwellentabelle.
-        </p>
-      {/if}
-      {#if effectiveBoundaries}
-        <p class="mt-1 text-xs text-muted-foreground">
-          Effektive Schwellen dieser Leistung: 1 ab {formatNumDe(effectiveBoundaries[0])} % · 6 bis{" "}
-          {formatNumDe(effectiveBoundaries[1])} %
-          {#if overview && (overview.grade1_from !== null || overview.grade6_upto !== null)}
-            (pro-Leistungs-Override, ansonsten Schema-Default)
-          {:else}
-            (Schema-Default der Klasse)
+    {#if avgError}
+      <p role="alert" class="border-b px-3 py-2 text-xs text-destructive">{avgError}</p>
+    {/if}
+    <div class="overflow-x-auto">
+      <Table>
+        <TableHeader>
+          <TableRow class="hover:bg-transparent">
+            <TableHead class="h-8 px-2 text-xs">Schüler</TableHead>
+            <TableHead class="h-8 px-2 text-right text-xs">Durchschnitt</TableHead>
+            <TableHead class="h-8 px-2 text-xs">Erfasste Einzelnoten</TableHead>
+            <TableHead class="h-8 px-2 text-xs">Note erfassen</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {#each avgRowsSorted as row, ri (row.student_id)}
+            {@const entries = avgEntriesByStudent.get(row.student_id) ?? []}
+            <TableRow>
+              <TableCell class="px-2 py-1 font-medium">
+                {formatStudentName(row, nameMode)}
+              </TableCell>
+              <TableCell class="px-2 py-1 text-right tabular-nums">
+                {#if row.value !== null}
+                  <span class={cn("font-medium", gradeColorClass(row.value))}>
+                    {formatGrade(row.value)}
+                  </span>
+                  {#if row.average?.is_rounded}
+                    <span
+                      class="text-xs text-muted-foreground"
+                      title={`Gerundet — Rohwert ${formatNumDe(row.average.raw, 2)} (${row.average.n_grades} ${row.average.n_grades === 1 ? "Note" : "Noten"})`}
+                    >*</span>
+                  {/if}
+                {:else}
+                  <span class="text-muted-foreground">–</span>
+                {/if}
+              </TableCell>
+              <TableCell class="px-2 py-1">
+                {#if entries.length > 0}
+                  <ul class="flex flex-wrap items-center gap-1">
+                    {#each entries as entry (entry.id)}
+                      <li class="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-1.5 py-0.5 text-xs tabular-nums">
+                        <span class={gradeColorClass(entry.value)}>{formatGrade(entry.value)}</span>
+                        <span class="text-muted-foreground">{formatDate(entry.date)}</span>
+                        {#if entry.note}
+                          <span class="text-muted-foreground" title={entry.note}>· Notiz</span>
+                        {/if}
+                        <button
+                          type="button"
+                          class="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          onclick={() => void handleDeleteAvgGrade(entry.id)}
+                          aria-label={`Einzelnote ${formatGrade(entry.value)} vom ${formatDate(entry.date)} löschen`}
+                          title="Einzelnote löschen"
+                        >
+                          <Trash2Icon class="size-3" />
+                        </button>
+                      </li>
+                    {/each}
+                  </ul>
+                {:else}
+                  <span class="text-xs text-muted-foreground">noch keine</span>
+                {/if}
+              </TableCell>
+              <TableCell class="px-2 py-1">
+                <div class="flex flex-wrap items-center gap-1">
+                  <Input
+                    type="text"
+                    inputmode="decimal"
+                    placeholder="Note"
+                    aria-label={`Mündliche Note für ${formatStudentName(row, nameMode)} erfassen`}
+                    bind:value={avgValueDrafts[row.student_id]}
+                    onblur={() => void handleAddAvgGrade(row.student_id)}
+                    onkeydown={(e) => handleGridKeydown(e, { quarterChars, onRowEnd: handleRowEnd })}
+                    data-row={ri}
+                    data-col={0}
+                    class="h-7 w-16 px-1 text-center tabular-nums"
+                  />
+                  <Input
+                    type="date"
+                    aria-label={`Datum der mündlichen Note für ${formatStudentName(row, nameMode)}`}
+                    bind:value={avgDateDrafts[row.student_id]}
+                    data-row={ri}
+                    data-col={1}
+                    class="h-7 w-36 px-1 text-xs"
+                  />
+                  <Input
+                    type="text"
+                    placeholder="Notiz (optional)"
+                    aria-label={`Notiz zur mündlichen Note für ${formatStudentName(row, nameMode)}`}
+                    bind:value={avgNoteDrafts[row.student_id]}
+                    onblur={() => void handleAddAvgGrade(row.student_id)}
+                    data-row={ri}
+                    data-col={2}
+                    class="h-7 w-32 px-1 text-xs"
+                  />
+                </div>
+              </TableCell>
+            </TableRow>
+          {/each}
+          {#if avgRowsSorted.length === 0}
+            <TableRow>
+              <TableCell colspan={4} class="px-3 py-6 text-center text-sm text-muted-foreground">
+                Keine Schüler in dieser Klasse.
+              </TableCell>
+            </TableRow>
           {/if}
-          — änderbar im Bearbeiten-Dialog.
-        </p>
-      {/if}
-      {#if tasks.length > 0}
-        <p class="mt-2 text-xs text-muted-foreground">
-          Summe der Aufgaben-Maxima: {formatNum(tasksMaxSum)} P
-        </p>
-      {/if}
-      {#if keyError}
-        <p role="alert" class="mt-2 text-xs text-destructive">{keyError}</p>
-      {/if}
+        </TableBody>
+      </Table>
     </div>
   </section>
-
+  {:else if !isDirect}
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Aufgaben</h2>
@@ -946,10 +1327,62 @@
   </section>
 
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Punkte-Raster">
-    <div class="border-b px-3 py-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Punkte-Raster</h2>
+      <div class="flex flex-wrap items-center gap-2">
+        {#if editMode}
+          <span
+            class="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+            title="Die gesamte Tabelle ist für diese Sitzung entsperrt; beim Verlassen der Ansicht werden vollständige Zeilen wieder gesperrt."
+          >
+            <LockOpenIcon class="size-3.5" aria-hidden="true" /> Tabelle entsperrt — alle Zeilen bearbeitbar
+          </span>
+          <Button variant="outline" size="sm" onclick={() => (editMode = false)}>
+            <LockIcon /> Sperren
+          </Button>
+        {:else}
+          <Button
+            variant="outline"
+            size="sm"
+            onclick={() => (editMode = true)}
+            title="Entsperrt die gesamte Tabelle für diese Sitzung (rein lokaler UI-Zustand, wird nicht gespeichert)."
+          >
+            <PencilIcon /> Bearbeiten
+          </Button>
+        {/if}
+        <div
+          class="inline-flex items-center rounded-md border bg-background p-0.5"
+          role="group"
+          aria-label="Namensformat"
+        >
+          {#each nameFormatOptions as option (option.value)}
+            <button
+              type="button"
+              aria-pressed={nameMode === option.value}
+              class={cn(
+                "rounded-[min(var(--radius-md),8px)] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                nameMode === option.value
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+              )}
+              onclick={() => (appSettings.nameDisplayMode = option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
+      </div>
     </div>
     <div class="overflow-x-auto p-3">
+      <div class="mb-3">
+        <StudentSearch
+          bind:this={searchRef}
+          students={rows}
+          {nameMode}
+          onSelect={selectStudent}
+          bind:notice={searchNotice}
+        />
+      </div>
       {#if pointError}
         <p role="alert" class="mb-2 text-xs text-destructive">{pointError}</p>
       {/if}
@@ -961,6 +1394,9 @@
         <Table>
           <TableHeader>
             <TableRow class="hover:bg-transparent">
+              <TableHead class="h-8 w-8 px-1 text-xs">
+                <span class="sr-only">Sperre</span>
+              </TableHead>
               <TableHead class="h-8 px-2 text-xs whitespace-nowrap">Schüler</TableHead>
               {#each tasks as task (task.id)}
                 <TableHead
@@ -980,10 +1416,28 @@
             </TableRow>
           </TableHeader>
           <TableBody>
-            {#each rows as row (row.student_id)}
-              <TableRow>
-                <TableCell class="px-2 py-1 whitespace-nowrap">
-                  {row.last_name}, {row.first_name}
+            {#each rows as row, ri (row.student_id)}
+              {@const locked = rowLocked(row)}
+              <TableRow
+                class={cn(
+                  "transition-colors",
+                  locked && "bg-muted/40",
+                  highlightStudentId === row.student_id && "bg-primary/10",
+                )}
+              >
+                <TableCell class="w-8 px-1 py-1 text-center">
+                  {#if locked}
+                    <LockIcon
+                      class="size-4 text-muted-foreground"
+                      aria-label={`Zeile von ${formatStudentName(row, nameMode)} gesperrt`}
+                      title="Zeile vollständig erfasst und gesperrt — über „Bearbeiten“ entsperrbar"
+                    />
+                  {/if}
+                </TableCell>
+                <TableCell
+                  class={cn("px-2 py-1 whitespace-nowrap", locked && "text-muted-foreground")}
+                >
+                  {formatStudentName(row, nameMode)}
                 </TableCell>
                 {#each tasks as task, i (task.id)}
                   {@const key = `${row.student_id}:${task.id}`}
@@ -993,15 +1447,24 @@
                     <Input
                       type="text"
                       inputmode="decimal"
-                      aria-label={`Punkte für ${row.first_name} ${row.last_name}, Aufgabe ${task.nr}`}
+                      aria-label={`Punkte für ${formatStudentName(row, nameMode)}, Aufgabe ${task.nr}`}
                       bind:value={drafts[key]}
                       onblur={() => void handlePointBlur(row, i)}
-                      title={overMax && entered !== null
-                        ? `${formatNum(entered)}/${formatNum(task.max_points)} Punkte (über Maximum)`
-                        : undefined}
+                      onkeydown={(e) =>
+                        handleGridKeydown(e, { quarterChars, onRowEnd: handleRowEnd })}
+                      data-row={ri}
+                      data-col={i}
+                      readonly={locked}
+                      title={locked
+                        ? "Zeile gesperrt (vollständig erfasst) — über „Bearbeiten“ entsperrbar"
+                        : overMax && entered !== null
+                          ? `${formatNum(entered)}/${formatNum(task.max_points)} Punkte (über Maximum)`
+                          : undefined}
                       class={cn(
                         "h-7 w-16 px-1 text-center tabular-nums",
+                        locked && "cursor-not-allowed bg-muted/60 text-muted-foreground",
                         overMax &&
+                          !locked &&
                           "border-amber-500/50 bg-amber-500/10 text-amber-700 focus-visible:border-amber-500/50 focus-visible:ring-amber-500/20 dark:text-amber-400",
                       )}
                     />
@@ -1011,6 +1474,7 @@
                 <TableCell
                   class={cn(
                     "px-2 py-1 text-right tabular-nums",
+                    locked && "text-muted-foreground",
                     overSum && "font-medium text-amber-700 dark:text-amber-400",
                   )}
                   title={overSum && row.sum !== null && pointsDenominator !== null
@@ -1022,7 +1486,7 @@
                 <TableCell
                   class={cn(
                     "px-2 py-1 text-right tabular-nums font-medium",
-                    row.grade === null && "text-muted-foreground",
+                    (row.grade === null || locked) && "text-muted-foreground",
                     gradeColorClass(row.grade),
                   )}
                 >
@@ -1080,8 +1544,29 @@
     </section>
 
     <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben-Statistik">
-      <div class="border-b px-3 py-2">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
         <h2 class="text-sm font-semibold">Aufgaben-Statistik</h2>
+        <div
+          class="inline-flex items-center rounded-md border bg-background p-0.5"
+          role="group"
+          aria-label="Darstellung der Aufgaben-Statistik"
+        >
+          {#each taskStatModeOptions as option (option.value)}
+            <button
+              type="button"
+              aria-pressed={taskStatMode === option.value}
+              class={cn(
+                "rounded-[min(var(--radius-md),8px)] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                taskStatMode === option.value
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+              )}
+              onclick={() => (appSettings.taskStatMode = option.value)}
+            >
+              {option.label}
+            </button>
+          {/each}
+        </div>
       </div>
       <div class="p-3">
         {#if taskStats.length > 0}
@@ -1089,7 +1574,9 @@
             <TableHeader>
               <TableRow class="hover:bg-transparent">
                 <TableHead class="h-8 px-2 text-xs">Aufgabe</TableHead>
-                <TableHead class="h-8 px-2 text-right text-xs">Ø Punkte</TableHead>
+                <TableHead class="h-8 px-2 text-right text-xs">
+                  {taskStatMode === "relative" ? "% von max" : "Ø Punkte"}
+                </TableHead>
                 <TableHead class="h-8 px-2 text-right text-xs">Erfasst</TableHead>
                 <TableHead class="h-8 px-2 text-right text-xs">Max</TableHead>
               </TableRow>
@@ -1101,7 +1588,11 @@
                     {stat.task.nr}{stat.task.title ? ` — ${stat.task.title}` : ""}
                   </TableCell>
                   <TableCell class="px-2 py-1 text-right tabular-nums">
-                    {stat.avg === null ? "—" : formatAvg(stat.avg)}
+                    {#if taskStatMode === "relative"}
+                      {stat.rel === null ? "–" : `${Math.round(stat.rel)} %`}
+                    {:else}
+                      {stat.avg === null ? "—" : formatAvg(stat.avg)}
+                    {/if}
                   </TableCell>
                   <TableCell class="px-2 py-1 text-right tabular-nums">
                     {stat.count}/{rows.length}
@@ -1278,46 +1769,11 @@
           Einfache Leistung: Es werden keine Punkte und Aufgaben erfasst — die Note wird direkt im
           Notenraster der Klasse eingetragen (Klassen → Übersicht).
         </p>
-      {:else if editScheme?.kind === "grade"}
-        <GradeThresholdFields
-          scheme={editScheme}
-          maxPoints={assessment?.max_points ?? null}
-          bind:grade1From={editGrade1From}
-          bind:grade6Upto={editGrade6Upto}
-          bind:invalidField={editThresholdInvalid}
-        />
+      {:else}
         <p class="text-xs text-muted-foreground">
-          Schema „{editScheme.name}“: vorausgefüllt mit den effektiven Schwellen (Override bzw.
-          Schema-Default); leer lassen = Default der Klasse. Die Noten-Vorschau im Punkte-Raster
-          rechnet mit diesen Schwellen live mit. Gespeichert werden die Schwellen immer als
-          Prozentsatz.
+          Erreichbare Punkte und Notenschlüssel richten Sie direkt im Notenschlüssel-Bereich
+          auf dieser Seite ein.
         </p>
-      {:else if editScheme?.kind === "points"}
-        <div class="flex flex-col gap-1.5">
-          <p class="text-xs text-muted-foreground">
-            Schema „{editScheme.name}“ (Notenpunkte): KMK-Tabelle, nicht übersteuerbar.
-          </p>
-          <div class="max-h-40 overflow-y-auto rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow class="hover:bg-transparent">
-                  <TableHead class="h-7 px-2 text-xs">Punkte</TableHead>
-                  <TableHead class="h-7 px-2 text-right text-xs">ab Prozent</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {#each [...editScheme.thresholds].sort((a, b) => b.value - a.value) as t (t.value)}
-                  <TableRow>
-                    <TableCell class="px-2 py-0.5 text-xs tabular-nums">{formatNumDe(t.value)}</TableCell>
-                    <TableCell class="px-2 py-0.5 text-right text-xs tabular-nums">
-                      {formatNumDe(t.min_percent)} %
-                    </TableCell>
-                  </TableRow>
-                {/each}
-              </TableBody>
-            </Table>
-          </div>
-        </div>
       {/if}
       {#if editError}
         <p role="alert" class="text-xs text-destructive">{editError}</p>

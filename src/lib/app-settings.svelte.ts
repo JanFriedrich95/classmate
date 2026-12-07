@@ -1,4 +1,5 @@
 import { browser } from "$app/environment";
+import { type NameDisplayMode } from "$lib/utils/student-name.js";
 
 const STORAGE_KEY = "classmate-settings";
 
@@ -45,6 +46,14 @@ export const NAME_COL_WIDTH_MIN = 160;
 export const NAME_COL_WIDTH_MAX = 480;
 export const DEFAULT_NAME_COL_WIDTH = 224;
 
+/** Erlaubte Werte des Namensmodus (Anzeige/Sortierung von Schülernamen). */
+export const NAME_DISPLAY_MODES = ["firstLast", "lastFirst"] as const;
+
+/** Darstellungsmodus der Aufgaben-Statistik in der Leistungs-Detailansicht:
+ *  „absolute“ = Ø Punkte je Aufgabe als Zahlenwert, „relative“ = Ø Punkte / max Punkte als Prozentwert. */
+export const TASK_STAT_MODES = ["absolute", "relative"] as const;
+export type TaskStatMode = (typeof TASK_STAT_MODES)[number];
+
 type PersistedSettings = {
   startView: StartView;
   accent: Accent;
@@ -54,6 +63,10 @@ type PersistedSettings = {
   nameColumnWidth: number;
   /** Klassen-Detailseite nutzt die volle Fensterbreite statt des max-w-6xl-Containers. */
   classPageFullWidth: boolean;
+  /** Namensformat in der Leistungs-Detailansicht ("firstLast" = „Anna Berg", "lastFirst" = „Berg, Anna"). */
+  nameDisplayMode: NameDisplayMode;
+  /** Darstellungsmodus der Aufgaben-Statistik in der Leistungs-Detailansicht ("absolute" = Ø Punkte, "relative" = % von max). */
+  taskStatMode: TaskStatMode;
 };
 
 const DEFAULT_SETTINGS: PersistedSettings = {
@@ -62,6 +75,8 @@ const DEFAULT_SETTINGS: PersistedSettings = {
   colorGrades: true,
   nameColumnWidth: DEFAULT_NAME_COL_WIDTH,
   classPageFullWidth: true,
+  nameDisplayMode: "lastFirst",
+  taskStatMode: "absolute",
 };
 
 function isStartView(value: unknown): value is StartView {
@@ -72,6 +87,14 @@ function isAccent(value: unknown): value is Accent {
   return typeof value === "string" && (ACCENTS as readonly string[]).includes(value);
 }
 
+function isNameDisplayMode(value: unknown): value is NameDisplayMode {
+  return typeof value === "string" && (NAME_DISPLAY_MODES as readonly string[]).includes(value);
+}
+
+function isTaskStatMode(value: unknown): value is TaskStatMode {
+  return typeof value === "string" && (TASK_STAT_MODES as readonly string[]).includes(value);
+}
+
 function loadSettings(): PersistedSettings {
   if (!browser) return DEFAULT_SETTINGS;
   try {
@@ -79,8 +102,15 @@ function loadSettings(): PersistedSettings {
     if (raw === null) return DEFAULT_SETTINGS;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return DEFAULT_SETTINGS;
-    const { startView, accent, colorGrades, nameColumnWidth, classPageFullWidth } =
-      parsed as Record<string, unknown>;
+    const {
+      startView,
+      accent,
+      colorGrades,
+      nameColumnWidth,
+      classPageFullWidth,
+      nameDisplayMode,
+      taskStatMode,
+    } = parsed as Record<string, unknown>;
     return {
       startView: isStartView(startView) ? startView : DEFAULT_SETTINGS.startView,
       accent: isAccent(accent) ? accent : DEFAULT_SETTINGS.accent,
@@ -91,6 +121,10 @@ function loadSettings(): PersistedSettings {
           : DEFAULT_SETTINGS.nameColumnWidth,
       classPageFullWidth:
         typeof classPageFullWidth === "boolean" ? classPageFullWidth : DEFAULT_SETTINGS.classPageFullWidth,
+      nameDisplayMode: isNameDisplayMode(nameDisplayMode)
+        ? nameDisplayMode
+        : DEFAULT_SETTINGS.nameDisplayMode,
+      taskStatMode: isTaskStatMode(taskStatMode) ? taskStatMode : DEFAULT_SETTINGS.taskStatMode,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -104,6 +138,8 @@ function createAppSettings() {
   let colorGrades = $state<boolean>(initial.colorGrades);
   let nameColumnWidth = $state<number>(initial.nameColumnWidth);
   let classPageFullWidth = $state<boolean>(initial.classPageFullWidth);
+  let nameDisplayMode = $state<NameDisplayMode>(initial.nameDisplayMode);
+  let taskStatMode = $state<TaskStatMode>(initial.taskStatMode);
 
   function persist() {
     if (!browser) return;
@@ -114,6 +150,8 @@ function createAppSettings() {
         colorGrades,
         nameColumnWidth,
         classPageFullWidth,
+        nameDisplayMode,
+        taskStatMode,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
     } catch {
@@ -155,6 +193,20 @@ function createAppSettings() {
     },
     set classPageFullWidth(value: boolean) {
       classPageFullWidth = value;
+      persist();
+    },
+    get nameDisplayMode() {
+      return nameDisplayMode;
+    },
+    set nameDisplayMode(value: NameDisplayMode) {
+      nameDisplayMode = value;
+      persist();
+    },
+    get taskStatMode() {
+      return taskStatMode;
+    },
+    set taskStatMode(value: TaskStatMode) {
+      taskStatMode = value;
       persist();
     },
   };

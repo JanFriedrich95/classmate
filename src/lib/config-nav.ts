@@ -1,6 +1,6 @@
 import type { Component } from "svelte";
 import SlidersHorizontalIcon from "@lucide/svelte/icons/sliders-horizontal";
-import BookOpenIcon from "@lucide/svelte/icons/book-open";
+import DatabaseIcon from "@lucide/svelte/icons/database";
 import SchoolIcon from "@lucide/svelte/icons/school";
 import ScaleIcon from "@lucide/svelte/icons/scale";
 import DatabaseBackupIcon from "@lucide/svelte/icons/database-backup";
@@ -20,7 +20,7 @@ export type ConfigNavItem = {
  */
 export const CONFIG_NAV_ITEMS: ConfigNavItem[] = [
   { href: "/config/allgemein", label: "Allgemein", icon: SlidersHorizontalIcon },
-  { href: "/config/faecher", label: "Fächer", icon: BookOpenIcon },
+  { href: "/config/stammdaten", label: "Stammdaten", icon: DatabaseIcon },
   { href: "/config/unterricht", label: "Unterricht", icon: SchoolIcon },
   { href: "/config/notenschemata", label: "Notenschemata", icon: ScaleIcon },
   { href: "/config/daten", label: "Daten", icon: DatabaseBackupIcon },
@@ -31,7 +31,7 @@ export const CONFIG_NAV_ITEMS: ConfigNavItem[] = [
 /** Seitenkopf-Titel je Unterroute (inkl. /config/daten/gefahr). */
 const TITLES: Record<string, string> = {
   "/config/allgemein": "Allgemein",
-  "/config/faecher": "Fächer",
+  "/config/stammdaten": "Stammdaten",
   "/config/unterricht": "Unterricht",
   "/config/notenschemata": "Notenschemata",
   "/config/daten": "Daten",

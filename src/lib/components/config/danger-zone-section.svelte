@@ -186,12 +186,12 @@
 
 <section
   class="rounded-md border border-destructive/60 bg-destructive/5"
-  aria-label="Danger Zone"
+  aria-label="Gefahrenzone"
 >
   <div class="border-b border-destructive/40 px-3 py-2">
     <h2 class="flex items-center gap-1.5 text-sm font-semibold text-destructive">
       <AlertTriangleIcon class="size-4" />
-      Danger Zone
+      Gefahrenzone
     </h2>
   </div>
   <div class="flex flex-col gap-3 p-3">

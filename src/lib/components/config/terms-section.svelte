@@ -1,16 +1,27 @@
 <script lang="ts">
   import { errorMessage, getTermSettings, setTermSettings } from "$lib/ipc";
-  import { DEFAULT_TERM_BOUNDARY, TERM_BOUNDARY_OPTIONS } from "$lib/terms.js";
+  import { DEFAULT_TERM_BOUNDARY, formatBoundaryLabel } from "$lib/terms.js";
   import { Button } from "$lib/components/ui/button/index.js";
-  import * as Select from "$lib/components/ui/select/index.js";
+  import { Input } from "$lib/components/ui/input/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
   import CheckIcon from "@lucide/svelte/icons/check";
 
   // Halbjahres-Einstellungen (Backend app_settings): Switch + Grenze, gespeichert über
   // set_term_settings. Lokaler Entwurf, bis „Speichern“ erfolgreich war.
+  // Die Grenze hat kein Jahr: das Datum wird über einen festen Schaltjahr-Stellvertreter
+  // (2000) gewählt, damit auch der 29. Februar selektierbar ist; „MM-TT“ fürs Backend.
+  const LEAP_YEAR = "2000";
   let enabled = $state(false);
-  let boundary = $state<string>(DEFAULT_TERM_BOUNDARY);
+  let boundaryDate = $state(`${LEAP_YEAR}-${DEFAULT_TERM_BOUNDARY}`);
+
+  function toDateValue(boundary: string): string {
+    return /^\d{2}-\d{2}$/.test(boundary) ? `${LEAP_YEAR}-${boundary}` : `${LEAP_YEAR}-${DEFAULT_TERM_BOUNDARY}`;
+  }
+
+  function toBoundary(dateValue: string): string {
+    return dateValue.slice(5);
+  }
   let loaded = $state(false);
   let busy = $state(false);
   // Kurzbestätigung nach erfolgreichem Speichern bzw. Fehlermeldung (inline, wie in den
@@ -24,7 +35,7 @@
       try {
         const s = await getTermSettings();
         enabled = s.enabled;
-        boundary = s.boundary;
+        boundaryDate = toDateValue(s.boundary);
         loaded = true;
       } catch (e) {
         error = `Einstellungen konnten nicht geladen werden: ${errorMessage(e)}`;
@@ -38,9 +49,14 @@
     saved = false;
     error = null;
     try {
+      const boundary = toBoundary(boundaryDate);
+      if (!boundary) {
+        error = "Bitte ein Datum für die Halbjahresgrenze wählen.";
+        return;
+      }
       const s = await setTermSettings(enabled, boundary);
       enabled = s.enabled;
-      boundary = s.boundary;
+      boundaryDate = toDateValue(s.boundary);
       saved = true;
     } catch (e) {
       error = errorMessage(e);
@@ -71,29 +87,16 @@
     </div>
     <div class="flex flex-wrap items-center gap-2">
       <Label for="term-boundary" class="text-xs text-muted-foreground">
-        Grenze (Ende von Halbjahr 1, z. B. „31. Januar“)
+        Grenze (Ende von Halbjahr 1)
       </Label>
-      <Select.Root
-        type="single"
-        items={TERM_BOUNDARY_OPTIONS}
-        bind:value={boundary}
+      <Input
+        id="term-boundary"
+        type="date"
+        bind:value={boundaryDate}
         disabled={!enabled}
-      >
-        <Select.Trigger
-          id="term-boundary"
-          size="sm"
-          class="h-8 w-44"
-          disabled={!enabled}
-          aria-label="Halbjahresgrenze wählen (z. B. 31. Januar)"
-        >
-          <Select.Value />
-        </Select.Trigger>
-        <Select.Content>
-          {#each TERM_BOUNDARY_OPTIONS as option (option.value)}
-            <Select.Item value={option.value} label={option.label}>{option.label}</Select.Item>
-          {/each}
-        </Select.Content>
-      </Select.Root>
+        class="h-8 w-44"
+        aria-label={`Halbjahresgrenze wählen, aktuell ${formatBoundaryLabel(toBoundary(boundaryDate))}`}
+      />
       <Button variant="outline" size="sm" disabled={busy || !loaded} onclick={() => void handleSave()}>
         Speichern
       </Button>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ThemeToggle from "$lib/components/theme-toggle.svelte";
   import { appSettings, ACCENTS, type Accent } from "$lib/app-settings.svelte.js";
 
   const LABELS: Record<Accent, string> = {
@@ -25,14 +26,15 @@
   };
 </script>
 
-<section class="rounded-md border bg-background" aria-label="Akzentfarbe">
+<section class="rounded-md border bg-background" aria-label="Darstellung">
   <div class="border-b px-3 py-2">
-    <h2 class="text-sm font-semibold">Akzentfarbe</h2>
+    <h2 class="text-sm font-semibold">Darstellung</h2>
   </div>
-  <div class="flex flex-col gap-2 p-3">
-    <p class="text-xs text-muted-foreground">
-      Feste Palette — wirkt sofort in der ganzen App, auch im Dark-Modus.
-    </p>
+  <div class="flex flex-col gap-3 p-3">
+    <div class="flex items-center gap-2">
+      <ThemeToggle />
+      <span class="text-sm text-muted-foreground">Dunkelmodus</span>
+    </div>
     <div class="flex flex-wrap items-center gap-2">
       {#each ACCENTS as accent (accent)}
         <button

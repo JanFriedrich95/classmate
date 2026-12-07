@@ -142,14 +142,14 @@ pub struct ScorePdfExportResult {
 /// Ansichtszustand, der in den Export gespiegelt wird (siehe Modul-Doku).
 #[derive(Clone)]
 pub(crate) struct ExportView {
-    show_comments: bool,
-    color_grades: bool,
+    pub(crate) show_comments: bool,
+    pub(crate) color_grades: bool,
     /// Stichtag als TT.MM.JJJJ (aus dem validierten ISO-Datum des Frontends).
-    stichtag: String,
+    pub(crate) stichtag: String,
     /// Halbjahr-Kennzeichnung im PDF-Kopf: „Halbjahr 1“/„Halbjahr 2“ bei aktivem Filter,
     /// „Ganzjährig“ ohne Filter — nur wenn die Halbjahres-Funktion aktiv ist, sonst None
     /// (deaktiviert: Verhalten exakt wie ohne Halbjahres-Funktion, keine Kennzeichnung).
-    term_label: Option<&'static str>,
+    pub(crate) term_label: Option<&'static str>,
 }
 
 /// Exportiert die Score-Seite als PDF-Datei an `target_path` (in-process via Typst).
@@ -256,7 +256,7 @@ pub(crate) fn build_typst_source(
 /// Kompiliert die Typst-Quelle lokal (keine Pakete/Netzwerk) und exportiert sie zu PDF.
 /// Liefert die PDF-Bytes; Warnungen werden geloggt (der Command selbst schlägt nur bei
 /// Fehlern fehl).
-fn compile_to_pdf(typst_source: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn compile_to_pdf(typst_source: &str) -> Result<Vec<u8>, String> {
     let (doc, warnings) = compile_doc(typst_source)?;
     for w in &warnings {
         log::warn!("typst-Warnung beim Score-PDF-Export: {w}");
@@ -270,7 +270,7 @@ fn compile_to_pdf(typst_source: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Kompiliert die Typst-Quelle zu einem PagedDocument; liefert die Warnungen mit.
-fn compile_doc(
+pub(crate) fn compile_doc(
     typst_source: &str,
 ) -> Result<(typst_layout::PagedDocument, Vec<String>), String> {
     let world = ScoreWorld::new(typst_source.to_string());
@@ -291,7 +291,7 @@ fn compile_doc(
 
 /// Schreibt die PDF-Datei und liefert den finalen Pfad. Fehlende `.pdf`-Endung wird
 /// ergänzt; fehlende Zielverzeichnisse werden angelegt (wie export_csv).
-fn write_pdf_file(target_path: &str, pdf: &[u8]) -> Result<String, String> {
+pub(crate) fn write_pdf_file(target_path: &str, pdf: &[u8]) -> Result<String, String> {
     let mut path = PathBuf::from(target_path.trim());
     let ext = path
         .extension()
@@ -373,7 +373,7 @@ fn level_arrays_typst() -> String {
 /// `header_line` die Kopfzeile ab Seite 2, `stichtag` der formatierte Stichtag
 /// (TT.MM.JJJJ), der überall als „Exportdatum“ ausgegeben wird. Fußzeile (beide
 /// Varianten): Exportdatum + Seitenzahlen, ohne App-Namen.
-fn prelude(title: &str, header_line: &str, stichtag: &str) -> String {
+pub(crate) fn prelude(title: &str, header_line: &str, stichtag: &str) -> String {
     let footer = format!(
         "Exportdatum: {} · Seite #counter(page).display(\"1 / 1\", both: true)",
         typst_escape(stichtag)
@@ -387,7 +387,7 @@ fn prelude(title: &str, header_line: &str, stichtag: &str) -> String {
 
 /// Noten-Chip als Typst-Code: `#chip("2,0", 0)` bzw. `#chip("2,0", none)` ohne Farbskala;
 /// keine Note → `#ndash`.
-fn chip_call(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> String {
+pub(crate) fn chip_call(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> String {
     let Some(v) = value else {
         return "#ndash".to_string();
     };
@@ -403,7 +403,7 @@ fn chip_call(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> 
 }
 
 /// Effektive Klassenfarbe (Override ?? Fachfarbe) als Typst-Farb-Expression.
-fn effective_color_expr(class_color: &Option<String>, subject_color: &str) -> String {
+pub(crate) fn effective_color_expr(class_color: &Option<String>, subject_color: &str) -> String {
     hex_rgb_expr(class_color.as_deref().unwrap_or(subject_color))
 }
 
@@ -423,12 +423,12 @@ fn student_name_cell(name: &str, comment: &Option<String>, view: &ExportView) ->
 }
 
 /// "Archiviert"-Badge als Typst-Code, leer wenn nicht archiviert.
-fn archived_badge(archived: bool) -> &'static str {
+pub(crate) fn archived_badge(archived: bool) -> &'static str {
     if archived { "#badge-archived " } else { "" }
 }
 
 /// Kleiner dezenterner Text unter einer Zelle (z. B. Punktesumme oder Kommentar).
-fn sub_line(text: &str) -> String {
+pub(crate) fn sub_line(text: &str) -> String {
     format!("#linebreak()#text(size: 7pt, fill: c-muted)[{}]", typst_escape(text))
 }
 

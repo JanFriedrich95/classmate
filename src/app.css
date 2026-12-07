@@ -166,6 +166,11 @@
 	--shadow-2xl: 0 0 #0000;
 }
 
+@theme {
+	/* Fokus-Ring in der Akzentfarbe Indigo #4F46E5 (Light und Dark sichtbar). */
+	--color-focus: #4f46e5;
+}
+
 @theme inline {
 	--font-sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
 	--color-sidebar-ring: var(--sidebar-ring);
@@ -206,6 +211,68 @@
 	--radius-2xl: calc(var(--radius) * 1.8);
 	--radius-3xl: calc(var(--radius) * 2.2);
 	--radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/*
+ * Zentrale Motion-Sprache (Design-Session Klassenseite): sanfte Zustandsübergänge
+ * für alle interaktiven Elemente — 120 ms, ease-out, keine abrupten Farbwechsel.
+ * Wiederverwendbar als Utility-Klasse `motion-ui` (z. B. statt `transition-colors`,
+ * überschreibt es im Utilities-Layer wegen späterer Quellreihenfolge).
+ */
+@layer utilities {
+	.motion-ui {
+		transition-property: background-color, border-color, color, fill, stroke, box-shadow, transform, opacity;
+		transition-duration: 120ms;
+		transition-timing-function: ease-out;
+	}
+}
+
+/*
+ * Visuelle Tiefe für Cards: bestehender 1px-Ring (ring-1) plus sehr feiner Schatten,
+ * bei Hover ein weicher, niedrig opaker shadow-md-Äquivalent — im Dark-Modus mit
+ * niedrigerer Deckkraft (kein reines Schwarz als Fläche). Übergänge über 120 ms ease-out.
+ * Die box-shadow-Komposition übernimmt die Ring-Variablen, damit der 1px-Ring bestehen bleibt.
+ */
+@layer utilities {
+	.card-depth {
+		box-shadow:
+			var(--tw-inset-shadow),
+			var(--tw-inset-ring-shadow),
+			var(--tw-ring-offset-shadow),
+			var(--tw-ring-shadow),
+			0 1px 2px 0 rgb(0 0 0 / 0.05),
+			var(--tw-shadow);
+		transition-property: box-shadow, background-color, border-color;
+		transition-duration: 120ms;
+		transition-timing-function: ease-out;
+	}
+	.card-depth:hover {
+		box-shadow:
+			var(--tw-inset-shadow),
+			var(--tw-inset-ring-shadow),
+			var(--tw-ring-offset-shadow),
+			var(--tw-ring-shadow),
+			0 6px 16px -6px rgb(0 0 0 / 0.12),
+			var(--tw-shadow);
+	}
+	.dark .card-depth {
+		box-shadow:
+			var(--tw-inset-shadow),
+			var(--tw-inset-ring-shadow),
+			var(--tw-ring-offset-shadow),
+			var(--tw-ring-shadow),
+			0 1px 2px 0 rgb(0 0 0 / 0.35),
+			var(--tw-shadow);
+	}
+	.dark .card-depth:hover {
+		box-shadow:
+			var(--tw-inset-shadow),
+			var(--tw-inset-ring-shadow),
+			var(--tw-ring-offset-shadow),
+			var(--tw-ring-shadow),
+			0 6px 16px -6px rgb(0 0 0 / 0.5),
+			var(--tw-shadow);
+	}
 }
 
 @layer base {

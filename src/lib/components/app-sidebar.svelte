@@ -29,7 +29,14 @@
   import type { AssessmentView } from "$lib/assessment-views.js";
   import { errorMessage } from "$lib/ipc";
   import { CONFIG_NAV_ITEMS } from "$lib/config-nav.js";
+  import CmMonogram from "$lib/components/cm-monogram.svelte";
   import { cn } from "$lib/utils.js";
+
+  // Typografie-Hierarchie der Navigation: Einträge semibold (600) und eine Stufe
+  // kleiner, damit Bereichs-Parent und Untermenüs klar gegeneinander abgesetzt sind.
+  // Fokus-Ring in der Akzentfarbe Indigo #4F46E5 (--color-focus, siehe app.css).
+  const NAV_ITEM_CLASS = "text-[13px] font-semibold data-active:font-semibold focus-visible:ring-focus/80";
+  const NAV_SUB_CLASS = "text-xs font-semibold focus-visible:ring-focus/80";
 
   type NavItem = {
     href: string;
@@ -240,7 +247,11 @@
 
 {#snippet navItem(item: NavItem)}
   <Sidebar.MenuItem>
-    <Sidebar.MenuButton isActive={isItemActive(item.href)} tooltipContent={item.label}>
+    <Sidebar.MenuButton
+      class={NAV_ITEM_CLASS}
+      isActive={isItemActive(item.href)}
+      tooltipContent={item.label}
+    >
       {#snippet child({ props })}
         <a href={item.href} {...props}>
           <item.icon />
@@ -253,13 +264,16 @@
 
 <Sidebar.Root side="left" collapsible={sidebarState.pinned ? "icon" : "offcanvas"}>
   <Sidebar.Header>
-    <div class="flex items-center justify-between gap-1">
-      <span class="px-2 text-xs font-medium text-muted-foreground group-data-[collapsible=icon]:hidden">
+    <div class="flex items-center gap-2">
+      <!-- CM-Monogramm als Mark-Element (28 px); im eingeklappten Icon-Modus mittig sichtbar. -->
+      <CmMonogram class="size-7 group-data-[collapsible=icon]:mx-auto" />
+      <span class="px-1 text-xs font-semibold text-muted-foreground group-data-[collapsible=icon]:hidden">
         Navigation
       </span>
       <Button
         variant="ghost"
         size="icon-sm"
+        class="ml-auto focus-visible:ring-focus/80"
         onclick={() => sidebarState.togglePinned()}
         aria-label={sidebarState.pinned ? "Sidebar lösen" : "Sidebar anpinnen"}
         title={sidebarState.pinned
@@ -277,7 +291,7 @@
   <Sidebar.Content>
     <Sidebar.Group>
       <Sidebar.GroupContent>
-        <Sidebar.Menu>
+        <Sidebar.Menu class="gap-1.5">
           {@render navItem(dashboardItem)}
 
           <!-- Klassen: aufklappbarer Parent. Klick auf Label/Icon klappt das Untermenü
@@ -285,7 +299,7 @@
                „Alle Klassen“ im Untermenü erreichbar. Im kollabierten Zustand (Icon-Modus)
                navigiert der Klick direkt zur Übersicht. -->
           <Sidebar.MenuItem>
-            <Sidebar.MenuButton isActive={onClassesRoute} tooltipContent="Klassen">
+            <Sidebar.MenuButton class={NAV_ITEM_CLASS} isActive={onClassesRoute} tooltipContent="Klassen">
               {#snippet child({ props })}
                 <button
                   type="button"
@@ -304,9 +318,10 @@
               {/snippet}
             </Sidebar.MenuButton>
             {#if classesOpen}
-              <Sidebar.MenuSub id="sidebar-classes-submenu" role="group" aria-label="Klassen" class="w-52">
+              <Sidebar.MenuSub id="sidebar-classes-submenu" role="group" aria-label="Klassen" class="mt-1.5 w-52">
                 <Sidebar.MenuSubItem>
                   <Sidebar.MenuSubButton
+                    class={NAV_SUB_CLASS}
                     href="/classes"
                     isActive={page.url.pathname === "/classes"}
                     title="Alle Klassen anzeigen"
@@ -318,6 +333,7 @@
                 {#each classesState.active as cls (cls.id)}
                   <Sidebar.MenuSubItem>
                     <Sidebar.MenuSubButton
+                      class={NAV_SUB_CLASS}
                       href={`/classes/${cls.id}`}
                       isActive={page.url.pathname === `/classes/${cls.id}`}
                       title={`${cls.name} — ${classesState.subjectById(cls.subject_id)?.name ?? ""}`}
@@ -334,6 +350,7 @@
                 {/each}
                 <Sidebar.MenuSubItem>
                   <Sidebar.MenuSubButton
+                    class={NAV_SUB_CLASS}
                     href="/classes/archive"
                     isActive={page.url.pathname === "/classes/archive"}
                     title="Archivierte Klassen anzeigen"
@@ -351,7 +368,7 @@
                mit Drei-Punkte-Kontextmenü (Umbenennen/Löschen). Klick auf Label/Icon klappt
                auf/zu; im kollabierten Zustand navigiert der Klick direkt zu /assessments. -->
           <Sidebar.MenuItem>
-            <Sidebar.MenuButton isActive={onAssessmentsRoute} tooltipContent="Leistungen">
+            <Sidebar.MenuButton class={NAV_ITEM_CLASS} isActive={onAssessmentsRoute} tooltipContent="Leistungen">
               {#snippet child({ props })}
                 <button
                   type="button"
@@ -370,9 +387,10 @@
               {/snippet}
             </Sidebar.MenuButton>
             {#if assessmentsOpen}
-              <Sidebar.MenuSub id="sidebar-assessments-submenu" role="group" aria-label="Leistungen" class="w-52">
+              <Sidebar.MenuSub id="sidebar-assessments-submenu" role="group" aria-label="Leistungen" class="mt-1.5 w-52">
                 <Sidebar.MenuSubItem>
                   <Sidebar.MenuSubButton
+                    class={NAV_SUB_CLASS}
                     href="/assessments"
                     isActive={onAssessmentsRoute && assessmentViews.isDefault}
                     onclick={showAllAssessments}
@@ -385,18 +403,18 @@
                 {#each assessmentViews.views as view (view.id)}
                   <Sidebar.MenuSubItem>
                     <Sidebar.MenuSubButton
+                      class={cn(NAV_SUB_CLASS, "pr-7")}
                       href="/assessments"
                       isActive={assessmentViews.activeView?.id === view.id}
                       onclick={() => void applyView(view)}
                       title={`View „${view.name}“ anwenden`}
-                      class="pr-7"
                     >
                       <BookmarkIcon />
                       <span class="truncate">{view.name}</span>
                     </Sidebar.MenuSubButton>
                     <DropdownMenu.Root>
                       <DropdownMenu.Trigger
-                        class="absolute top-1/2 right-1 flex size-5 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground outline-hidden hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring [&>svg]:size-3.5"
+                        class="motion-ui absolute top-1/2 right-1 flex size-5 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground outline-hidden hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-focus/80 [&>svg]:size-3.5"
                         aria-label={`Aktionen für View ${view.name}`}
                         title={`Aktionen für View ${view.name}`}
                       >
@@ -427,7 +445,7 @@
                der Chevron klappt das Untermenü auf/zu (aria-expanded). Im kollabierten
                Zustand (Icon-Modus) ist nur der Navigations-Klick sichtbar. -->
           <Sidebar.MenuItem>
-            <Sidebar.MenuButton isActive={onConfigRoute} tooltipContent="Konfiguration">
+            <Sidebar.MenuButton class={NAV_ITEM_CLASS} isActive={onConfigRoute} tooltipContent="Konfiguration">
               {#snippet child({ props })}
                 <div {...props}>
                   <a href="/config" class="flex min-w-0 flex-1 items-center gap-2">
@@ -436,7 +454,7 @@
                   </a>
                   <button
                     type="button"
-                    class="ml-auto shrink-0 rounded-sm outline-hidden hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-sidebar-ring group-data-[collapsible=icon]:hidden"
+                    class="motion-ui ml-auto shrink-0 rounded-sm outline-hidden hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-focus/80 group-data-[collapsible=icon]:hidden"
                     aria-expanded={configOpen}
                     aria-controls="sidebar-config-submenu"
                     aria-label={configOpen
@@ -454,10 +472,11 @@
               {/snippet}
             </Sidebar.MenuButton>
             {#if configOpen}
-              <Sidebar.MenuSub id="sidebar-config-submenu" role="group" aria-label="Konfiguration" class="w-52">
+              <Sidebar.MenuSub id="sidebar-config-submenu" role="group" aria-label="Konfiguration" class="mt-1.5 w-52">
                 {#each CONFIG_NAV_ITEMS as item (item.href)}
                   <Sidebar.MenuSubItem>
                     <Sidebar.MenuSubButton
+                      class={NAV_SUB_CLASS}
                       href={item.href}
                       isActive={isItemActive(item.href)}
                       title={item.label}

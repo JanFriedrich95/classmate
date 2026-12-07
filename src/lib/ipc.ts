@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { TermFilter } from "./terms.js";
+import type { NameDisplayMode } from "./utils/student-name.js";
 
 // Spiegeln die serde-Serialisierung der Rust-Typen in src-tauri/src/commands/mod.rs
 // (Feldnamen bleiben snake_case, nur Command-Argumente werden von Tauri camelCase erwartet).
 
 export type { TermFilter } from "./terms.js";
+export type { NameDisplayMode } from "./utils/student-name.js";
 
 export interface Class {
   id: number;
@@ -23,7 +25,12 @@ export interface Class {
 export type SchemeKind = "grade" | "points";
 
 /** Erfassungsmodus einer Leistung (Migration 0008): 'points' = berechnet aus Punkten, 'direct' = Note direkt im Raster. */
-export type InputMode = "direct" | "points";
+/**
+ * Erfassungsmodus einer Leistung (Migration 0008, erweitert 0017): 'points' = berechnet
+ * aus Punkten, 'direct' = Note direkt im Raster, 'average' = Durchschnittsleistung
+ * mündlicher Einzelnoten (Durchschnitt als eine Spalte mit der Gewichtung der Leistung).
+ */
+export type InputMode = "direct" | "points" | "average";
 
 /** Rundung des Prozentwerts vor der Schwellenabfrage: 'none' oder 'ceil' (BW: aufrunden). */
 export type RoundingMode = "none" | "ceil";
@@ -78,6 +85,8 @@ export interface Subject {
   name: string;
   /** Fachfarbe als CSS-Hexcode #RRGGBB (Migration 0010, NOT NULL). */
   color: string;
+  /** Reihenfolge in der Stammdaten-Liste (Migration 0015); geändert nur über reorderSubjects. */
+  sort_order: number;
 }
 
 export interface Exam {
@@ -97,6 +106,18 @@ export interface Exam {
   grade1_from: number | null;
   /** Pro-Leistungs-Schwelle „6 bis Y %“ (Prozent), Semantik wie grade1_from; null = Schema-Default. */
   grade6_upto: number | null;
+}
+
+/**
+ * Eine konfigurierbare Leistungsart (exam_kinds, Migration 0012) — Eintrag des
+ * Dropdowns „Leistungsart“. Sortierung: aufsteigend nach sort_order, dann name.
+ */
+export interface ExamKind {
+  id: number;
+  name: string;
+  sort_order: number;
+  /** Lucide-Icon-Schlüssel aus EXAM_KIND_ICON_OPTIONS (Migration 0014); null = Standard-Icon. */
+  icon: string | null;
 }
 
 /** Eine Aufgabe einer Leistung (Punktesystem). */
@@ -124,6 +145,9 @@ export interface ExamPointOverviewTask {
   max_points: number;
 }
 
+/** Sperrzustand einer Schülerzeile der Leistungs-Detailansicht (Migration 0013): "locked" = persistent gesperrt, "complete" = vollständig erfasst (noch nicht gesperrt), "incomplete" = unvollständig. */
+export type RowState = "locked" | "complete" | "incomplete";
+
 /** Eine Schülerzeile der Punkte-Übersicht; `points[i]` gehört zu `tasks[i]` (null = nicht eingetragen). `sum`/`grade` sind null, solange nicht alle Aufgaben Punkte haben. */
 export interface ExamPointOverviewRow {
   student_id: number;
@@ -132,6 +156,8 @@ export interface ExamPointOverviewRow {
   points: (number | null)[];
   sum: number | null;
   grade: number | null;
+  /** Sperrzustand der Zeile, datenbasiert bei jedem Laden neu ermittelt. */
+  row_state: RowState;
 }
 
 /** EIN Aufruf für die Punkte-Übersicht einer Leistung: Aufgaben als Spalten, Schüler als Zeilen. Die Note wird über das Schema umgerechnet; das Schema liegt bei. */
@@ -179,12 +205,26 @@ export interface IndividualGrade {
   note: string | null;
 }
 
-/** Eine Zeile der Leistungs-Übersicht; `value` ist null, wenn noch keine Note vergeben wurde. */
+/**
+ * Durchschnitts-Zusammenfassung einer Durchschnittsleistung (input_mode 'average'):
+ * `raw` = exaktes Mittel der Einzelnoten, `rounded` = kaufmännisch auf 0,25 gerundet
+ * (gleich `value` der Zelle), `is_rounded` = Rundung war nötig (UI markiert „*“ mit Rohwert
+ * im Tooltip), `n_grades` = Anzahl erfasster Einzelnoten.
+ */
+export interface AverageGradeSummary {
+  raw: number;
+  rounded: number;
+  is_rounded: boolean;
+  n_grades: number;
+}
+
+/** Eine Zeile der Leistungs-Übersicht; `value` ist null, wenn noch keine Note vergeben wurde. Bei 'average' ist `value` die gerundete Durchschnittsnote, `average` null ohne erfasste Einzelnote. */
 export interface ExamOverviewRow {
   student_id: number;
   first_name: string;
   last_name: string;
   value: number | null;
+  average: AverageGradeSummary | null;
 }
 
 /** Gewichteter Notenschnitt eines Schülers im Fach; `average` ist null, wenn noch keine Noten vorliegen. */
@@ -218,10 +258,11 @@ export interface ClassOverviewColumn {
   grade6_upto: number | null;
 }
 
-/** Eine Raster-Zelle der Klassen-Übersicht: erfasste Note inkl. Kommentar zu dieser Note (`note`, grades.note; null = keiner). */
+/** Eine Raster-Zelle der Klassen-Übersicht: erfasste Note inkl. Kommentar zu dieser Note (`note`, grades.note; null = keiner). Bei Durchschnittsleistungen ist `value` die gerundete Durchschnittsnote und `average` trägt Rohwert/Rundungsmarkierung/Anzahl. */
 export interface ClassOverviewCell {
   value: number;
   note: string | null;
+  average: AverageGradeSummary | null;
 }
 
 /** Eine Zeile der Klassen-Übersicht; `values[i]` gehört zu `columns[i]`, null = keine Note. `individual_grades` sind die Einzelnoten des Schülers (keine Raster-Spalten, fließen aber gewichtet in den Schnitt ein). `average` ist der gewichtete Schnitt über alle Noten des Schülers in der Klasse (Backend), null = keine Noten. `comment` ist der allgemeine Schüler-Kommentar (null = keiner). */
@@ -488,6 +529,15 @@ export function deleteSubject(id: number): Promise<void> {
   return call<void>("delete_subject", { id });
 }
 
+/**
+ * Setzt die Fächer-Reihenfolge (Drag-and-Drop/Pfeile in der Stammdaten-Liste):
+ * `orderedIds` in der gewünschten Reihenfolge, sort_order = Positionsindex.
+ * Idempotent, eine Transaktion im Backend.
+ */
+export function reorderSubjects(orderedIds: number[]): Promise<void> {
+  return call<void>("reorder_subjects", { orderedIds });
+}
+
 // ---------- Leistungen ----------
 
 /**
@@ -545,6 +595,51 @@ export function deleteExam(id: number): Promise<void> {
   return call<void>("delete_exam", { id });
 }
 
+// ---------- Leistungsarten (exam_kinds, Migration 0012) ----------
+
+/**
+ * Liste der konfigurierbaren Leistungsarten (Dropdown „Leistungsart“), sortiert nach
+ * sort_order, dann name. Beim Start mit den Default-Werten geseeded (Migration 0012).
+ */
+export function listExamKinds(): Promise<ExamKind[]> {
+  return call<ExamKind[]>("list_exam_kinds");
+}
+
+/** Legt eine Leistungsart an; sie landet hinten im Dropdown (sort_order = MAX + 1). `icon` ist optional (Lucide-Schlüssel, null = Standard-Icon). */
+export function createExamKind(name: string, icon?: string | null): Promise<ExamKind> {
+  return call<ExamKind>("create_exam_kind", { name, icon: icon ?? null });
+}
+
+/**
+ * Benennt eine Leistungsart um und/oder setzt ihre Sortierung und ihr Icon. Ein Rename
+ * zieht bestehende Leistungen mit (exams.kind ist String-Referenz, Backend-Transaktion).
+ */
+export function updateExamKind(
+  id: number,
+  name: string,
+  sortOrder: number,
+  icon?: string | null,
+): Promise<ExamKind> {
+  return call<ExamKind>("update_exam_kind", { id, name, sortOrder, icon: icon ?? null });
+}
+
+/**
+ * Löscht eine Leistungsart. Wird abgelehnt, solange Leistungen (exams) mit diesem kind
+ * existieren — die Fehlermeldung nennt die Anzahl der betroffenen Leistungen.
+ */
+export function deleteExamKind(id: number): Promise<void> {
+  return call<void>("delete_exam_kind", { id });
+}
+
+/**
+ * Setzt die Reihenfolge der Leistungsarten (Drag-and-Drop/Pfeile in der Stammdaten-Liste):
+ * `orderedIds` in der gewünschten Reihenfolge, sort_order = Positionsindex.
+ * Idempotent, eine Transaktion im Backend; bestehende Leistungen (String-Referenz) bleiben unberührt.
+ */
+export function reorderExamKinds(orderedIds: number[]): Promise<void> {
+  return call<void>("reorder_exam_kinds", { orderedIds });
+}
+
 // ---------- Gespeicherte Views (Leistungen, /assessments) ----------
 
 // Typen + Vergleichslogik liegen zentral in assessment-views.ts (unit-testbar ohne Tauri).
@@ -584,6 +679,36 @@ export function deleteAssessmentView(viewId: string): Promise<void> {
 
 export function listExamOverview(examId: number): Promise<ExamOverviewRow[]> {
   return call<ExamOverviewRow[]>("list_exam_overview", { examId });
+}
+
+/** Alle grades-Zeilen einer Leistung (bei 'average' die mündlichen Einzelnoten je Schüler, chronologisch aufsteigend). */
+export function listExamGrades(examId: number): Promise<Grade[]> {
+  return call<Grade[]>("list_exam_grades", { examId });
+}
+
+/**
+ * Erfasst eine mündliche Einzelnote in einer Durchschnittsleistung (input_mode 'average'):
+ * grades-Zeile mit exam_id = Container. `note` optional (null = keine Notiz).
+ */
+export function addGrade(
+  examId: number,
+  studentId: number,
+  value: number,
+  date: string,
+  note?: string | null,
+): Promise<Grade> {
+  return call<Grade>("add_grade", {
+    examId,
+    studentId,
+    value,
+    date,
+    note: note ?? null,
+  });
+}
+
+/** Löscht eine einzelne mündliche Einzelnote einer Durchschnittsleistung. */
+export function deleteGrade(gradeId: number): Promise<void> {
+  return call<void>("delete_grade", { gradeId });
 }
 
 /** Gewichtete Schnitte aller Schüler einer Klasse (Fach ergibt sich aus der Klasse, Migration 0010). */
@@ -739,6 +864,25 @@ export function setTaskPoints(
 
 export function examPointOverview(examId: number): Promise<ExamPointOverview> {
   return call<ExamPointOverview>("exam_point_overview", { examId });
+}
+
+/**
+ * Sperrt Schülerzeilen einer Leistung persistent (Migration 0013, idempotenter Upsert).
+ * Wird aufgerufen, sobald eine Zeile vollständig erfasst ist bzw. (best-effort) beim
+ * Verlassen der Detailansicht für alle vollständigen Zeilen.
+ */
+export function lockExamRows(examId: number, studentIds: number[]): Promise<void> {
+  return call<void>("lock_exam_rows", { examId, studentIds });
+}
+
+/**
+ * Gesamtnotendurchschnitt einer Leistung: arithmetisches Mittel aller vergebenen Noten in
+ * `grades` mit dieser exam_id (Backend, eine Quelle der Wahrheit — gilt auch für
+ * 'direct'-Leistungen, deren Noten nicht im Frontend vorliegen). Nur vergebene Noten zählen;
+ * null, wenn noch keine Note vergeben wurde (Frontend zeigt dann einen Platzhalter).
+ */
+export function examGradeAverage(examId: number): Promise<number | null> {
+  return call<number | null>("exam_grade_average", { examId });
 }
 
 // ---------- Score-Seite eines Schülers (read-only) ----------
@@ -958,6 +1102,41 @@ export function exportScorePdf(
   });
 }
 
+// ---------- Leistungs-Export (Detailansicht /assessments/[id], direktes PDF via Typst im Backend) ----------
+
+/** Ergebnis von export_exam_pdf: der tatsächlich geschriebene Pfad (ggf. um `.pdf` ergänzt). */
+export interface ExamPdfExportResult {
+  path: string;
+}
+
+/**
+ * Exportiert die Leistungs-Detailansicht (exam_id) direkt als PDF-Datei an `targetPath`
+ * (Rust-seitig via Typst in-process kompiliert — identisch auf allen Plattformen, unabhängig
+ * vom Theme). Alle Daten kommen in einem Durchgang aus dem Backend (bestehende read-only
+ * Impls der Detailansicht), es gibt keine neuen Queries.
+ * `nameMode` ist das aktuell gewählte Namensformat („lastFirst“/„firstLast“), `studentOrder`
+ * die in der UI angezeigte Reihenfolge der Schüler-IDs (sortStudents, deutsche Collation) —
+ * das PDF sortiert exakt wie die Detailansicht. `colorGrades` spiegelt die Farb-Einstellung,
+ * `stichtag` (ISO JJJJ-MM-TT) wird als Exportdatum ausgegeben.
+ */
+export function exportExamPdf(
+  targetPath: string,
+  examId: number,
+  nameMode: NameDisplayMode,
+  studentOrder: number[],
+  colorGrades: boolean,
+  stichtag: string,
+): Promise<ExamPdfExportResult> {
+  return call<ExamPdfExportResult>("export_exam_pdf", {
+    targetPath,
+    examId,
+    nameMode,
+    studentOrder,
+    colorGrades,
+    stichtag,
+  });
+}
+
 // ---------- Dashboard (read-only) ----------
 
 /** Eine anstehende Leistung (Datum heute oder in der Zukunft) für das Dashboard. */
@@ -1171,4 +1350,19 @@ export function deleteEntity(kind: DeletionKind, id: number): Promise<DeletionPr
  */
 export function appVersion(): Promise<string> {
   return call<string>("plugin:app|version");
+}
+
+// ---------- Generische App-Settings (app_settings-Key-Value-Tabelle, Migration 0005) ----------
+
+/**
+ * Liest mehrere Keys aus der `app_settings`-Tabelle (Migration 0005). Ergebnis in der
+ * Reihenfolge der Anfrage: (key, value) mit value = null, wenn der Key nicht existiert.
+ */
+export function getSettings(keys: string[]): Promise<[string, string | null][]> {
+  return call<[string, string | null][]>("get_settings", { keys });
+}
+
+/** Schreibt einen einzelnen Key in die `app_settings`-Tabelle (UPSERT, generisch). */
+export function setSetting(key: string, value: string): Promise<void> {
+  return call<void>("set_setting", { key, value });
 }

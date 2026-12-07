@@ -7,6 +7,7 @@
   import ThemeToggle from "$lib/components/theme-toggle.svelte";
   import { sidebarState } from "$lib/sidebar-state.svelte.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
+  import { loadQuarterChars } from "$lib/quarter-chars.svelte.js";
   import { cn } from "$lib/utils.js";
   // App-Logo als Inline-SVG (fill="currentColor" im Asset): ?raw liefert den rohen
   // SVG-Quelltext (?inline würde eine Data-URI liefern, die als Text rendern würde).
@@ -20,6 +21,11 @@
   // beim initialen Paint übernimmt das Inline-Script in app.html.
   $effect(() => {
     document.documentElement.dataset.accent = appSettings.accent;
+  });
+
+  // Viertelschritt-Zeichen einmalig aus app_settings laden (für die Raster-Eingabe).
+  $effect(() => {
+    void loadQuarterChars();
   });
 
   // Seiten, deren Inhalt sich der Fensterbreite anpasst (kein 6xl-Cap): die Klassen-Detailseite
@@ -36,7 +42,8 @@
 <Sidebar.Provider bind:open={sidebarState.open}>
   <AppSidebar />
   <Sidebar.Inset class="bg-muted/30">
-    <header class="sticky top-0 z-40 border-b bg-background">
+    <!-- Sticky-Header der Content-Area: halbtransparent + backdrop-blur für Layering-Effekt beim Scrollen. -->
+    <header class="sticky top-0 z-40 border-b bg-background/80 backdrop-blur">
       <div class={cn(containerClass, "flex h-12 items-center justify-between")}>
         <span class="flex items-center gap-2 text-sm font-semibold tracking-tight">
           <span

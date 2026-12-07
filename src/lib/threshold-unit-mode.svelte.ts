@@ -1,6 +1,6 @@
 /**
  * Sitzungslokale UI-Präferenz für die Eingabeeinheit der Benotungsschwellen
- * („Prozent“ vs. „Punkte“) in den Anlege-/Bearbeitungs-Dialogen der Leistungen.
+ * („Prozent“ vs. „Punkte“) im Notenschlüssel-Bereich der Leistungs-Detailseite.
  *
  * Bewusst NICHT persistiert (kein localStorage, keine DB): Nach dem App-Neustart gilt
  * wieder „Prozent“. Modul-Level-$state — die Präferenz gilt app-weit für alle Dialoge

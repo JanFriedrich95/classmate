@@ -881,8 +881,8 @@ mod tests {
 
         // Restore aus dem Backup.
         let res = restore_impl(&state, &backup_path).unwrap();
-        assert_eq!(res.backup_user_version, 11);
-        assert_eq!(res.user_version, 11);
+        assert_eq!(res.backup_user_version, 17);
+        assert_eq!(res.user_version, 17);
         // Sicherheits-Backup wurde im App-Data-Dir (hier: TempDir) angelegt.
         let safety = PathBuf::from(&res.safety_backup_path);
         assert!(safety.is_file());
@@ -1016,7 +1016,7 @@ mod tests {
 
         let res = restore_impl(&state, &old_path).unwrap();
         assert_eq!(res.backup_user_version, 1);
-        assert_eq!(res.user_version, 11);
+        assert_eq!(res.user_version, 17);
 
         let conn = state.db.lock().unwrap();
         // Daten erhalten …
@@ -1043,10 +1043,11 @@ mod tests {
     }
 
     /// Backup-DB auf Stand 0010 (user_version = 10, Legacy-Spalten exams/grades.subject_id
-    /// noch vorhanden): Restore zieht Migration 0011 nach — user_version = 11 und die
-    /// Legacy-Spalten sind weg (PRAGMA table_info), Daten bleiben erhalten.
+    /// noch vorhanden): Restore zieht die Migrationen 0011 bis 0013 nach — user_version = 13,
+    /// die Legacy-Spalten sind weg (PRAGMA table_info) und exam_kinds ist geseeded,
+    /// Daten bleiben erhalten.
     #[test]
-    fn restore_of_0010_backup_migrates_to_0011_and_drops_legacy_subject_columns() {
+    fn restore_of_0010_backup_migrates_to_latest_and_drops_legacy_subject_columns() {
         let dir = tempfile::tempdir().unwrap();
         let state = file_backed_state(&dir);
 
@@ -1089,10 +1090,10 @@ mod tests {
 
         let res = restore_impl(&state, &old_path).unwrap();
         assert_eq!(res.backup_user_version, 10);
-        assert_eq!(res.user_version, 11);
+        assert_eq!(res.user_version, 17);
 
         let conn = state.db.lock().unwrap();
-        // Migration 0011 wurde nachgezogen: Legacy-Spalten weg, Daten erhalten.
+        // Migrationen 0011/0012 wurden nachgezogen: Legacy-Spalten weg, exam_kinds geseeded.
         assert!(!column_exists(&conn, "exams", "subject_id"));
         assert!(!column_exists(&conn, "grades", "subject_id"));
         assert!(column_exists(&conn, "classes", "subject_id"));
@@ -1145,7 +1146,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 11);
+        assert_eq!(v, 17);
         let fk: i64 = conn
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
