@@ -3,6 +3,7 @@
   import { showToast } from "$lib/toast.svelte.js";
   import {
     blockGeometry,
+    clampMinutes,
     clickToTimeWindow,
     DAY_END_HOUR,
     DAY_SPAN_MINUTES,
@@ -12,6 +13,7 @@
     minutesToHhmm,
     moveTargetStart,
     resizeEdgeMinutes,
+    roundToQuarterHour,
     TIME_CATEGORY_LABELS,
     timeWindowMinutes,
     todayIso,
@@ -20,6 +22,8 @@
   } from "$lib/time-utils.js";
   import { formatDateShortDe } from "$lib/date-format.js";
   import { cn } from "$lib/utils.js";
+  import PencilIcon from "@lucide/svelte/icons/pencil";
+  import PlusIcon from "@lucide/svelte/icons/plus";
 
   /** Ziel einer Drag-Operation (Move/Resize): neuer Tag + neues Zeitfenster + Dauer. */
   export type DragTarget = {
@@ -73,8 +77,8 @@
   let drag = $state<DragState | null>(null);
   /** ID des Eintrags, für den gerade ein updateTimeEntry läuft (kein Doppel-Drop). */
   let busyId = $state<number | null>(null);
-  /** true, wenn die letzte Pointer-Geste ein Drag war — der Folge-Klick darf nichts auslösen. */
-  let suppressNextClick = false;
+  /** Anlege-Hint auf freien Flächen: horizontale Linie an der gerundeten 15-Min-Position. */
+  let hint = $state<{ date: string; minutes: number } | null>(null);
 
   /** Referenzen auf die Tagesspalten (Index = Index in visibleDays) für container-relative Koordinaten. */
   let dayColumns: HTMLElement[] = [];
@@ -110,6 +114,8 @@
   }
 
   function handleSlotClick(event: MouseEvent, date: string) {
+    // Klicks, die von einem Block (oder dessen Edit-Button) stammen, nicht als Anlegen werten.
+    if ((event.target as HTMLElement).closest("[data-time-block]")) return;
     const target = event.currentTarget as HTMLElement;
     const rect = target.getBoundingClientRect();
     const { start, end } = clickToTimeWindow(event.clientY - rect.top, rect.height || columnHeightPx);
@@ -229,7 +235,6 @@
     if (!d) return;
     drag = null;
     if (!d.active) return; // Geste war ein Klick, kein Drag
-    suppressNextClick = true;
     const target = d.target;
     if (!target) return; // außerhalb des Rasters abgelegt -> Abbruch, Block bleibt stehen
     if (target.occupied) {
@@ -247,6 +252,24 @@
 
   function handleBlockPointerCancel() {
     drag = null;
+  }
+
+  // ---------- Anlege-Hint auf freien Flächen ----------
+
+  function handleColumnPointerMove(event: PointerEvent, day: string) {
+    if (drag) {
+      hint = null;
+      return;
+    }
+    // Nur auf freier Fläche (nicht über einem Block) anzeigen.
+    if (event.target !== event.currentTarget) {
+      hint = null;
+      return;
+    }
+    const el = event.currentTarget as HTMLElement;
+    const minutes = pointerMinutes(event.clientY, el);
+    const snapped = roundToQuarterHour(clampMinutes(minutes, DAY_START_HOUR * 60, DAY_END_HOUR * 60));
+    hint = { date: day, minutes: snapped };
   }
 </script>
 
@@ -298,12 +321,16 @@
     {#each visibleDays as day, i (day)}
       {@const bucket = byDay.get(day)}
       <div
-        class="relative border-r last:border-r-0"
+        class="relative cursor-crosshair border-r last:border-r-0"
         style:height="{columnHeightPx}px"
         role="button"
         tabindex="0"
         aria-label={`Neuen Eintrag am ${day} anlegen`}
         bind:this={dayColumns[i]}
+        onpointermove={(event) => handleColumnPointerMove(event, day)}
+        onpointerleave={() => {
+          if (!drag) hint = null;
+        }}
         onclick={(event) => handleSlotClick(event, day)}
         onkeydown={(event) => {
           if (event.key === "Enter") {
@@ -318,32 +345,39 @@
         {#if bucket}
           {#each bucket.timed as entry (entry.id)}
             {@const geo = blockGeometry(entry.start_time!, entry.end_time!)}
-            <button
-              type="button"
+            <div
               class={cn(
-                "time-cat absolute right-0.5 left-0.5 z-10 overflow-hidden rounded px-1 py-0.5 text-left text-[11px] leading-tight hover:brightness-95 focus-visible:ring-2 focus-visible:ring-focus/80 touch-none",
+                "time-cat group absolute right-0.5 left-0.5 z-10 cursor-grab touch-none overflow-hidden rounded px-1 py-0.5 pr-4 text-left text-[11px] leading-tight hover:brightness-95 active:cursor-grabbing",
                 drag?.active && drag.entry.id === entry.id && "opacity-50",
                 busyId === entry.id && "pointer-events-none",
               )}
               data-cat={entry.category}
+              data-time-block
+              role="group"
+              aria-label={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)}`}
               style:top="{geo.top}%; height: {geo.height}%"
               onpointerdown={(event) => handleBlockPointerDown(event, entry)}
               onpointermove={handleBlockPointerMove}
               onpointerup={handleBlockPointerUp}
               onpointercancel={handleBlockPointerCancel}
-              onclick={(event) => {
-                event.stopPropagation();
-                if (suppressNextClick) {
-                  suppressNextClick = false;
-                  return;
-                }
-                onEntryClick(entry);
-              }}
-              title={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)} (bearbeiten)`}
             >
               <!-- Ziehpunkte zum Vergrößern/Verkleinern (oben/unten, 15-Min-Schritte) -->
               <div class="absolute inset-x-0 top-0 z-10 h-2 cursor-ns-resize" data-resize="top" aria-hidden="true"></div>
               <div class="absolute inset-x-0 bottom-0 z-10 h-2 cursor-ns-resize" data-resize="bottom" aria-hidden="true"></div>
+              <!-- Edit-Button: erst bei hover sichtbar, öffnet den Edit-Dialog -->
+              <button
+                type="button"
+                class="absolute top-0.5 right-0.5 z-20 rounded-sm bg-background/80 p-0.5 text-muted-foreground opacity-0 hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                aria-label="Eintrag bearbeiten"
+                title="Bearbeiten"
+                onpointerdown={(event) => event.stopPropagation()}
+                onclick={(event) => {
+                  event.stopPropagation();
+                  onEntryClick(entry);
+                }}
+              >
+                <PencilIcon class="size-3" />
+              </button>
               <span class="block truncate font-semibold tabular-nums">
                 {entry.start_time}–{entry.end_time}
               </span>
@@ -351,7 +385,7 @@
               {#if geo.height > 6}
                 <span class="block truncate text-[10px] opacity-80">{formatDuration(entry.duration_minutes)}</span>
               {/if}
-            </button>
+            </div>
           {/each}
         {/if}
         {#if drag?.active && drag.target && drag.target.date === day}
@@ -364,6 +398,19 @@
             style:top="{targetGeo.top}%; height: {targetGeo.height}%"
             aria-hidden="true"
           ></div>
+        {/if}
+        {#if hint && !drag && hint.date === day}
+          {@const hintTop = ((hint.minutes - DAY_START_HOUR * 60) / DAY_SPAN_MINUTES) * 100}
+          <div
+            class="pointer-events-none absolute right-0 left-0 z-30 border-t-2 border-primary"
+            style:top="{hintTop}%"
+            aria-hidden="true"
+          >
+            <span class="absolute -top-[11px] left-0.5 inline-flex items-center gap-0.5 rounded-sm bg-primary px-1 py-px text-[10px] font-medium text-primary-foreground tabular-nums">
+              <PlusIcon class="size-2.5" />
+              {minutesToHhmm(hint.minutes)}
+            </span>
+          </div>
         {/if}
       </div>
     {/each}
