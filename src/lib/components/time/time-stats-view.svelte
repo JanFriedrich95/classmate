@@ -1,10 +1,12 @@
 <script lang="ts">
   import type { ChartConfiguration } from "chart.js";
   import { errorMessage, listTimeEntries, type Class, type Subject, type TimeEntry, type TimeEntryFilter } from "$lib/ipc";
-  import { formatDuration, monthNameDe, TIME_CATEGORY_LABELS, todayIso } from "$lib/time-utils.js";
+  import { formatDateDe } from "$lib/date-format.js";
+  import { addDaysIso, formatDuration, mondayOfWeek, monthNameDe, TIME_CATEGORY_LABELS, todayIso } from "$lib/time-utils.js";
   import {
     CATEGORY_CHART_COLORS,
     categoryDistribution,
+    dailyTotals,
     monthlySeries,
     rollingMonthKeys,
     sumByDimension,
@@ -266,6 +268,42 @@
     id === null ? "— (ohne Klasse)" : (classes.find((c) => c.id === id)?.name ?? "—"));
   const subjectConfig = $derived(dimensionConfig(bySubject, subjectName));
   const classConfig = $derived(dimensionConfig(byClass, classLabel));
+
+  // --- Jahres-Heatmap (reines CSS-Grid, kein Chart.js) ---
+  // Datensatz wie beim Monats-Chart (ohne Zeitraumfilter); Jahr = gewähltes Jahr bzw. aktuelles Jahr.
+  const heatYear = $derived(yearSelection === ROLLING ? currentYear : Number(yearSelection));
+
+  type HeatCell = { iso: string; minutes: number; level: 0 | 1 | 2 | 3 | 4 } | null;
+
+  const heat = $derived.by(() => {
+    const totals = dailyTotals(monthEntries);
+    const max = Math.max(0, ...Object.values(totals));
+    const start = mondayOfWeek(`${heatYear}-01-01`);
+    const cells: HeatCell[] = [];
+    const monthLabels: (string | null)[] = Array(53).fill(null);
+    for (let i = 0; i < 53 * 7; i++) {
+      const iso = addDaysIso(start, i);
+      if (iso.slice(0, 4) !== String(heatYear)) {
+        cells.push(null);
+        continue;
+      }
+      const minutes = totals[iso] ?? 0;
+      if (iso.slice(8, 10) === "01") {
+        monthLabels[Math.floor(i / 7)] = monthNameDe(Number(iso.slice(5, 7))).slice(0, 3);
+      }
+      const level = (minutes === 0 ? 0 : Math.ceil((4 * minutes) / (max || 1))) as 0 | 1 | 2 | 3 | 4;
+      cells.push({ iso, minutes, level });
+    }
+    const total = Object.values(totals).reduce((a, b) => a + b, 0);
+    return { cells, monthLabels, max, total };
+  });
+
+  /** Hintergrundfarbe einer Heatmap-Zelle: 0 = Leer, sonst 4 Stufen in --primary. */
+  function heatCellStyle(level: 0 | 1 | 2 | 3 | 4): string {
+    if (level === 0) return "var(--muted)";
+    const intensity = [0, 25, 45, 65, 90][level];
+    return `color-mix(in oklab, var(--primary) ${intensity}%, transparent)`;
+  }
 </script>
 
 <div class="space-y-3">
@@ -364,4 +402,47 @@
       {/if}
     </section>
   </div>
+
+  <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Jahres-Heatmap">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 class="text-sm font-semibold">Jahr {heatYear}</h2>
+      <span class="text-xs text-muted-foreground">Gesamt: {formatDuration(heat.total)}</span>
+    </div>
+    {#if heat.total === 0}
+      <p class="text-sm text-muted-foreground">Keine Einträge im Jahr {heatYear}.</p>
+    {:else}
+      <div class="overflow-x-auto pb-1">
+        <!-- Monatsnamen über den Wochen-Spalten -->
+        <div class="grid w-max gap-[2px] text-[10px] text-muted-foreground" style="grid-template-columns: repeat(53, 10px)">
+          {#each heat.monthLabels as label, col (col)}
+            <span class="truncate" style="grid-column-start: {col + 1}">{label ?? ""}</span>
+          {/each}
+        </div>
+        <!-- 7 Zeilen (Mo–So), spaltenweise befüllt (grid-auto-flow: column) -->
+        <div
+          class="mt-1 grid w-max gap-[2px]"
+          style="grid-template-rows: repeat(7, 10px); grid-auto-flow: column; grid-auto-columns: 10px"
+        >
+          {#each heat.cells as cell, i (i)}
+            {#if cell}
+              <div
+                class="size-2.5 rounded-[2px]"
+                style:background-color={heatCellStyle(cell.level)}
+                title="{formatDateDe(cell.iso)}: {cell.minutes === 0 ? '—' : formatDuration(cell.minutes)}"
+              ></div>
+            {:else}
+              <div class="size-2.5"></div>
+            {/if}
+          {/each}
+        </div>
+      </div>
+      <div class="flex items-center gap-1 text-[10px] text-muted-foreground">
+        <span>weniger</span>
+        {#each [0, 1, 2, 3, 4] as level (level)}
+          <div class="size-2.5 rounded-[2px]" style:background-color={heatCellStyle(level as 0 | 1 | 2 | 3 | 4)}></div>
+        {/each}
+        <span>mehr</span>
+      </div>
+    {/if}
+  </section>
 </div>
