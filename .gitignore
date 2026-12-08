@@ -12,3 +12,12 @@ src-tauri/gen/schemas/
 !.env.example
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
+*.db
+*.sqlite
+*.sqlite-*
+*backup*
+*.bak
+*.log
+*.tar
+*.zip
+*.gz
