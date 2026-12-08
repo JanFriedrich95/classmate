@@ -101,6 +101,31 @@
     days.filter((day, index) => index < 5 || entries.some((e) => e.date === day)),
   );
 
+  /**
+   * Overlap-Tiefe je Eintrag: Blöcke einer Spalte nach start_time sortiert; überlappt
+   * ein Block einen früheren, liegt er "auf" diesem (depth 1, 2, …). Wird für die
+   * Inset-/z-index-Darstellung verwendet.
+   */
+  const overlapDepth = $derived.by(() => {
+    const map = new Map<number, number>();
+    for (const day of days) {
+      const timed = (byDay.get(day)?.timed ?? [])
+        .slice()
+        .sort((a, b) => hhmmToMinutes(a.start_time!) - hhmmToMinutes(b.start_time!) || a.id - b.id);
+      const placed: { end: number; depth: number }[] = [];
+      for (const entry of timed) {
+        const start = hhmmToMinutes(entry.start_time!);
+        const end = start + timeWindowMinutes(entry.start_time!, entry.end_time!);
+        // platzierte Blöcke starten alle nicht später als der aktuelle -> Überlappung gdw. p.end > start
+        const overlapping = placed.filter((p) => p.end > start);
+        const depth = overlapping.length === 0 ? 0 : Math.min(Math.max(...overlapping.map((p) => p.depth)) + 1, 3);
+        placed.push({ end, depth });
+        map.set(entry.id, depth);
+      }
+    }
+    return map;
+  });
+
   /** Stunden der Zeitskala (07:00 bis 18:00 als Label). */
   const hours = Array.from(
     { length: DAY_END_HOUR - DAY_START_HOUR },
@@ -345,9 +370,11 @@
         {#if bucket}
           {#each bucket.timed as entry (entry.id)}
             {@const geo = blockGeometry(entry.start_time!, entry.end_time!)}
+            {@const depth = overlapDepth.get(entry.id) ?? 0}
+            {@const insetPx = 2 + depth * 6}
             <div
               class={cn(
-                "time-cat group absolute right-0.5 left-0.5 z-10 cursor-grab touch-none overflow-hidden rounded px-1 py-0.5 pr-4 text-left text-[11px] leading-tight hover:brightness-95 active:cursor-grabbing",
+                "time-cat group absolute cursor-grab touch-none overflow-hidden rounded px-1 py-0.5 pr-4 text-left text-[11px] leading-tight hover:brightness-95 active:cursor-grabbing",
                 drag?.active && drag.entry.id === entry.id && "opacity-50",
                 busyId === entry.id && "pointer-events-none",
               )}
@@ -355,7 +382,7 @@
               data-time-block
               role="group"
               aria-label={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)}`}
-              style:top="{geo.top}%; height: {geo.height}%"
+              style:top="{geo.top}%; height: {geo.height}%; left: {insetPx}px; right: {insetPx}px; z-index: {10 + depth}"
               onpointerdown={(event) => handleBlockPointerDown(event, entry)}
               onpointermove={handleBlockPointerMove}
               onpointerup={handleBlockPointerUp}
