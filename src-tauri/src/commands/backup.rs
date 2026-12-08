@@ -881,8 +881,8 @@ mod tests {
 
         // Restore aus dem Backup.
         let res = restore_impl(&state, &backup_path).unwrap();
-        assert_eq!(res.backup_user_version, 17);
-        assert_eq!(res.user_version, 17);
+        assert_eq!(res.backup_user_version, 18);
+        assert_eq!(res.user_version, 18);
         // Sicherheits-Backup wurde im App-Data-Dir (hier: TempDir) angelegt.
         let safety = PathBuf::from(&res.safety_backup_path);
         assert!(safety.is_file());
@@ -1016,7 +1016,7 @@ mod tests {
 
         let res = restore_impl(&state, &old_path).unwrap();
         assert_eq!(res.backup_user_version, 1);
-        assert_eq!(res.user_version, 17);
+        assert_eq!(res.user_version, 18);
 
         let conn = state.db.lock().unwrap();
         // Daten erhalten …
@@ -1090,7 +1090,7 @@ mod tests {
 
         let res = restore_impl(&state, &old_path).unwrap();
         assert_eq!(res.backup_user_version, 10);
-        assert_eq!(res.user_version, 17);
+        assert_eq!(res.user_version, 18);
 
         let conn = state.db.lock().unwrap();
         // Migrationen 0011/0012 wurden nachgezogen: Legacy-Spalten weg, exam_kinds geseeded.
@@ -1146,7 +1146,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 17);
+        assert_eq!(v, 18);
         let fk: i64 = conn
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();

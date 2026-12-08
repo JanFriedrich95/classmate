@@ -545,6 +545,7 @@ enum DbContext {
     GradingScheme,
     ExamKind,
     ExamRowLock,
+    TimeEntry,
 }
 
 impl DbContext {
@@ -585,6 +586,9 @@ impl DbContext {
             DbContext::ExamKind => "Die gewählte Leistungsart existiert nicht.",
             DbContext::ExamRowLock => {
                 "Die gewählte Leistung oder der gewählte Schüler existiert nicht."
+            }
+            DbContext::TimeEntry => {
+                "Die gewählte Klasse, das Fach oder die Klassenarbeit existiert nicht."
             }
         }
     }
@@ -6187,6 +6191,372 @@ pub fn restart_app(app: tauri::AppHandle) {
     app.restart();
 }
 
+// ---------- Zeiterfassung (time_entries, Migration 0018) ----------
+
+/// Erlaubte Kategorien eines Zeiteintrags (CHECK-Constraint in Migration 0018).
+pub const TIME_ENTRY_CATEGORIES: [&str; 6] = [
+    "unterricht",
+    "vorbereitung",
+    "nachbereitung",
+    "korrektur",
+    "konferenz",
+    "sonstiges",
+];
+
+/// Maximale Länge der Notiz eines Zeiteintrags.
+const MAX_TIME_ENTRY_NOTE_LEN: usize = 2000;
+
+/// Maximale Dauer eines Zeiteintrags in Minuten (ein Tag; CHECK in Migration 0018).
+const MAX_DURATION_MINUTES: i64 = 1440;
+
+/// Ein Zeiteintrag (time_entries, Migration 0018). start_time/end_time sind NULL, wenn
+/// der Eintrag keine Uhrzeit hat; class_id/subject_id/exam_id sind optionale Referenzen.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeEntry {
+    pub id: i64,
+    pub date: String,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub duration_minutes: i64,
+    pub category: String,
+    pub class_id: Option<i64>,
+    pub subject_id: Option<i64>,
+    pub exam_id: Option<i64>,
+    pub note: Option<String>,
+}
+
+/// Eingabe für create_time_entry / update_time_entry (Serde camelCase, gespiegelt in
+/// ipc.ts). `id` ist nur bei update_time_entry relevant (dort Pflicht).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeEntryInput {
+    pub id: Option<i64>,
+    pub date: String,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub duration_minutes: i64,
+    pub category: String,
+    pub class_id: Option<i64>,
+    pub subject_id: Option<i64>,
+    pub exam_id: Option<i64>,
+    pub note: Option<String>,
+}
+
+/// Filter für list_time_entries — alle Felder optional, kombinatorisch per UND verknüpft.
+/// `date_from`/`date_to` sind inklusive Grenzen (ISO JJJJ-MM-TT, lexikographischer
+/// Vergleich auf den ISO-Strings).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeEntryFilter {
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub category: Option<String>,
+    pub class_id: Option<i64>,
+    pub subject_id: Option<i64>,
+    pub exam_id: Option<i64>,
+}
+
+/// Spaltenliste für SELECTs auf `time_entries`, passend zu map_time_entry.
+const TIME_ENTRY_COLUMNS: &str =
+    "id, date, start_time, end_time, duration_minutes, category, class_id, subject_id, exam_id, note";
+
+fn map_time_entry(row: &Row<'_>) -> rusqlite::Result<TimeEntry> {
+    Ok(TimeEntry {
+        id: row.get(0)?,
+        date: row.get(1)?,
+        start_time: row.get(2)?,
+        end_time: row.get(3)?,
+        duration_minutes: row.get(4)?,
+        category: row.get(5)?,
+        class_id: row.get(6)?,
+        subject_id: row.get(7)?,
+        exam_id: row.get(8)?,
+        note: row.get(9)?,
+    })
+}
+
+fn time_entry_exists(conn: &Connection, id: i64) -> Result<bool, String> {
+    row_exists(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM time_entries WHERE id = ?1)",
+        params![id],
+    )
+}
+
+/// Prüft, ob eine Uhrzeit im Format HH:MM (00:00–23:59) vorliegt.
+fn is_valid_hhmm(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return false;
+    }
+    if !bytes[..2].iter().all(|b| b.is_ascii_digit())
+        || !bytes[3..].iter().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let hour: u32 = value[..2].parse().unwrap_or(99);
+    let minute: u32 = value[3..].parse().unwrap_or(99);
+    hour <= 23 && minute <= 59
+}
+
+/// Wandelt eine validierte HH:MM-Uhrzeit in Minuten seit Mitternacht um.
+fn hhmm_to_minutes(value: &str) -> i64 {
+    let hour: i64 = value[..2].parse().unwrap_or(0);
+    let minute: i64 = value[3..].parse().unwrap_or(0);
+    hour * 60 + minute
+}
+
+/// Validierte TimeEntryInput (alle Felder normalisiert/geprüft, noch ohne id-Check).
+struct ValidatedTimeEntry {
+    date: String,
+    start_time: Option<String>,
+    end_time: Option<String>,
+    duration_minutes: i64,
+    category: String,
+    class_id: Option<i64>,
+    subject_id: Option<i64>,
+    exam_id: Option<i64>,
+    note: Option<String>,
+}
+
+/// Validierung eines Zeiteintrags in der festgelegten Reihenfolge:
+/// 1. Datum (JJJJ-MM-TT), 2. Start-/Endzeit (beide oder keins, Format HH:MM),
+/// 3. Fensterdauer muss zu duration_minutes passen (Mitternachtüberschreitung +24h erlaubt),
+/// 4. duration_minutes in 1..=1440, 5. category im erlaubten Set,
+/// 6. FK-Existenz (Klartext statt rotem SQLite-FK-Fehler).
+fn validate_time_entry_input(
+    conn: &Connection,
+    input: &TimeEntryInput,
+) -> Result<ValidatedTimeEntry, String> {
+    // 1. Datum.
+    let date = valid_date(&input.date, "Datum")?;
+    // 2. Start-/Endzeit: beide oder keins, Format HH:MM.
+    let start_time = optional_text(input.start_time.clone(), 5, "Startzeit")?;
+    let end_time = optional_text(input.end_time.clone(), 5, "Endzeit")?;
+    if start_time.is_some() != end_time.is_some() {
+        return Err(
+            "Startzeit und Endzeit müssen entweder beide angegeben oder beide leer sein."
+                .to_string(),
+        );
+    }
+    if let Some(start) = &start_time
+        && !is_valid_hhmm(start)
+    {
+        return Err("Startzeit muss im Format HH:MM sein (00:00 bis 23:59).".to_string());
+    }
+    if let Some(end) = &end_time
+        && !is_valid_hhmm(end)
+    {
+        return Err("Endzeit muss im Format HH:MM sein (00:00 bis 23:59).".to_string());
+    }
+    // 3. Bei beiden Uhrzeiten: Fensterdauer (end < start = Mitternachtüberschreitung, +24h)
+    //    muss exakt zu duration_minutes passen.
+    if let (Some(start), Some(end)) = (&start_time, &end_time) {
+        let mut window = hhmm_to_minutes(end) - hhmm_to_minutes(start);
+        if window < 0 {
+            window += MAX_DURATION_MINUTES;
+        }
+        if window != input.duration_minutes {
+            return Err(format!(
+                "Die Dauer ({} Min.) stimmt nicht mit der Zeitspanne {start}–{end} überein ({window} Min.).",
+                input.duration_minutes
+            ));
+        }
+    }
+    // 4. Dauer in Minuten.
+    if !(1..=MAX_DURATION_MINUTES).contains(&input.duration_minutes) {
+        return Err(format!(
+            "Dauer muss zwischen 1 und {MAX_DURATION_MINUTES} Minuten liegen."
+        ));
+    }
+    // 5. Kategorie.
+    let category = required_text(&input.category, 20, "Kategorie")?;
+    if !TIME_ENTRY_CATEGORIES.contains(&category.as_str()) {
+        return Err(format!(
+            "Ungültige Kategorie „{category}“. Erlaubt: {}.",
+            TIME_ENTRY_CATEGORIES.join(", ")
+        ));
+    }
+    // 6. FK-Existenzprüfungen (Klartext statt rotem SQLite-FK-Fehler).
+    if let Some(class_id) = input.class_id
+        && !class_exists(conn, class_id)?
+    {
+        return Err(format!("Keine Klasse mit der ID {class_id} gefunden."));
+    }
+    if let Some(subject_id) = input.subject_id
+        && !subject_exists(conn, subject_id)?
+    {
+        return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
+    }
+    if let Some(exam_id) = input.exam_id
+        && !exam_exists(conn, exam_id)?
+    {
+        return Err(format!("Keine Klassenarbeit mit der ID {exam_id} gefunden."));
+    }
+    let note = optional_text(input.note.clone(), MAX_TIME_ENTRY_NOTE_LEN, "Notiz")?;
+    Ok(ValidatedTimeEntry {
+        date,
+        start_time,
+        end_time,
+        duration_minutes: input.duration_minutes,
+        category,
+        class_id: input.class_id,
+        subject_id: input.subject_id,
+        exam_id: input.exam_id,
+        note,
+    })
+}
+
+/// Baut aus einer validierten Eingabe und einer ID das Rückgabe-DTO.
+fn time_entry_dto(id: i64, v: ValidatedTimeEntry) -> TimeEntry {
+    TimeEntry {
+        id,
+        date: v.date,
+        start_time: v.start_time,
+        end_time: v.end_time,
+        duration_minutes: v.duration_minutes,
+        category: v.category,
+        class_id: v.class_id,
+        subject_id: v.subject_id,
+        exam_id: v.exam_id,
+        note: v.note,
+    }
+}
+
+/// Legt einen Zeiteintrag an (Migration 0018). Einträge ohne Uhrzeit (start_time/end_time
+/// NULL) sind zulässig — dann ist duration_minutes nicht gegen ein Zeitfenster prüfbar.
+#[tauri::command]
+pub fn create_time_entry(
+    state: State<'_, AppState>,
+    input: TimeEntryInput,
+) -> Result<TimeEntry, String> {
+    let mut conn = lock_conn(&state)?;
+    let v = validate_time_entry_input(&conn, &input)?;
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "INSERT INTO time_entries (date, start_time, end_time, duration_minutes, category,
+                                   class_id, subject_id, exam_id, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            v.date,
+            v.start_time,
+            v.end_time,
+            v.duration_minutes,
+            v.category,
+            v.class_id,
+            v.subject_id,
+            v.exam_id,
+            v.note
+        ],
+    )
+    .map_err(db_err(DbContext::TimeEntry))?;
+    let id = tx.last_insert_rowid();
+    tx.commit().map_err(to_err)?;
+    Ok(time_entry_dto(id, v))
+}
+
+/// Aktualisiert einen Zeiteintrag. Fehler, wenn `input.id` fehlt oder nicht existiert.
+#[tauri::command]
+pub fn update_time_entry(
+    state: State<'_, AppState>,
+    input: TimeEntryInput,
+) -> Result<TimeEntry, String> {
+    let id = input
+        .id
+        .ok_or_else(|| "ID des Zeiteintrags fehlt.".to_string())?;
+    let mut conn = lock_conn(&state)?;
+    if !time_entry_exists(&conn, id)? {
+        return Err(format!("Kein Zeiteintrag mit der ID {id} gefunden."));
+    }
+    let v = validate_time_entry_input(&conn, &input)?;
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE time_entries SET date = ?1, start_time = ?2, end_time = ?3,
+                                 duration_minutes = ?4, category = ?5, class_id = ?6,
+                                 subject_id = ?7, exam_id = ?8, note = ?9
+         WHERE id = ?10",
+        params![
+            v.date,
+            v.start_time,
+            v.end_time,
+            v.duration_minutes,
+            v.category,
+            v.class_id,
+            v.subject_id,
+            v.exam_id,
+            v.note,
+            id
+        ],
+    )
+    .map_err(db_err(DbContext::TimeEntry))?;
+    tx.commit().map_err(to_err)?;
+    Ok(time_entry_dto(id, v))
+}
+
+/// Löscht einen Zeiteintrag. Fehler, wenn die ID nicht existiert.
+#[tauri::command]
+pub fn delete_time_entry(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let conn = lock_conn(&state)?;
+    if !time_entry_exists(&conn, id)? {
+        return Err(format!("Kein Zeiteintrag mit der ID {id} gefunden."));
+    }
+    conn.execute("DELETE FROM time_entries WHERE id = ?1", params![id])
+        .map_err(db_err(DbContext::TimeEntry))?;
+    Ok(())
+}
+
+/// Listet Zeiteinträge, optional gefiltert (alle Filter kombinatorisch per UND).
+/// `date_from`/`date_to` inklusive (ISO JJJJ-MM-TT, lexikographischer Vergleich);
+/// Sortierung: Datum aufsteigend, dann ID aufsteigend.
+#[tauri::command]
+pub fn list_time_entries(
+    state: State<'_, AppState>,
+    filter: TimeEntryFilter,
+) -> Result<Vec<TimeEntry>, String> {
+    let conn = lock_conn(&state)?;
+    let date_from = filter
+        .date_from
+        .as_deref()
+        .map(|d| valid_date(d, "Datum von"))
+        .transpose()?;
+    let date_to = filter
+        .date_to
+        .as_deref()
+        .map(|d| valid_date(d, "Datum bis"))
+        .transpose()?;
+    let category = filter
+        .category
+        .as_deref()
+        .map(|c| required_text(c, 20, "Kategorie"))
+        .transpose()?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {TIME_ENTRY_COLUMNS} FROM time_entries
+             WHERE (?1 IS NULL OR date >= ?1)
+               AND (?2 IS NULL OR date <= ?2)
+               AND (?3 IS NULL OR category = ?3)
+               AND (?4 IS NULL OR class_id = ?4)
+               AND (?5 IS NULL OR subject_id = ?5)
+               AND (?6 IS NULL OR exam_id = ?6)
+             ORDER BY date, id"
+        ))
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(
+            params![
+                date_from,
+                date_to,
+                category,
+                filter.class_id,
+                filter.subject_id,
+                filter.exam_id
+            ],
+            map_time_entry,
+        )
+        .map_err(to_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(to_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8922,7 +9292,7 @@ mod tests {
             db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
         assert_eq!(stats.db_path, "/nonexistent/classmate.db");
         assert_eq!(stats.db_size_bytes, 0);
-        assert_eq!(stats.user_version, 17);
+        assert_eq!(stats.user_version, 18);
         let counts: std::collections::HashMap<&str, i64> = stats
             .tables
             .iter()
@@ -8940,7 +9310,7 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(stats.migrations.len(), 17);
+        assert_eq!(stats.migrations.len(), 18);
         assert!(stats.migrations.iter().all(|m| m.applied));
         assert_eq!(stats.migrations[0].name, "0001_baseline");
         assert_eq!(stats.migrations[6].version, 7);
@@ -8962,7 +9332,7 @@ mod tests {
 
     #[test]
     fn db_stats_marks_unapplied_migrations_and_reads_file_size() {
-        // DB nur bis Version 2 migriert -> Migrationen 3..=14 als nicht angewendet.
+        // DB nur bis Version 2 migriert -> Migrationen 3..=18 als nicht angewendet.
         let mut conn = Connection::open_in_memory().unwrap();
         rusqlite_migration::Migrations::from_slice(&crate::migrations::MIGRATIONS[..2])
             .to_latest(&mut conn)
@@ -8985,7 +9355,7 @@ mod tests {
             .map(|m| m.version)
             .collect();
         assert_eq!(applied, vec![1, 2]);
-        assert_eq!(stats.migrations.len(), 17);
+        assert_eq!(stats.migrations.len(), 18);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -1439,3 +1439,85 @@ export function getSettings(keys: string[]): Promise<[string, string | null][]> 
 export function setSetting(key: string, value: string): Promise<void> {
   return call<void>("set_setting", { key, value });
 }
+
+// ---------- Zeiterfassung (time_entries, Migration 0018) ----------
+
+/** Erlaubte Kategorien eines Zeiteintrags (CHECK-Constraint in Migration 0018). */
+export type TimeEntryCategory =
+  | "unterricht"
+  | "vorbereitung"
+  | "nachbereitung"
+  | "korrektur"
+  | "konferenz"
+  | "sonstiges";
+
+/**
+ * Ein Zeiteintrag. `start_time`/`end_time` sind null, wenn der Eintrag keine Uhrzeit hat;
+ * `class_id`/`subject_id`/`exam_id` sind optionale Referenzen (null = nicht zugeordnet).
+ */
+export interface TimeEntry {
+  id: number;
+  date: string;
+  start_time: string | null;
+  end_time: string | null;
+  duration_minutes: number;
+  category: TimeEntryCategory;
+  class_id: number | null;
+  subject_id: number | null;
+  exam_id: number | null;
+  note: string | null;
+}
+
+/**
+ * Eingabe für createTimeEntry / updateTimeEntry (Command-Argumente camelCase).
+ * `id` ist nur bei updateTimeEntry relevant (dort Pflicht).
+ * Validierung im Backend: Datum JJJJ-MM-TT; Start-/Endzeit beide oder keins (HH:MM,
+ * Mitternachtüberschreitung +24h erlaubt, Fensterdauer muss zu durationMinutes passen);
+ * durationMinutes 1..=1440; category aus TimeEntryCategory; classId/subjectId/examId
+ * müssen existieren, falls gesetzt.
+ */
+export interface TimeEntryInput {
+  id?: number | null;
+  date: string;
+  startTime?: string | null;
+  endTime?: string | null;
+  durationMinutes: number;
+  category: TimeEntryCategory;
+  classId?: number | null;
+  subjectId?: number | null;
+  examId?: number | null;
+  note?: string | null;
+}
+
+/**
+ * Filter für listTimeEntries — alle Felder optional, kombinatorisch per UND verknüpft.
+ * `dateFrom`/`dateTo` sind inklusive Grenzen (ISO JJJJ-MM-TT).
+ */
+export interface TimeEntryFilter {
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  category?: TimeEntryCategory | null;
+  classId?: number | null;
+  subjectId?: number | null;
+  examId?: number | null;
+}
+
+/** Legt einen Zeiteintrag an (Einträge ohne Uhrzeit sind zulässig). */
+export function createTimeEntry(input: TimeEntryInput): Promise<TimeEntry> {
+  return call<TimeEntry>("create_time_entry", { input });
+}
+
+/** Aktualisiert einen Zeiteintrag (`input.id` Pflicht). Fehler, wenn die ID nicht existiert. */
+export function updateTimeEntry(input: TimeEntryInput): Promise<TimeEntry> {
+  return call<TimeEntry>("update_time_entry", { input });
+}
+
+/** Löscht einen Zeiteintrag. Fehler, wenn die ID nicht existiert. */
+export function deleteTimeEntry(id: number): Promise<void> {
+  return call<void>("delete_time_entry", { id });
+}
+
+/** Listet Zeiteinträge, optional gefiltert; Sortierung: Datum aufsteigend, dann ID. */
+export function listTimeEntries(filter?: TimeEntryFilter | null): Promise<TimeEntry[]> {
+  return call<TimeEntry[]>("list_time_entries", { filter: filter ?? {} });
+}
