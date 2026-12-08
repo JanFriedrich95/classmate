@@ -278,9 +278,11 @@
     const d = drag;
     removeDragListeners();
     if (!d) return;
+    // Ziel aus der Release-Position berechnen, BEVOR drag zurückgesetzt wird —
+    // das letzte pointermove vor dem pointerup fehlt u. U. (Event-Coalescing).
+    const target = d.active ? (computeDragTarget(event.clientX, event.clientY) ?? d.target) : null;
     drag = null;
     if (!d.active) return; // Geste war ein Klick, kein Drag
-    const target = computeDragTarget(event.clientX, event.clientY) ?? d.target;
     if (!target) return; // außerhalb des Rasters abgelegt -> Abbruch, Block bleibt stehen
     if (target.occupied) {
       showToast("Hier liegt bereits ein Eintrag");
