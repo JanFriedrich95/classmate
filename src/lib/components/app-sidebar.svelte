@@ -5,6 +5,7 @@
   import LayoutDashboardIcon from "@lucide/svelte/icons/layout-dashboard";
   import UsersIcon from "@lucide/svelte/icons/users";
   import ClipboardListIcon from "@lucide/svelte/icons/clipboard-list";
+  import ClockIcon from "@lucide/svelte/icons/clock";
   import SettingsIcon from "@lucide/svelte/icons/settings";
   import PinIcon from "@lucide/svelte/icons/pin";
   import PinOffIcon from "@lucide/svelte/icons/pin-off";
@@ -45,6 +46,7 @@
   };
 
   const dashboardItem: NavItem = { href: "/dashboard", label: "Dashboard", icon: LayoutDashboardIcon };
+  const timeItem: NavItem = { href: "/time", label: "Zeiterfassung", icon: ClockIcon };
 
   const sidebar = Sidebar.useSidebar();
 
@@ -293,6 +295,7 @@
       <Sidebar.GroupContent>
         <Sidebar.Menu class="gap-1.5">
           {@render navItem(dashboardItem)}
+          {@render navItem(timeItem)}
 
           <!-- Klassen: aufklappbarer Parent. Klick auf Label/Icon klappt das Untermenü
                auf/zu (aria-expanded); die Übersicht /classes ist als eigener Eintrag

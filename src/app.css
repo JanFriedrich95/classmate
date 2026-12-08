@@ -339,3 +339,74 @@
 		font-size: 14px;
 	}
 }
+
+/*
+ * Farbskala der Zeiterfassungs-Kategorien (/time): sechs Farbtöne, separate Skala
+ * für Light- und Dark-Mode. Angewendet über data-cat auf Blöcken, Badges und Chips
+ * (.time-cat). Klare 1px-Borders statt Schatten (Jira/Confluence-Stil).
+ */
+.time-cat {
+	border: 1px solid var(--time-cat-border);
+	background-color: var(--time-cat-bg);
+	color: var(--time-cat-text);
+}
+.time-cat[data-cat="unterricht"] {
+	--time-cat-bg: var(--color-blue-100);
+	--time-cat-border: var(--color-blue-400);
+	--time-cat-text: var(--color-blue-950);
+}
+.time-cat[data-cat="vorbereitung"] {
+	--time-cat-bg: var(--color-violet-100);
+	--time-cat-border: var(--color-violet-400);
+	--time-cat-text: var(--color-violet-950);
+}
+.time-cat[data-cat="nachbereitung"] {
+	--time-cat-bg: var(--color-emerald-100);
+	--time-cat-border: var(--color-emerald-400);
+	--time-cat-text: var(--color-emerald-950);
+}
+.time-cat[data-cat="korrektur"] {
+	--time-cat-bg: var(--color-amber-100);
+	--time-cat-border: var(--color-amber-400);
+	--time-cat-text: var(--color-amber-950);
+}
+.time-cat[data-cat="konferenz"] {
+	--time-cat-bg: var(--color-rose-100);
+	--time-cat-border: var(--color-rose-400);
+	--time-cat-text: var(--color-rose-950);
+}
+.time-cat[data-cat="sonstiges"] {
+	--time-cat-bg: var(--color-cyan-100);
+	--time-cat-border: var(--color-cyan-400);
+	--time-cat-text: var(--color-cyan-950);
+}
+.dark .time-cat[data-cat="unterricht"] {
+	--time-cat-bg: var(--color-blue-950);
+	--time-cat-border: var(--color-blue-700);
+	--time-cat-text: var(--color-blue-200);
+}
+.dark .time-cat[data-cat="vorbereitung"] {
+	--time-cat-bg: var(--color-violet-950);
+	--time-cat-border: var(--color-violet-700);
+	--time-cat-text: var(--color-violet-200);
+}
+.dark .time-cat[data-cat="nachbereitung"] {
+	--time-cat-bg: var(--color-emerald-950);
+	--time-cat-border: var(--color-emerald-700);
+	--time-cat-text: var(--color-emerald-200);
+}
+.dark .time-cat[data-cat="korrektur"] {
+	--time-cat-bg: var(--color-amber-950);
+	--time-cat-border: var(--color-amber-700);
+	--time-cat-text: var(--color-amber-200);
+}
+.dark .time-cat[data-cat="konferenz"] {
+	--time-cat-bg: var(--color-rose-950);
+	--time-cat-border: var(--color-rose-700);
+	--time-cat-text: var(--color-rose-200);
+}
+.dark .time-cat[data-cat="sonstiges"] {
+	--time-cat-bg: var(--color-cyan-950);
+	--time-cat-border: var(--color-cyan-700);
+	--time-cat-text: var(--color-cyan-200);
+}
