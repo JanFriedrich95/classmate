@@ -10,6 +10,8 @@ export interface ChartThemeColors {
   tick: string;
   /** Gitterlinien. */
   grid: string;
+  /** Akzentfarbe (--primary) für einfarbige Balken. */
+  accent: string;
   /** Tooltip-Hintergrund/-Text/-Rand. */
   tooltipBg: string;
   tooltipText: string;
@@ -43,6 +45,7 @@ export function readChartTheme(): ChartThemeColors {
   return {
     tick: cssVar("--muted-foreground", "#71717a"),
     grid: cssVar("--border", "#e4e4e7"),
+    accent: cssVar("--primary", "#4f46e5"),
     tooltipBg: cssVar("--popover", "#ffffff"),
     tooltipText: cssVar("--popover-foreground", "#18181b"),
     tooltipBorder: cssVar("--border", "#e4e4e7"),

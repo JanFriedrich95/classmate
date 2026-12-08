@@ -7,6 +7,7 @@
     categoryDistribution,
     monthlySeries,
     rollingMonthKeys,
+    sumByDimension,
     weeklySeries,
     yearMonthKeys,
     yearsOf,
@@ -209,6 +210,62 @@
       },
     };
   });
+
+  // --- Balken je Fach / je Klasse (Kategorie-Filter wirkt über `entries`) ---
+  function dimensionConfig(
+    rows: { id: number | null; minutes: number }[],
+    labelOf: (id: number | null) => string,
+  ): ChartConfiguration {
+    return {
+      type: "bar",
+      data: {
+        labels: rows.map((r) => labelOf(r.id)),
+        datasets: [
+          {
+            label: "Minuten gesamt",
+            data: rows.map((r) => r.minutes),
+            backgroundColor: theme.accent,
+            borderWidth: 0,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: theme.tooltipBg,
+            titleColor: theme.tooltipText,
+            bodyColor: theme.tooltipText,
+            borderColor: theme.tooltipBorder,
+            borderWidth: 1,
+            callbacks: {
+              label: (ctx) => ` ${formatDuration(Number(ctx.parsed.y))}`,
+            },
+          },
+        },
+        scales: {
+          x: { ticks: { color: theme.tick, maxRotation: 45 }, grid: { display: false } },
+          y: {
+            beginAtZero: true,
+            title: { display: true, text: "Minuten", color: theme.tick },
+            ticks: { color: theme.tick },
+            grid: { color: theme.grid },
+          },
+        },
+      },
+    };
+  }
+
+  const bySubject = $derived(sumByDimension(entries, "subject_id"));
+  const byClass = $derived(sumByDimension(entries, "class_id"));
+  const subjectName = $derived((id: number | null) =>
+    id === null ? "— (ohne Fach)" : (subjects.find((s) => s.id === id)?.name ?? "—"));
+  const classLabel = $derived((id: number | null) =>
+    id === null ? "— (ohne Klasse)" : (classes.find((c) => c.id === id)?.name ?? "—"));
+  const subjectConfig = $derived(dimensionConfig(bySubject, subjectName));
+  const classConfig = $derived(dimensionConfig(byClass, classLabel));
 </script>
 
 <div class="space-y-3">
@@ -269,6 +326,40 @@
       {:else}
         <div class="relative h-64">
           <TimeChart config={weeklyConfig} class="absolute inset-0" />
+        </div>
+      {/if}
+    </section>
+  </div>
+
+  <div class="grid gap-3 lg:grid-cols-2">
+    <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Summe Minuten je Fach">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 class="text-sm font-semibold">Summe je Fach</h2>
+        {#if filter.category}
+          <span class="text-xs text-muted-foreground">Kategorie: {TIME_CATEGORY_LABELS[filter.category]}</span>
+        {/if}
+      </div>
+      {#if bySubject.length === 0}
+        <p class="text-sm text-muted-foreground">Keine Einträge vorhanden.</p>
+      {:else}
+        <div class="relative h-64">
+          <TimeChart config={subjectConfig} class="absolute inset-0" />
+        </div>
+      {/if}
+    </section>
+
+    <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Summe Minuten je Klasse">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 class="text-sm font-semibold">Summe je Klasse</h2>
+        {#if filter.category}
+          <span class="text-xs text-muted-foreground">Kategorie: {TIME_CATEGORY_LABELS[filter.category]}</span>
+        {/if}
+      </div>
+      {#if byClass.length === 0}
+        <p class="text-sm text-muted-foreground">Keine Einträge vorhanden.</p>
+      {:else}
+        <div class="relative h-64">
+          <TimeChart config={classConfig} class="absolute inset-0" />
         </div>
       {/if}
     </section>
