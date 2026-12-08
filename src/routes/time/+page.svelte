@@ -29,6 +29,7 @@
   import TimeWeekView from "$lib/components/time/time-week-view.svelte";
   import TimeMonthView from "$lib/components/time/time-month-view.svelte";
   import TimeListView from "$lib/components/time/time-list-view.svelte";
+  import TimeEntryDialog, { type TimeEntryPreset } from "$lib/components/time/time-entry-dialog.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
@@ -149,30 +150,49 @@
     })();
   });
 
-  // Bei Änderungen des effektiven Filters (Woche + Filterleiste) neu laden.
+  /** Lädt die Einträge mit dem aktuellen Filter neu (Backend-Filter). */
+  async function reload() {
+    try {
+      entries = await listTimeEntries(currentFilter());
+      error = null;
+    } catch (e) {
+      error = errorMessage(e);
+    }
+  }
+
+  // Bei Änderungen des effektiven Filters (Zeitraum + Filterleiste) neu laden.
   $effect(() => {
-    const filter = currentFilter();
-    void (async () => {
-      try {
-        entries = await listTimeEntries(filter);
-        error = null;
-      } catch (e) {
-        error = errorMessage(e);
-      }
-    })();
+    void reload();
   });
 
-  // Klick-Handler (Dialoge folgen in Stufe C).
-  function handleEntryClick(_entry: TimeEntry) {
-    // Stufe C: Edit-Dialog öffnen.
+  // --- Dialog-Zustand (Anlegen/Bearbeiten) ---
+  let dialogOpen = $state(false);
+  let dialogMode = $state<"create" | "edit">("create");
+  let editingEntry = $state<TimeEntry | null>(null);
+  let createPreset = $state<TimeEntryPreset | null>(null);
+
+  /** Klick auf Block/Badge/Listenzeile: Edit-Dialog. */
+  function handleEntryClick(entry: TimeEntry) {
+    editingEntry = entry;
+    createPreset = null;
+    dialogMode = "edit";
+    dialogOpen = true;
   }
 
-  function handleSlotClick(_date: string, _start: string, _end: string) {
-    // Stufe C: Anlege-Dialog mit vorbefülltem Datum und Zeitfenster öffnen.
+  /** Klick auf freie Fläche im Wochen-Grid: Anlege-Dialog mit Datum + Zeitfenster (15-Min-Raster). */
+  function handleSlotClick(date: string, start: string, end: string) {
+    editingEntry = null;
+    createPreset = { date, startTime: start, endTime: end, durationMinutes: 60 };
+    dialogMode = "create";
+    dialogOpen = true;
   }
 
-  function handleDayClick(_date: string) {
-    // Stufe C: Anlege-Dialog mit vorbefülltem Datum öffnen.
+  /** Klick auf Tageszelle in der Monatsansicht: Anlege-Dialog mit Datum (ohne Uhrzeit). */
+  function handleDayClick(date: string) {
+    editingEntry = null;
+    createPreset = { date, durationMinutes: 60 };
+    dialogMode = "create";
+    dialogOpen = true;
   }
 </script>
 
@@ -334,3 +354,14 @@
     />
   {/if}
 </section>
+
+<TimeEntryDialog
+  bind:open={dialogOpen}
+  mode={dialogMode}
+  entry={editingEntry}
+  preset={createPreset}
+  {classes}
+  {subjects}
+  {exams}
+  onChanged={() => void reload()}
+/>
