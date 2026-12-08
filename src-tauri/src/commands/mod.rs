@@ -6179,6 +6179,14 @@ fn db_stats_impl(conn: &Connection, db_path: &std::path::Path) -> Result<DbStats
     })
 }
 
+/// Startet die App neu — nach einem In-App-Update (tauri-plugin-updater) auf Linux/macOS
+/// erst der Neustart aktiviert die neue Version. `AppHandle::restart` beendet den Prozess
+/// und startet die (ggf. soeben aktualisierte) Binary erneut.
+#[tauri::command]
+pub fn restart_app(app: tauri::AppHandle) {
+    app.restart();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

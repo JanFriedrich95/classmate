@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import type { TermFilter } from "./terms.js";
 import type { NameDisplayMode } from "./utils/student-name.js";
 
@@ -1365,6 +1366,63 @@ export function deleteEntity(kind: DeletionKind, id: number): Promise<DeletionPr
  */
 export function appVersion(): Promise<string> {
   return call<string>("plugin:app|version");
+}
+
+// ---------- In-App-Update (tauri-plugin-updater) ----------
+
+// `check`/`Update` kommen vom Plugin (kein eigener Command) — die Wrapper normalisieren
+// Fehler nur wie `call<T>`: Klartext-Meldung via errorMessage. Es gibt bewusst KEINEN
+// automatischen Check beim Start; einziger Auslöser ist der Button auf /config/ueber.
+
+export type { Update } from "@tauri-apps/plugin-updater";
+
+/**
+ * Prüft den in tauri.conf.json konfigurierten Update-Endpunkt. Ergebnis `null`, wenn die
+ * laufende Version aktuell ist, sonst das `Update`-Objekt (version, currentVersion, date, body).
+ */
+export async function updateCheck(): Promise<Update | null> {
+  try {
+    return await check();
+  } catch (error) {
+    throw new Error(errorMessage(error));
+  }
+}
+
+/** Kumulierter Download-Fortschritt: heruntergeladene Bytes und Gesamtgröße (falls bekannt). */
+export interface UpdateProgress {
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
+
+/**
+ * Lädt das Update herunter und installiert es (downloadAndInstall). `onProgress` erhält
+ * kumulierte Bytes + Gesamtgröße (Prozent nur, wenn der Server contentLength liefert).
+ * Auf Linux/macOS ist danach ein Neustart nötig — siehe restartApp().
+ */
+export async function updateInstall(
+  update: Update,
+  onProgress?: (progress: UpdateProgress) => void,
+): Promise<void> {
+  try {
+    let downloadedBytes = 0;
+    let totalBytes: number | null = null;
+    await update.downloadAndInstall((event) => {
+      if (!onProgress) return;
+      if (event.event === "Started") {
+        totalBytes = event.data.contentLength ?? null;
+      } else if (event.event === "Progress") {
+        downloadedBytes += event.data.chunkLength;
+        onProgress({ downloadedBytes, totalBytes });
+      }
+    });
+  } catch (error) {
+    throw new Error(errorMessage(error));
+  }
+}
+
+/** Startet die App neu, damit ein installiertes Update aktiv wird (AppHandle::restart im Backend). */
+export function restartApp(): Promise<void> {
+  return call<void>("restart_app");
 }
 
 // ---------- Generische App-Settings (app_settings-Key-Value-Tabelle, Migration 0005) ----------

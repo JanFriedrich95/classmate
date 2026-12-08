@@ -31,7 +31,7 @@ use commands::{
     set_task_points, student_score_overview, update_class, update_class_color, update_exam,
     update_exam_kind, update_exam_task,
     update_grading_scheme, update_individual_grade, update_student, update_student_comment,
-    update_subject, update_grade, weight_percent,
+    update_subject, update_grade, restart_app, weight_percent,
 };
 use settings::{get_settings, set_setting};
 use state::AppState;
@@ -46,6 +46,10 @@ pub fn run() {
         // Datei-Dialoge (Backup speichern/öffnen, CSV-Zielverzeichnis) — Permissions
         // über "dialog:default" in capabilities/default.json (enthält allow-open/allow-save).
         .plugin(tauri_plugin_dialog::init())
+        // In-App-Updater (manueller Check nur über Button auf /config/ueber, kein
+        // automatischer Check beim Start). Permissions über "updater:default" in
+        // capabilities/default.json; Endpoint/pubkey in tauri.conf.json (plugins.updater).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             list_classes,
             add_class,
@@ -123,6 +127,7 @@ pub fn run() {
             delete_assessment_view,
             get_settings,
             set_setting,
+            restart_app,
         ])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
