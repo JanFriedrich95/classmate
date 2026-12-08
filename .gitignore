@@ -21,3 +21,4 @@ vite.config.ts.timestamp-*
 *.tar
 *.zip
 *.gz
+rewrite-mailmap
