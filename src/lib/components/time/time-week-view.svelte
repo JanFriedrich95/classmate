@@ -80,6 +80,13 @@
   /** Anlege-Hint auf freien Flächen: horizontale Linie an der gerundeten 15-Min-Position. */
   let hint = $state<{ date: string; minutes: number } | null>(null);
 
+  /** Live-Vorschau (Ghost) des Drag-Ziels: Tag + Geometrie + Belegt-Status. */
+  const preview = $derived(
+    drag?.active && drag.target
+      ? { day: drag.target.date, geo: blockGeometry(drag.target.start, drag.target.end), occupied: drag.target.occupied }
+      : null,
+  );
+
   /** Referenzen auf die Tagesspalten (Index = Index in visibleDays) für container-relative Koordinaten. */
   let dayColumns: HTMLElement[] = [];
   /** Das gesamte Wochen-Grid (innere Grid-Zeile) — Abgrenzung für „Drop außerhalb des Rasters“. */
@@ -405,7 +412,7 @@
               data-time-block
               role="group"
               aria-label={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)}`}
-              style:top="{geo.top}%; height: {geo.height}%; left: {insetPx}px; right: {insetPx}px; z-index: {10 + depth}"
+              style="top: {geo.top}%; height: {geo.height}%; left: {insetPx}px; right: {insetPx}px; z-index: {10 + depth}"
               onpointerdown={(event) => handleBlockPointerDown(event, entry)}
             >
               <!-- Ziehpunkte zum Vergrößern/Verkleinern (oben/unten, 15-Min-Schritte) -->
@@ -435,14 +442,13 @@
             </div>
           {/each}
         {/if}
-        {#if drag?.active && drag.target && drag.target.date === day}
-          {@const targetGeo = blockGeometry(drag.target.start, drag.target.end)}
+        {#if preview && preview.day === day}
           <div
             class={cn(
               "pointer-events-none absolute right-0.5 left-0.5 z-20 rounded border-2 border-dashed",
-              drag.target.occupied ? "border-destructive bg-destructive/10" : "border-primary bg-primary/10",
+              preview.occupied ? "border-destructive bg-destructive/10" : "border-primary bg-primary/10",
             )}
-            style:top="{targetGeo.top}%; height: {targetGeo.height}%"
+            style="top: {preview.geo.top}%; height: {preview.geo.height}%"
             aria-hidden="true"
           ></div>
         {/if}
@@ -450,7 +456,7 @@
           {@const hintTop = ((hint.minutes - DAY_START_HOUR * 60) / DAY_SPAN_MINUTES) * 100}
           <div
             class="pointer-events-none absolute right-0 left-0 z-30 border-t-2 border-primary"
-            style:top="{hintTop}%"
+            style="top: {hintTop}%"
             aria-hidden="true"
           >
             <span class="absolute -top-[11px] left-0.5 inline-flex items-center gap-0.5 rounded-sm bg-primary px-1 py-px text-[10px] font-medium text-primary-foreground tabular-nums">
