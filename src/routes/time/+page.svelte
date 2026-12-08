@@ -5,6 +5,7 @@
     listExams,
     listSubjects,
     listTimeEntries,
+    updateTimeEntry,
     type Class,
     type Exam,
     type Subject,
@@ -12,6 +13,8 @@
     type TimeEntryCategory,
     type TimeEntryFilter,
   } from "$lib/ipc";
+  import { showToast } from "$lib/toast.svelte.js";
+  import ToastHost from "$lib/components/toast-host.svelte";
   import { formatDateDe } from "$lib/date-format.js";
   import {
     addDaysIso,
@@ -189,6 +192,36 @@
     dialogOpen = true;
   }
 
+  /**
+   * Drag-Ende in der Wochenansicht: persistiert die neue Position über updateTimeEntry.
+   * Kein optimistisches Update — bei Fehler wird der Block nicht verschoben (Rückrollen
+   * an die Ursprungsposition), die Backend-Fehlermeldung geht als Toast raus.
+   */
+  async function handleEntryMove(
+    entry: TimeEntry,
+    target: { date: string; start: string; end: string },
+  ): Promise<boolean> {
+    try {
+      const updated = await updateTimeEntry({
+        id: entry.id,
+        date: target.date,
+        startTime: target.start,
+        endTime: target.end,
+        durationMinutes: entry.duration_minutes,
+        category: entry.category,
+        classId: entry.class_id,
+        subjectId: entry.subject_id,
+        examId: entry.exam_id,
+        note: entry.note,
+      });
+      entries = entries.map((e) => (e.id === updated.id ? updated : e));
+      return true;
+    } catch (e) {
+      showToast(errorMessage(e));
+      return false;
+    }
+  }
+
   /** Klick auf Tageszelle in der Monatsansicht: Anlege-Dialog mit Datum (ohne Uhrzeit). */
   function handleDayClick(date: string) {
     editingEntry = null;
@@ -348,7 +381,7 @@
   </div>
 
   {#if view === "week"}
-    <TimeWeekView {days} {entries} onEntryClick={handleEntryClick} onSlotClick={handleSlotClick} />
+    <TimeWeekView {days} {entries} onEntryClick={handleEntryClick} onSlotClick={handleSlotClick} onEntryMove={handleEntryMove} />
   {:else if view === "month"}
     <TimeMonthView {month} {entries} onDayClick={handleDayClick} />
   {:else if view === "stats"}
@@ -374,3 +407,5 @@
   {exams}
   onChanged={() => void reload()}
 />
+
+<ToastHost />

@@ -196,6 +196,49 @@ export function blockGeometry(start: string, end: string): { top: number; height
   return { top: top * 100, height: height * 100 };
 }
 
+// ---------- Drag-Geometrie (Wochenansicht) ----------
+
+/** Klemmt `value` auf [min, max]. */
+export function clampMinutes(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+/**
+ * Ziel-Start (Minuten seit Mitternacht) für ein Verschieben (Move): rohe Position
+ * wird auf die Skala [DAY_START, DAY_END - dauer] geklemmt, dann auf das
+ * 15-Minuten-Raster gerundet und erneut geklemmt (Snap darf nie über den Rand
+ * hinausschieben). Dauer bleibt unverändert.
+ */
+export function moveTargetStart(rawStartMinutes: number, durationMinutes: number): number {
+  const min = DAY_START_HOUR * 60;
+  const max = DAY_END_HOUR * 60 - durationMinutes;
+  const clamped = clampMinutes(rawStartMinutes, min, max);
+  return clampMinutes(roundToQuarterHour(clamped), min, max);
+}
+
+/**
+ * Ziel-Kante (Minuten seit Mitternacht) für ein Resize: rohe Pointer-Position wird
+ * auf die Skala geklemmt, auf 15 Minuten gerundet und so geklemmt, dass die
+ * Mindestdauer von 15 Minuten und die Gegenkante (`otherEdgeMinutes`) eingehalten
+ * werden. edge "top" bewegt start_time, "bottom" end_time.
+ */
+export function resizeEdgeMinutes(
+  pointerMinutes: number,
+  otherEdgeMinutes: number,
+  edge: "top" | "bottom",
+): number {
+  const snapped = roundToQuarterHour(
+    clampMinutes(pointerMinutes, DAY_START_HOUR * 60, DAY_END_HOUR * 60),
+  );
+  if (edge === "top") return clampMinutes(snapped, DAY_START_HOUR * 60, otherEdgeMinutes - 15);
+  return clampMinutes(snapped, otherEdgeMinutes + 15, DAY_END_HOUR * 60);
+}
+
+/** Echtes Überlappen zweier Halboffen-Intervalle [aStart, aEnd) und [bStart, bEnd). */
+export function windowsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart < bEnd && bStart < aEnd;
+}
+
 /**
  * Rechnet eine Klickposition (Pixel vom oberen Rand der Tagesspalte, bei einer
  * Spaltenhöhe von `columnHeightPx`) in ein auf 15 Minuten gerundetes

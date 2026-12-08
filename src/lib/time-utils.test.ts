@@ -18,8 +18,11 @@ import {
   mondayOfWeek,
   monthGridDays,
   monthOfIso,
+  resizeEdgeMinutes,
   roundToQuarterHour,
   shiftMonth,
+  moveTargetStart,
+  windowsOverlap,
   timeWindowMinutes,
   weekDays,
 } from "./time-utils.ts";
@@ -106,6 +109,34 @@ eq("clickToTimeWindow klemmt oben", winTop.start, "07:00");
 const winBottom = clickToTimeWindow(99999, colH);
 eq("clickToTimeWindow klemmt unten (Start max 18:00)", winBottom.start, "18:00");
 eq("clickToTimeWindow klemmt unten (Ende 19:00)", winBottom.end, "19:00");
+
+// --- Drag-Geometrie ---
+// Move: 08:10 (490 Min) mit Dauer 60 -> Snap 08:15 (495)
+eq("moveTargetStart snap auf 15 Min", moveTargetStart(490, 60), 495);
+// Move: 08:07 (487) -> Snap 08:00 (480)
+eq("moveTargetStart snap ab", moveTargetStart(487, 60), 480);
+// Move: clamp oben an 07:00 (420)
+eq("moveTargetStart klemmt oben", moveTargetStart(100, 60), 420);
+// Move: Dauer 60 -> spätester Start 18:00 (1080); 19:30 (1170) klemmt auf 1080
+eq("moveTargetStart klemmt unten", moveTargetStart(1170, 60), 1080);
+// Move: Snap darf nicht über den unteren Rand hinaus (Dauer 90 -> max 17:30 = 1050)
+eq("moveTargetStart snap bleibt im Rahmen", moveTargetStart(1055, 90), 1050);
+// Resize oben: Pointer 09:50 (590) gegen fixiertes Ende 11:00 (660) -> 09:45 (585)
+eq("resizeEdgeMinutes top snap", resizeEdgeMinutes(590, 660, "top"), 585);
+// Resize oben: Mindestdauer 15 Min -> nie über 10:45 (645) hinaus (Pointer 10:59 -> Snap 11:00 -> geklemmt)
+eq("resizeEdgeMinutes top min 15 Min", resizeEdgeMinutes(659, 660, "top"), 645);
+// Resize unten: Pointer 12:10 (730) ab Start 10:00 (600) -> 12:15 (735)
+eq("resizeEdgeMinutes bottom snap", resizeEdgeMinutes(730, 600, "bottom"), 735);
+// Resize unten: Mindestdauer 15 Min -> nie unter 10:15 (615)
+eq("resizeEdgeMinutes bottom min 15 Min", resizeEdgeMinutes(100, 600, "bottom"), 615);
+// Resize unten: klemmt an 19:00 (1140)
+eq("resizeEdgeMinutes bottom klemmt unten", resizeEdgeMinutes(1300, 600, "bottom"), 1140);
+// Resize oben: klemmt an 07:00 (420)
+eq("resizeEdgeMinutes top klemmt oben", resizeEdgeMinutes(100, 600, "top"), 420);
+// Überlappung: [8,9) vs [8:30,10) -> true; [8,9) vs [9,10) -> false (berühren ok)
+eq("windowsOverlap true", windowsOverlap(480, 540, 510, 600), true);
+eq("windowsOverlap false (Berührung)", windowsOverlap(480, 540, 540, 600), false);
+eq("windowsOverlap false (davor)", windowsOverlap(480, 540, 420, 480), false);
 
 if (failures > 0) {
   throw new Error(`time-utils: ${failures} Check(s) fehlgeschlagen`);

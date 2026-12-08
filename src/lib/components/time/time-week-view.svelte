@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { TimeEntry } from "$lib/ipc";
+  import { showToast } from "$lib/toast.svelte.js";
   import {
     blockGeometry,
     clickToTimeWindow,
@@ -7,12 +8,26 @@
     DAY_SPAN_MINUTES,
     DAY_START_HOUR,
     formatDuration,
+    hhmmToMinutes,
+    minutesToHhmm,
+    moveTargetStart,
     TIME_CATEGORY_LABELS,
+    timeWindowMinutes,
     todayIso,
     WEEKDAY_NAMES_DE,
+    windowsOverlap,
   } from "$lib/time-utils.js";
   import { formatDateShortDe } from "$lib/date-format.js";
   import { cn } from "$lib/utils.js";
+
+  /** Ziel einer Drag-Operation (Move): neuer Tag + neues Zeitfenster. */
+  export type DragTarget = {
+    date: string;
+    start: string;
+    end: string;
+    /** true, wenn das Zielfenster von einem anderen Eintrag belegt ist. */
+    occupied: boolean;
+  };
 
   type Props = {
     /** Die 7 ISO-Tage der Woche (Mo–So). Sa/So-Spalten werden nur gerendert, wenn Einträge vorliegen. */
@@ -22,13 +37,42 @@
     onEntryClick: (entry: TimeEntry) => void;
     /** Klick auf freie Fläche einer Tagesspalte (Anlege-Dialog mit vorbefülltem Fenster). */
     onSlotClick: (date: string, start: string, end: string) => void;
+    /**
+     * Drag-Ende (Move): persistiert die neue Position über updateTimeEntry.
+     * Liefert true bei Erfolg (Block übernimmt die neue Position), false bei Fehler
+     * (Rückrollen an die Ursprungsposition; Fehlermeldung als Toast im Aufrufer).
+     */
+    onEntryMove: (entry: TimeEntry, target: DragTarget) => Promise<boolean>;
   };
 
-  let { days, entries, onEntryClick, onSlotClick }: Props = $props();
+  let { days, entries, onEntryClick, onSlotClick, onEntryMove }: Props = $props();
 
   /** Höhe einer Stunde in px (als CSS-Variable für Grid und Geometrie). */
   const HOUR_H = 56;
   const columnHeightPx = DAY_SPAN_MINUTES / 60 * HOUR_H;
+
+  /** Bewegungsschwelle in px: darunter gilt die Geste als Klick, nicht als Drag. */
+  const DRAG_THRESHOLD_PX = 5;
+
+  type DragState = {
+    entry: TimeEntry;
+    startX: number;
+    startY: number;
+    /** Minuten zwischen Pointer und Block-Start (Move) — Dauer bleibt erhalten. */
+    grabOffset: number;
+    /** erst true, wenn die Schwelle überschritten wurde */
+    active: boolean;
+    target: DragTarget | null;
+  };
+
+  let drag = $state<DragState | null>(null);
+  /** ID des Eintrags, für den gerade ein updateTimeEntry läuft (kein Doppel-Drop). */
+  let busyId = $state<number | null>(null);
+  /** true, wenn die letzte Pointer-Geste ein Drag war — der Folge-Klick darf nichts auslösen. */
+  let suppressNextClick = false;
+
+  /** Referenzen auf die Tagesspalten (Index = Index in visibleDays) für container-relative Koordinaten. */
+  let dayColumns: HTMLElement[] = [];
 
   /** Einträge je Tag, aufgeteilt in Blöcke (mit Uhrzeit) und Badges (ohne Uhrzeit). */
   const byDay = $derived.by(() => {
@@ -65,6 +109,109 @@
     const rect = target.getBoundingClientRect();
     const { start, end } = clickToTimeWindow(event.clientY - rect.top, rect.height || columnHeightPx);
     onSlotClick(date, start, end);
+  }
+
+  // ---------- Drag (Move) ----------
+
+  /** Tagesspalte unter der Pointer-Position (container-relativ via getBoundingClientRect). */
+  function columnAt(clientX: number, clientY: number): { el: HTMLElement; day: string } | null {
+    for (let i = 0; i < dayColumns.length; i++) {
+      const el = dayColumns[i];
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (clientX >= rect.left && clientX < rect.right && clientY >= rect.top && clientY <= rect.bottom) {
+        return { el, day: visibleDays[i] };
+      }
+    }
+    return null;
+  }
+
+  /** Pointer-Position in Minuten seit Mitternacht, relativ zur übergebenen Spalte. */
+  function pointerMinutes(clientY: number, columnEl: HTMLElement): number {
+    const rect = columnEl.getBoundingClientRect();
+    const ratio = rect.height > 0 ? (clientY - rect.top) / rect.height : 0;
+    return DAY_START_HOUR * 60 + ratio * DAY_SPAN_MINUTES;
+  }
+
+  /** Belegt ein anderer Eintrag (nicht `excludeId`) das Fenster [startMin, endMin) am Tag `date`? */
+  function isOccupied(date: string, startMin: number, endMin: number, excludeId: number): boolean {
+    const others = byDay.get(date)?.timed ?? [];
+    return others.some((other) => {
+      if (other.id === excludeId || !other.start_time || !other.end_time) return false;
+      const otherStart = hhmmToMinutes(other.start_time);
+      const otherEnd = otherStart + timeWindowMinutes(other.start_time, other.end_time);
+      return windowsOverlap(startMin, endMin, otherStart, otherEnd);
+    });
+  }
+
+  function handleBlockPointerDown(event: PointerEvent, entry: TimeEntry) {
+    if (event.button !== 0 || busyId !== null || !entry.start_time || !entry.end_time) return;
+    const el = event.currentTarget as HTMLElement;
+    el.setPointerCapture(event.pointerId);
+    const col = columnAt(event.clientX, event.clientY);
+    const grabOffset = col ? pointerMinutes(event.clientY, col.el) - hhmmToMinutes(entry.start_time) : 0;
+    drag = { entry, startX: event.clientX, startY: event.clientY, grabOffset, active: false, target: null };
+  }
+
+  function updateDragTarget(event: PointerEvent) {
+    const d = drag;
+    if (!d) return;
+    const col = columnAt(event.clientX, event.clientY);
+    // Pointer außerhalb des Rasters: kein Ziel -> Drop dort bricht ab (Block springt zurück).
+    if (!col) {
+      d.target = null;
+      return;
+    }
+    const minutes = pointerMinutes(event.clientY, col.el);
+    const duration = d.entry.duration_minutes;
+    // Fenster, die nicht mehr in die Skala passen (Mitternachtsfälle), sind nicht per Drag verschiebbar.
+    if (duration >= DAY_SPAN_MINUTES) {
+      d.target = null;
+      return;
+    }
+    const startMin = moveTargetStart(minutes - d.grabOffset, duration);
+    const endMin = startMin + duration;
+    d.target = {
+      date: col.day,
+      start: minutesToHhmm(startMin),
+      end: minutesToHhmm(endMin),
+      occupied: isOccupied(col.day, startMin, endMin, d.entry.id),
+    };
+  }
+
+  function handleBlockPointerMove(event: PointerEvent) {
+    const d = drag;
+    if (!d) return;
+    if (!d.active) {
+      if (Math.hypot(event.clientX - d.startX, event.clientY - d.startY) < DRAG_THRESHOLD_PX) return;
+      d.active = true;
+    }
+    updateDragTarget(event);
+  }
+
+  async function handleBlockPointerUp(event: PointerEvent) {
+    const d = drag;
+    if (!d) return;
+    drag = null;
+    if (!d.active) return; // Geste war ein Klick, kein Drag
+    suppressNextClick = true;
+    const target = d.target;
+    if (!target) return; // außerhalb des Rasters abgelegt -> Abbruch, Block bleibt stehen
+    if (target.occupied) {
+      showToast("Hier liegt bereits ein Eintrag");
+      return;
+    }
+    busyId = d.entry.id;
+    try {
+      // Kein optimistisches Update: erst bei Erfolg übernimmt der Block die neue Position.
+      await onEntryMove(d.entry, target);
+    } finally {
+      busyId = null;
+    }
+  }
+
+  function handleBlockPointerCancel() {
+    drag = null;
   }
 </script>
 
@@ -113,7 +260,7 @@
     </div>
 
     <!-- Tagesspalten -->
-    {#each visibleDays as day (day)}
+    {#each visibleDays as day, i (day)}
       {@const bucket = byDay.get(day)}
       <div
         class="relative border-r last:border-r-0"
@@ -121,6 +268,7 @@
         role="button"
         tabindex="0"
         aria-label={`Neuen Eintrag am ${day} anlegen`}
+        bind:this={dayColumns[i]}
         onclick={(event) => handleSlotClick(event, day)}
         onkeydown={(event) => {
           if (event.key === "Enter") {
@@ -137,11 +285,23 @@
             {@const geo = blockGeometry(entry.start_time!, entry.end_time!)}
             <button
               type="button"
-              class="time-cat absolute right-0.5 left-0.5 z-10 overflow-hidden rounded px-1 py-0.5 text-left text-[11px] leading-tight hover:brightness-95 focus-visible:ring-2 focus-visible:ring-focus/80"
+              class={cn(
+                "time-cat absolute right-0.5 left-0.5 z-10 overflow-hidden rounded px-1 py-0.5 text-left text-[11px] leading-tight hover:brightness-95 focus-visible:ring-2 focus-visible:ring-focus/80 touch-none",
+                drag?.active && drag.entry.id === entry.id && "opacity-50",
+                busyId === entry.id && "pointer-events-none",
+              )}
               data-cat={entry.category}
               style:top="{geo.top}%; height: {geo.height}%"
+              onpointerdown={(event) => handleBlockPointerDown(event, entry)}
+              onpointermove={handleBlockPointerMove}
+              onpointerup={handleBlockPointerUp}
+              onpointercancel={handleBlockPointerCancel}
               onclick={(event) => {
                 event.stopPropagation();
+                if (suppressNextClick) {
+                  suppressNextClick = false;
+                  return;
+                }
                 onEntryClick(entry);
               }}
               title={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)} (bearbeiten)`}
@@ -155,6 +315,17 @@
               {/if}
             </button>
           {/each}
+        {/if}
+        {#if drag?.active && drag.target && drag.target.date === day}
+          {@const targetGeo = blockGeometry(drag.target.start, drag.target.end)}
+          <div
+            class={cn(
+              "pointer-events-none absolute right-0.5 left-0.5 z-20 rounded border-2 border-dashed",
+              drag.target.occupied ? "border-destructive bg-destructive/10" : "border-primary bg-primary/10",
+            )}
+            style:top="{targetGeo.top}%; height: {targetGeo.height}%"
+            aria-hidden="true"
+          ></div>
         {/if}
       </div>
     {/each}
