@@ -82,6 +82,8 @@
 
   /** Referenzen auf die Tagesspalten (Index = Index in visibleDays) für container-relative Koordinaten. */
   let dayColumns: HTMLElement[] = [];
+  /** Das gesamte Wochen-Grid (innere Grid-Zeile) — Abgrenzung für „Drop außerhalb des Rasters“. */
+  let gridEl: HTMLElement | undefined;
 
   /** Einträge je Tag, aufgeteilt in Blöcke (mit Uhrzeit) und Badges (ohne Uhrzeit). */
   const byDay = $derived.by(() => {
@@ -147,24 +149,26 @@
     onSlotClick(date, start, end);
   }
 
-  // ---------- Drag (Move) ----------
+  // ---------- Drag (Move/Resize) ----------
+  //
+  // Die Move/Up-Events laufen als Listener auf `window` (nicht per setPointerCapture
+  // am Block): So gehen keine Events verloren, egal wohin der Pointer wandert, und
+  // das Ziel wird auch über Kopfzeile/Spaltenrand hinaus sauber geklemmt statt abzubrechen.
 
-  /** Tagesspalte unter der Pointer-Position (container-relativ via getBoundingClientRect). */
-  function columnAt(clientX: number, clientY: number): { el: HTMLElement; day: string } | null {
-    for (let i = 0; i < dayColumns.length; i++) {
-      const el = dayColumns[i];
-      if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      if (clientX >= rect.left && clientX < rect.right && clientY >= rect.top && clientY <= rect.bottom) {
-        return { el, day: visibleDays[i] };
-      }
-    }
-    return null;
+  /** Tagesspalte per X-Position (geclampt auf die sichtbaren Spalten). */
+  function columnIndexAt(clientX: number): number {
+    const first = dayColumns[0];
+    if (!first || dayColumns.length === 0) return 0;
+    const rect = first.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.min(Math.max(Math.floor((clientX - rect.left) / rect.width), 0), dayColumns.length - 1);
   }
 
-  /** Pointer-Position in Minuten seit Mitternacht, relativ zur übergebenen Spalte. */
-  function pointerMinutes(clientY: number, columnEl: HTMLElement): number {
-    const rect = columnEl.getBoundingClientRect();
+  /** Pointer-Y in Minuten seit Mitternacht, relativ zum oberen Rand der Tagesspalten. */
+  function pointerMinutes(clientY: number): number {
+    const first = dayColumns[0];
+    if (!first) return DAY_START_HOUR * 60;
+    const rect = first.getBoundingClientRect();
     const ratio = rect.height > 0 ? (clientY - rect.top) / rect.height : 0;
     return DAY_START_HOUR * 60 + ratio * DAY_SPAN_MINUTES;
   }
@@ -181,14 +185,13 @@
   }
 
   function handleBlockPointerDown(event: PointerEvent, entry: TimeEntry) {
-    if (event.button !== 0 || busyId !== null || !entry.start_time || !entry.end_time) return;
+    if (event.button !== 0 || busyId !== null || drag !== null) return;
+    if (!entry.start_time || !entry.end_time) return;
+    event.preventDefault(); // verhindert Text-Selektion während des Drags
     // Ziehpunkt an der Ober-/Unterkante (data-resize) -> Resize, sonst Move.
     const resizeEdge = (event.target as HTMLElement).dataset?.resize;
     const mode = resizeEdge === "top" || resizeEdge === "bottom" ? "resize" : "move";
-    const el = event.currentTarget as HTMLElement;
-    el.setPointerCapture(event.pointerId);
-    const col = columnAt(event.clientX, event.clientY);
-    const grabOffset = col && mode === "move" ? pointerMinutes(event.clientY, col.el) - hhmmToMinutes(entry.start_time) : 0;
+    const grabOffset = mode === "move" ? pointerMinutes(event.clientY) - hhmmToMinutes(entry.start_time) : 0;
     drag = {
       entry,
       mode,
@@ -199,18 +202,37 @@
       active: false,
       target: null,
     };
+    hint = null;
+    window.addEventListener("pointermove", handleWindowPointerMove);
+    window.addEventListener("pointerup", handleWindowPointerUp);
+    window.addEventListener("pointercancel", handleWindowPointerCancel);
   }
 
-  function updateDragTarget(event: PointerEvent) {
+  function removeDragListeners() {
+    window.removeEventListener("pointermove", handleWindowPointerMove);
+    window.removeEventListener("pointerup", handleWindowPointerUp);
+    window.removeEventListener("pointercancel", handleWindowPointerCancel);
+  }
+
+  /**
+   * Berechnet das Drag-Ziel zur Pointer-Position. Liefert null, wenn der Pointer das
+   * gesamte Grid verlassen hat (Drop dort = Abbruch). Innerhalb des Grids wird die
+   * Spalte per X geklemmt und die Zeit per Y auf 07:00–19:00 geklemmt — der Block
+   * folgt damit frei der Maus, ohne dass ein Drop am Rand abbricht.
+   */
+  function computeDragTarget(clientX: number, clientY: number): DragTarget | null {
     const d = drag;
-    if (!d) return;
-    const col = columnAt(event.clientX, event.clientY);
-    // Pointer außerhalb des Rasters: kein Ziel -> Drop dort bricht ab (Block springt zurück).
-    if (!col) {
-      d.target = null;
-      return;
+    if (!d || !gridEl) return null;
+    const gridRect = gridEl.getBoundingClientRect();
+    if (
+      clientX < gridRect.left ||
+      clientX > gridRect.right ||
+      clientY < gridRect.top ||
+      clientY > gridRect.bottom
+    ) {
+      return null;
     }
-    const minutes = pointerMinutes(event.clientY, col.el);
+    const minutes = pointerMinutes(clientY);
     if (d.mode === "resize") {
       // Resize bleibt im Tag des Eintrags; Fenster bleibt innerhalb 07:00–19:00.
       const start0 = hhmmToMinutes(d.entry.start_time!);
@@ -219,48 +241,46 @@
       const newEdge = resizeEdgeMinutes(minutes, edge === "top" ? end0 : start0, edge);
       const startMin = edge === "top" ? newEdge : start0;
       const endMin = edge === "top" ? end0 : newEdge;
-      d.target = {
+      return {
         date: d.entry.date,
         start: minutesToHhmm(startMin),
         end: minutesToHhmm(endMin),
         durationMinutes: endMin - startMin,
         occupied: false,
       };
-      return;
     }
     const duration = d.entry.duration_minutes;
     // Fenster, die nicht mehr in die Skala passen (Mitternachtsfälle), sind nicht per Drag verschiebbar.
-    if (duration >= DAY_SPAN_MINUTES) {
-      d.target = null;
-      return;
-    }
+    if (duration >= DAY_SPAN_MINUTES) return null;
+    const day = visibleDays[columnIndexAt(clientX)];
     const startMin = moveTargetStart(minutes - d.grabOffset, duration);
     const endMin = startMin + duration;
-    d.target = {
-      date: col.day,
+    return {
+      date: day,
       start: minutesToHhmm(startMin),
       end: minutesToHhmm(endMin),
       durationMinutes: duration,
-      occupied: isOccupied(col.day, startMin, endMin, d.entry.id),
+      occupied: isOccupied(day, startMin, endMin, d.entry.id),
     };
   }
 
-  function handleBlockPointerMove(event: PointerEvent) {
+  function handleWindowPointerMove(event: PointerEvent) {
     const d = drag;
     if (!d) return;
     if (!d.active) {
       if (Math.hypot(event.clientX - d.startX, event.clientY - d.startY) < DRAG_THRESHOLD_PX) return;
       d.active = true;
     }
-    updateDragTarget(event);
+    d.target = computeDragTarget(event.clientX, event.clientY);
   }
 
-  async function handleBlockPointerUp(event: PointerEvent) {
+  async function handleWindowPointerUp(event: PointerEvent) {
     const d = drag;
+    removeDragListeners();
     if (!d) return;
     drag = null;
     if (!d.active) return; // Geste war ein Klick, kein Drag
-    const target = d.target;
+    const target = computeDragTarget(event.clientX, event.clientY) ?? d.target;
     if (!target) return; // außerhalb des Rasters abgelegt -> Abbruch, Block bleibt stehen
     if (target.occupied) {
       showToast("Hier liegt bereits ein Eintrag");
@@ -275,7 +295,8 @@
     }
   }
 
-  function handleBlockPointerCancel() {
+  function handleWindowPointerCancel() {
+    removeDragListeners();
     drag = null;
   }
 
@@ -291,8 +312,7 @@
       hint = null;
       return;
     }
-    const el = event.currentTarget as HTMLElement;
-    const minutes = pointerMinutes(event.clientY, el);
+    const minutes = pointerMinutes(event.clientY);
     const snapped = roundToQuarterHour(clampMinutes(minutes, DAY_START_HOUR * 60, DAY_END_HOUR * 60));
     hint = { date: day, minutes: snapped };
   }
@@ -302,6 +322,7 @@
   <div
     class="grid min-w-[720px]"
     style:grid-template-columns={`3rem repeat(${visibleDays.length}, minmax(0, 1fr))`}
+    bind:this={gridEl}
   >
     <!-- Kopfzeile: leere Ecke + Spaltenköpfe mit Datum und Badges (Einträge ohne Uhrzeit) -->
     <div class="border-b border-r bg-muted/30"></div>
@@ -374,7 +395,7 @@
             {@const insetPx = 2 + depth * 6}
             <div
               class={cn(
-                "time-cat group absolute cursor-grab touch-none overflow-hidden rounded px-1 py-0.5 pr-4 text-left text-[11px] leading-tight hover:brightness-95 active:cursor-grabbing",
+                "time-cat group absolute cursor-grab touch-none select-none overflow-hidden rounded px-1 py-0.5 pr-4 text-left text-[11px] leading-tight hover:brightness-95 active:cursor-grabbing",
                 drag?.active && drag.entry.id === entry.id && "opacity-50",
                 busyId === entry.id && "pointer-events-none",
               )}
@@ -384,9 +405,6 @@
               aria-label={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)}`}
               style:top="{geo.top}%; height: {geo.height}%; left: {insetPx}px; right: {insetPx}px; z-index: {10 + depth}"
               onpointerdown={(event) => handleBlockPointerDown(event, entry)}
-              onpointermove={handleBlockPointerMove}
-              onpointerup={handleBlockPointerUp}
-              onpointercancel={handleBlockPointerCancel}
             >
               <!-- Ziehpunkte zum Vergrößern/Verkleinern (oben/unten, 15-Min-Schritte) -->
               <div class="absolute inset-x-0 top-0 z-10 h-2 cursor-ns-resize" data-resize="top" aria-hidden="true"></div>
