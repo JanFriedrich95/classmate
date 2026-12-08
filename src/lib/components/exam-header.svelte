@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { Exam, GradingScheme } from "$lib/ipc";
   import { formatDateDe } from "$lib/date-format.js";
-  import { formatNumDe } from "$lib/grading-model.js";
+  import { formatNumDe, formatSchemeValue } from "$lib/grading-model.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
-  import { type TaskStatMode } from "$lib/app-settings.svelte.js";
+  import { appSettings, type TaskStatMode } from "$lib/app-settings.svelte.js";
+  import { scoreColorTextClass } from "$lib/score-color.js";
   import { cn } from "$lib/utils.js";
   import GradeThresholdFields from "$lib/components/grade-threshold-fields.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
@@ -29,6 +30,7 @@
     subjectLabel,
     headerPercent,
     gradeAverage,
+    gradeAt50 = null,
     avgPerTask,
     taskStatMode,
     tasksMaxSum,
@@ -60,6 +62,8 @@
     headerPercent: number | null;
     /** Gesamtnotendurchschnitt, null = keine Note vergeben. */
     gradeAverage: number | null;
+    /** Note bei 50 % der erreichbaren Punkte (rein lesend), null = nicht berechenbar/keine Anzeige. */
+    gradeAt50?: number | null;
     /** Ø Punkte pro Aufgabe (absolut) und relativ in Prozent. */
     avgPerTask: { avg: number | null; rel: number | null };
     /** Darstellungsmodus der Aufgaben-Statistik (Prozent/Zahl-Toggle). */
@@ -132,19 +136,14 @@
   }
 
   /**
-   * Dezente Ampel-Färbung des Notendurchschnitts nach Notenwert (nur Textfarbe; Tailwind-
-   * Palette mit dark:-Varianten, damit Light und Dark lesbar bleiben). Bereiche:
-   * 1,0–1,5 grün · 1,75–2,5 teal · 2,75–3,5 neutral (Standard-Vordergrund) ·
-   * 3,75–4,5 orange · 4,75–6,0 rot. Nur für 'grade'-Schemata (Noten 1..6) — bei
-   * Notenpunkten-Schema bliebe der Wert farbneutral.
+   * Textfarbe des Notendurchschnitts über die app-weite Farbskala (score-color.ts) —
+   * funktioniert für 'grade' und 'points' (wie die Klassenschnitt-Kachel in der
+   * Klassenansicht). null, wenn die Notenfärbung in den Einstellungen aus ist oder
+   * kein Schema vorliegt.
    */
-  function gradeAverageColorClass(g: number): string {
-    if (schemeKind !== "grade") return "";
-    if (g <= 1.5) return "text-emerald-600 dark:text-emerald-400";
-    if (g <= 2.5) return "text-teal-600 dark:text-teal-400";
-    if (g <= 3.5) return "";
-    if (g <= 4.5) return "text-orange-600 dark:text-orange-400";
-    return "text-red-600 dark:text-red-400";
+  function gradeAverageColorClass(g: number): string | null {
+    if (!appSettings.colorGrades) return null;
+    return scoreColorTextClass(g, scheme);
   }
 </script>
 
@@ -252,6 +251,17 @@
           ({Math.round(avgPerTask.rel)} %){/if}
       </p>
     </div>
+    {#if gradeAt50 !== null}
+      <div class="flex min-w-28 flex-col gap-1">
+        <p
+          class="text-2xl font-semibold tabular-nums leading-none"
+          title="Note, die 50 % der erreichbaren Punkte (max_points) über das Notenschema der Klasse ergeben"
+        >
+          {formatSchemeValue(schemeKind, gradeAt50)}
+        </p>
+        <p class="text-xs text-muted-foreground">Note bei 50 %</p>
+      </div>
+    {/if}
     <div class="flex min-w-28 flex-col gap-1">
       <p
         class="text-2xl font-semibold tabular-nums leading-none"

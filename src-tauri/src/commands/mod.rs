@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::grading::{
-    AverageGrade, InputMode, RoundingMode, SchemeKind, average_grade, effective_grade_thresholds,
+    InputMode, RoundingMode, SchemeKind, average_grade, effective_grade_thresholds,
     effective_thresholds, is_valid_scheme_value, percent_from_points, value_from_percent,
     weight_share, weighted_average,
 };
@@ -271,32 +271,24 @@ pub struct IndividualGrade {
 }
 
 /// Durchschnitts-Zusammenfassung einer Durchschnittsleistung (input_mode 'average'):
-/// `raw` = exaktes Mittel der Einzelnoten, `rounded` = kaufmännisch auf 0,25 gerundet
-/// (gleich `value` der Zelle), `is_rounded` = Rundung war nötig (UI markiert „*“),
-/// `n_grades` = Anzahl erfasster Einzelnoten.
+/// `raw` = exaktes arithmetisches Mittel der Einzelnoten (ungerundet, gleich `value` der
+/// Zelle — die UI zeigt ihn mit zwei Dezimalstellen an), `n_grades` = Anzahl erfasster
+/// Einzelnoten.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct AverageGradeSummary {
     pub raw: f64,
-    pub rounded: f64,
-    pub is_rounded: bool,
     pub n_grades: i64,
 }
 
 impl AverageGradeSummary {
-    fn from_average(avg: AverageGrade, n_grades: i64) -> Self {
-        Self {
-            raw: avg.raw,
-            rounded: avg.rounded,
-            is_rounded: avg.is_rounded,
-            n_grades,
-        }
+    fn from_average(avg: f64, n_grades: i64) -> Self {
+        Self { raw: avg, n_grades }
     }
 }
 
 /// Eine Zeile der Leistungs-Übersicht: `value` ist `None`, wenn noch keine Note vergeben wurde.
-/// Bei input_mode 'average' ist `value` die gerundete Durchschnittsnote und `average`
-/// trägt die Details (Rohwert, Rundungsmarkierung, Anzahl Einzelnoten); ohne erfasste
-/// Einzelnote sind beide `None`.
+/// Bei input_mode 'average' ist `value` die ungerundete Durchschnittsnote und `average`
+/// trägt die Details (Rohwert, Anzahl Einzelnoten); ohne erfasste Einzelnote sind beide `None`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExamOverviewEntry {
     pub student_id: i64,
@@ -347,8 +339,8 @@ pub struct ClassOverviewColumn {
 
 /// Eine Raster-Zelle der Klassen-Übersicht: die erfasste Note einer Leistung
 /// (`value`) inkl. Kommentar zu dieser Note (`note`, grades.note — NULL = keiner).
-/// Bei Durchschnittsleistungen (input_mode 'average') ist `value` die gerundete
-/// Durchschnittsnote und `average` trägt Rohwert/Rundungsmarkierung/Anzahl Einzelnoten.
+/// Bei Durchschnittsleistungen (input_mode 'average') ist `value` die ungerundete
+/// Durchschnittsnote und `average` trägt Rohwert/Anzahl Einzelnoten.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassOverviewCell {
     pub value: f64,
@@ -2547,7 +2539,7 @@ fn student_grade_rows_filtered(
     for id in avg_order {
         let (values, date, weight) = avg_groups.remove(&id).unwrap();
         if let Some(avg) = average_grade(&values) {
-            collapsed.push((Some(id), avg.rounded, date, weight));
+            collapsed.push((Some(id), avg, date, weight));
         }
     }
     Ok(collapsed)
@@ -2845,7 +2837,7 @@ fn class_overview_impl_term(
             grades.insert(
                 (exam_id, student_id),
                 ClassOverviewCell {
-                    value: summary.rounded,
+                    value: summary.raw,
                     note: None,
                     average: Some(summary),
                 },
@@ -3477,7 +3469,7 @@ fn list_exam_overview_impl(
                         })?,
                         n,
                     );
-                    (Some(summary), Some(summary.rounded))
+                    (Some(summary), Some(summary.raw))
                 }
                 _ => (None, None),
             };
@@ -3677,6 +3669,150 @@ fn delete_grade_impl(conn: &mut Connection, grade_id: i64) -> Result<(), String>
     Ok(())
 }
 
+/// Löscht die direkt erfasste Note einer Leistung (grades-Zeile mit exam_id = ?1,
+/// student_id = ?2) — Löschweg für Leistungen mit input_mode 'direct', den das Raster
+/// per onBlur nicht abbilden kann (set_grade mit leerem Feld bedeutet dort „keine
+/// Änderung“). Leistungen mit anderem input_mode werden abgelehnt: 'points'-Noten sind
+/// derived state (Recompute-Pfad), 'average'-Einzelnoten laufen über delete_grade.
+/// Wie delete_grade greift der Löschvorgang nicht in exam_row_locks ein (Sperrzustand
+/// ist ein View-Mode-Flag, unabhängig vom Notenbestand) und ruft keinen Recompute auf
+/// (recompute_exam_grade ist für 'direct' ein No-Op); Summen/Schnitte werden live aus
+/// grades gerechnet und sind nach dem Löschen automatisch aktuell. Fehler, wenn für
+/// (exam_id, student_id) keine Note existiert.
+#[tauri::command]
+pub fn delete_exam_grade(
+    state: State<'_, AppState>,
+    exam_id: i64,
+    student_id: i64,
+) -> Result<(), String> {
+    let mut conn = lock_conn(&state)?;
+    delete_exam_grade_impl(&mut conn, exam_id, student_id)
+}
+
+fn delete_exam_grade_impl(conn: &mut Connection, exam_id: i64, student_id: i64) -> Result<(), String> {
+    if !exam_exists(conn, exam_id)? {
+        return Err(format!(
+            "Keine Klassenarbeit mit der ID {exam_id} gefunden."
+        ));
+    }
+    let input_mode_raw: String = conn
+        .query_row(
+            "SELECT input_mode FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if InputMode::parse(&input_mode_raw) != Some(InputMode::Direct) {
+        return Err(
+            "Direkt erfasste Noten können nur bei Erfassungsmodus „Note direkt“ gelöscht werden. Für diese Leistung wird die Note anders bestimmt (aus Punkten berechnet bzw. Durchschnitt mündlicher Einzelnoten)."
+                .to_string(),
+        );
+    }
+    if !student_exists(conn, student_id)? {
+        return Err(format!("Kein Schüler mit der ID {student_id} gefunden."));
+    }
+    let exam_class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    let student_class_id: i64 = conn
+        .query_row(
+            "SELECT class_id FROM students WHERE id = ?1",
+            params![student_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if student_class_id != exam_class_id {
+        return Err("Schüler gehört nicht zur Klasse dieser Klassenarbeit.".to_string());
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    let deleted = tx
+        .execute(
+            "DELETE FROM grades WHERE exam_id = ?1 AND student_id = ?2",
+            params![exam_id, student_id],
+        )
+        .map_err(db_err(DbContext::Grade))?;
+    if deleted == 0 {
+        return Err(
+            "Für diese Leistung liegt noch keine Note vor — es gibt nichts zu löschen.".to_string(),
+        );
+    }
+    tx.commit().map_err(to_err)?;
+    Ok(())
+}
+
+/// Ändert nachträglich den Notenwert einer mündlichen Einzelnote einer
+/// Durchschnittsleistung (grades-Zeile mit exam_id NOT NULL, deren Leistung im Modus
+/// 'average' ist) — z. B. Inline-Edit eines Noten-Chips in der Detailansicht. Nur `value`
+/// wird geändert; Datum und Notiz bleiben unangetastet. Klassenarbeitsnoten anderer Modi
+/// und freie Einzelnoten (exam_id IS NULL) werden abgelehnt. Validierung des Werts gegen
+/// das Notenschema der Klasse wie bei add_grade.
+#[tauri::command]
+pub fn update_grade(
+    state: State<'_, AppState>,
+    grade_id: i64,
+    value: f64,
+) -> Result<Grade, String> {
+    let mut conn = lock_conn(&state)?;
+    update_grade_impl(&mut conn, grade_id, value)
+}
+
+fn update_grade_impl(conn: &mut Connection, grade_id: i64, value: f64) -> Result<Grade, String> {
+    // None = keine Zeile; exam_id NULL = freie Einzelnote; sonst Modus der Leistung prüfen.
+    let exam_id: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT exam_id FROM grades WHERE id = ?1",
+            params![grade_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(to_err)?;
+    let exam_id = match exam_id {
+        None => return Err(format!("Keine Note mit der ID {grade_id} gefunden.")),
+        Some(None) => {
+            return Err(
+                "Das ist eine freie Einzelnote und wird über update_individual_grade geändert."
+                    .to_string(),
+            );
+        }
+        Some(Some(id)) => id,
+    };
+    let (exam_class_id, input_mode_raw) = conn
+        .query_row(
+            "SELECT class_id, input_mode FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .map_err(to_err)?;
+    if InputMode::parse(&input_mode_raw) != Some(InputMode::Average) {
+        return Err(
+            "Nur Einzelnoten einer Durchschnittsleistung können so geändert werden; Noten anderer Leistungsarten werden über die Leistung verwaltet."
+                .to_string(),
+        );
+    }
+    // Scheme-aware Validierung: erlaubter Wertebereich/Raster aus dem Schema der Klasse.
+    let scheme = class_scheme(conn, exam_class_id)?;
+    let value = valid_grade_value(&scheme, value)?;
+    let tx = conn.transaction().map_err(to_err)?;
+    tx.execute(
+        "UPDATE grades SET value = ?1 WHERE id = ?2",
+        params![value, grade_id],
+    )
+    .map_err(db_err(DbContext::Grade))?;
+    let grade = tx
+        .query_row(
+            &format!("SELECT {GRADE_COLUMNS} FROM grades WHERE id = ?1"),
+            params![grade_id],
+            map_grade,
+        )
+        .map_err(to_err)?;
+    tx.commit().map_err(to_err)?;
+    Ok(grade)
+}
+
 /// Gewichteter Schnitt pro Schüler der Klasse (Endnote; ab Migration 0010 fach-los auf
 /// Klassenebene — eine Klasse = ein Fach, siehe classes.subject_id).
 /// Klassenarbeitsnoten gehen mit der Gewichtung der Arbeit (exams.weighting) ein,
@@ -3744,7 +3880,7 @@ fn query_student_averages(
             if mode.as_deref() == Some(InputMode::Average.as_str())
                 && let (Some(avg), Some(w)) = (average_grade(&values), weight)
             {
-                pairs.push((avg.rounded, w));
+                pairs.push((avg, w));
             } else if let Some(w) = weight {
                 for v in values {
                     pairs.push((v, w));
@@ -4914,7 +5050,7 @@ pub(crate) fn student_score_overview_impl_term(
     drop(stmt);
     for (exam_id, values) in avg_values {
         if let Some(avg) = average_grade(&values) {
-            exam_grades.insert(exam_id, (avg.rounded, None));
+            exam_grades.insert(exam_id, (avg, None));
         }
     }
 
@@ -5325,7 +5461,7 @@ pub(crate) fn class_score_overview_impl_term(
     drop(stmt);
     for ((exam_id, student_id), values) in avg_values {
         if let Some(avg) = average_grade(&values) {
-            exam_grades.insert((exam_id, student_id), (avg.rounded, None));
+            exam_grades.insert((exam_id, student_id), (avg, None));
         }
     }
 
@@ -7857,13 +7993,13 @@ mod tests {
     }
 
     #[test]
-    fn average_exam_overview_aggregates_and_rounds_live() {
+    fn average_exam_overview_aggregates_live_unrounded() {
         let mut conn = seeded_average_conn();
-        // Ada: 2,0 + 2,0 + 3,0 -> Rohwert 2,333.. -> gerundet 2,25 (is_rounded).
+        // Ada: 2,0 + 2,0 + 3,0 -> Rohwert 2,333.. (ungerundet, keine 0,25-Rundung mehr).
         add_grade_impl(&mut conn, 1, 1, 2.0, "2024-09-20".into(), None).unwrap();
         add_grade_impl(&mut conn, 1, 1, 2.0, "2024-10-04".into(), Some("ok".into())).unwrap();
         add_grade_impl(&mut conn, 1, 1, 3.0, "2024-10-18".into(), None).unwrap();
-        // Alan: 2,0 + 2,5 -> exakt 2,25 (nicht gerundet).
+        // Alan: 2,0 + 2,5 -> exakt 2,25.
         add_grade_impl(&mut conn, 1, 2, 2.0, "2024-09-20".into(), None).unwrap();
         add_grade_impl(&mut conn, 1, 2, 2.5, "2024-10-04".into(), None).unwrap();
         // Grace: keine Einzelnote.
@@ -7871,15 +8007,12 @@ mod tests {
         let rows = list_exam_overview_impl(&conn, 1).unwrap();
         assert_eq!(rows.len(), 3);
         let ada = rows.iter().find(|r| r.student_id == 1).unwrap();
-        assert_eq!(ada.value, Some(2.25));
+        assert!((ada.value.unwrap() - 7.0 / 3.0).abs() < 1e-12);
         let avg = ada.average.unwrap();
         assert!((avg.raw - 7.0 / 3.0).abs() < 1e-12);
-        assert_eq!(avg.rounded, 2.25);
-        assert!(avg.is_rounded);
         assert_eq!(avg.n_grades, 3);
         let alan = rows.iter().find(|r| r.student_id == 2).unwrap();
         assert_eq!(alan.value, Some(2.25));
-        assert!(!alan.average.unwrap().is_rounded);
         assert_eq!(alan.average.unwrap().n_grades, 2);
         // Grace: Zelle bleibt leer (NULL), average None.
         let grace = rows.iter().find(|r| r.student_id == 3).unwrap();
@@ -7921,19 +8054,19 @@ mod tests {
         add_grade_impl(&mut conn, 1, 1, 3.0, "2024-10-18".into(), None).unwrap();
 
         let overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
-        // Spalte 1 = Durchschnittsleistung: Zelle = gerundeter Durchschnitt 2,25 mit Details.
+        // Spalte 1 = Durchschnittsleistung: Zelle = ungerundeter Durchschnitt 2,333.. mit Details.
         let col = overview.columns.iter().find(|c| c.exam_id == 1).unwrap();
         assert_eq!(col.input_mode, InputMode::Average);
         let ada = overview.rows.iter().find(|r| r.student_id == 1).unwrap();
         let avg_idx = overview.columns.iter().position(|c| c.exam_id == 1).unwrap();
         let cell = ada.values[avg_idx].as_ref().unwrap();
-        assert_eq!(cell.value, 2.25);
+        assert!((cell.value - 7.0 / 3.0).abs() < 1e-12);
         let summary = cell.average.unwrap();
-        assert!(summary.is_rounded);
+        assert!((summary.raw - 7.0 / 3.0).abs() < 1e-12);
         assert_eq!(summary.n_grades, 3);
-        // Gewichteter Schnitt: (2,25*2 + 4,0*2) / 4 = 3,125 — die Durchschnittsnote zählt
+        // Gewichteter Schnitt: (2,333..*2 + 4,0*2) / 4 = 19/6 — die Durchschnittsnote zählt
         // genau EINMAL mit der Gewichtung der Leistung, egal wie viele Einzelnoten.
-        assert_eq!(ada.average, Some(3.125));
+        assert!((ada.average.unwrap() - 19.0 / 6.0).abs() < 1e-12);
         // Grace ohne Noten: average None, Zelle None.
         let grace = overview.rows.iter().find(|r| r.student_id == 3).unwrap();
         assert_eq!(grace.average, None);
@@ -7947,7 +8080,6 @@ mod tests {
         let avg_idx = overview.columns.iter().position(|c| c.exam_id == 1).unwrap();
         let cell = ada.values[avg_idx].as_ref().unwrap();
         assert_eq!(cell.value, 2.5);
-        assert!(!cell.average.unwrap().is_rounded);
         assert_eq!(cell.average.unwrap().n_grades, 4);
         assert_eq!(ada.average, Some((2.5 * 2.0 + 4.0 * 2.0) / 4.0));
     }
@@ -7999,6 +8131,46 @@ mod tests {
         assert_eq!(g.value, 2.25);
         assert_eq!(g.note.as_deref(), Some("s. Tafel"));
         assert_eq!(g.class_id, 1);
+    }
+
+    #[test]
+    fn update_grade_changes_only_value_of_average_single_grade() {
+        let mut conn = seeded_average_conn();
+        // Freie Einzelnote (exam_id NULL) und direct-Exam-Note: update_grade lehnt ab.
+        conn.execute(
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (1, 1, 1, NULL, 3.0, '2024-03-01', 1.0, 'muendlich')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, input_mode) VALUES (2, 1, '2024-01-10', 'Test', 'direct')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (2, 1, 1, 2, 4.0, '2024-01-10')",
+            [],
+        )
+        .unwrap();
+        assert!(update_grade_impl(&mut conn, 1, 2.0).unwrap_err().contains("update_individual_grade"));
+        assert!(update_grade_impl(&mut conn, 2, 2.0).is_err());
+        assert!(update_grade_impl(&mut conn, 99, 2.0).is_err());
+        // Wert außerhalb des Schema-Rasters wird abgelehnt.
+        let g = add_grade_impl(&mut conn, 1, 1, 2.0, "2024-09-20".into(), Some("s. Tafel".into()))
+            .unwrap();
+        assert!(update_grade_impl(&mut conn, g.id, 2.3).is_err());
+        // OK: nur der Wert ändert sich, Datum/Notiz bleiben stehen.
+        let updated = update_grade_impl(&mut conn, g.id, 3.5).unwrap();
+        assert_eq!(updated.value, 3.5);
+        assert_eq!(updated.date, "2024-09-20");
+        assert_eq!(updated.note.as_deref(), Some("s. Tafel"));
+        // Der Durchschnitt der Leistung folgt dem neuen Wert live.
+        let rows = list_exam_overview_impl(&conn, 1).unwrap();
+        let ada = rows.iter().find(|r| r.student_id == 1).unwrap();
+        assert_eq!(ada.value, Some(3.5));
+        assert_eq!(ada.average.unwrap().n_grades, 1);
     }
 
     #[test]
@@ -8060,6 +8232,40 @@ mod tests {
             scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 1"),
             0
         );
+    }
+
+    #[test]
+    fn delete_exam_grade_only_for_direct_exam_and_missing_grade_errors() {
+        let mut conn = seeded_direct_conn();
+        // Unbekannte Leistung / unbekannter Schüler.
+        assert!(delete_exam_grade_impl(&mut conn, 99, 1).unwrap_err().contains("Klassenarbeit"));
+        assert!(delete_exam_grade_impl(&mut conn, 1, 99).unwrap_err().contains("Schüler"));
+        // Ohne vorhandene Note: Fehler, nichts wird angelegt.
+        assert!(delete_exam_grade_impl(&mut conn, 1, 1)
+            .unwrap_err()
+            .contains("keine Note"));
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades"), 0);
+
+        // Direkte Note setzen, dann löschen — Zeile ist weg, Schüler-Schnitt fällt auf NULL.
+        set_grade_impl(&mut conn, 1, 1, 2.0, Some("Kommentar".to_string())).unwrap();
+        delete_exam_grade_impl(&mut conn, 1, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 1), None);
+        let avgs = query_student_averages(&conn, 1).unwrap();
+        let ada = avgs.iter().find(|a| a.student_id == 1).unwrap();
+        assert_eq!(ada.average, None);
+
+        // Nochmaliges Löschen: wieder Fehler.
+        assert!(delete_exam_grade_impl(&mut conn, 1, 1).is_err());
+
+        // Average-Leistung: delete_exam_grade lehnt ab (dort greift delete_grade).
+        let mut avg_conn = seeded_average_conn();
+        let g = add_grade_impl(&mut avg_conn, 1, 1, 3.0, "2024-09-20".into(), None).unwrap();
+        assert!(delete_exam_grade_impl(&mut avg_conn, 1, 1).is_err());
+        assert_eq!(
+            scalar_i64(&avg_conn, "SELECT COUNT(*) FROM grades WHERE exam_id = 1"),
+            1
+        );
+        let _ = g;
     }
 
     #[test]
@@ -8372,7 +8578,7 @@ mod tests {
         assert!((hj1.rows[0].average.unwrap() - 1.5).abs() < 1e-12);
 
         // HJ2 (ab 01.02.): Test 2 + average-Leistung 5 + Einzelnoten 4 (05-01).
-        // Average-Zelle = gerundeter Durchschnitt 2,5, gewichtet mit 2,0:
+        // Average-Zelle = ungerundeter Durchschnitt 2,5, gewichtet mit 2,0:
         // Schnitt (4,0*1 + 2,5*2 + 5,0*1)/4 = 14/4 = 3,5.
         let hj2 = class_overview_impl_term(&conn, 1, None, Some("hj2")).unwrap();
         let ids: Vec<i64> = hj2.columns.iter().map(|c| c.exam_id).collect();
@@ -8381,7 +8587,6 @@ mod tests {
         let cell = hj2.rows[0].values[avg_idx].as_ref().unwrap();
         assert_eq!(cell.value, 2.5);
         assert_eq!(cell.average.unwrap().n_grades, 2);
-        assert!(!cell.average.unwrap().is_rounded);
         assert!((hj2.rows[0].average.unwrap() - 3.5).abs() < 1e-12);
     }
 

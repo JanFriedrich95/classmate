@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import * as Card from "$lib/components/ui/card/index.js";
+  import ArrowRightIcon from "@lucide/svelte/icons/arrow-right";
 
   /**
    * Gemeinsame Klassenkarte (Dashboard, Klassenübersicht /classes, Archiv /classes/archive).
@@ -23,6 +24,10 @@
     color = undefined,
     /** Fach der Klasse als Badge (Migration 0010: eine Klasse = ein Fach). */
     subjectName = undefined,
+    /** Anzahl vergangener Leistungen dieser Klasse mit offenen Noten („N offen“-Badge). */
+    incompleteCount = undefined,
+    /** Dezenter Hinweis-Link UNTER der Karte (Empty States, z. B. „Schüler anlegen“). */
+    hint = undefined,
     actions,
   }: {
     name: string;
@@ -39,6 +44,8 @@
     archived?: boolean;
     color?: string;
     subjectName?: string;
+    incompleteCount?: number;
+    hint?: { label: string; href: string };
     actions?: Snippet;
   } = $props();
 </script>
@@ -55,7 +62,9 @@
              kein Text darauf -> Kontrast unkritisch, funktioniert in Light/Dark) -->
         <span class="absolute inset-y-0 left-0 w-1" style:background-color={color} aria-hidden="true"></span>
       {/if}
-      <Card.Content class="gap-2 {color ? 'pl-5' : ''}">
+      <!-- Unten Platz für den absolut positionierten hint-Link reservieren, damit die
+           Kartenhöhe (und damit die Grid-Reihe) mit/ohne Hinweis identisch bleibt -->
+      <Card.Content class="gap-2 {color ? 'pl-5' : ''} {hint ? 'pb-8' : ''}">
         <div class="flex items-center gap-1.5 pr-6">
           {#if color}
             <span
@@ -85,6 +94,16 @@
               Archiviert
             </span>
           {/if}
+          {#if incompleteCount !== undefined && incompleteCount > 0}
+            <!-- Dezentes Warn-Badge: vergangene Leistungen dieser Klasse mit offenen Noten —
+                 Amber-Tönung wie das Archiviert-Badge, lesbar in Light und Dark -->
+            <span
+              class="shrink-0 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
+              title="{incompleteCount} vergangene {incompleteCount === 1 ? 'Leistung hat' : 'Leistungen haben'} noch offene Noten"
+            >
+              {incompleteCount} offen
+            </span>
+          {/if}
         </div>
         <p class="text-xs text-muted-foreground tabular-nums">{studentCount} Schüler</p>
         {#if schemeText}
@@ -102,5 +121,17 @@
     <div class="absolute top-2 right-2 z-10">
       {@render actions()}
     </div>
+  {/if}
+  {#if hint}
+    <!-- Hinweis-Link IN der Karte (absolut am unteren Rand, außerhalb des Karten-Links ->
+         kein verschachteltes <a>, z-10 wie actions): ragt nicht aus der Grid-Reihe.
+         Akzent nur hier als Interaktionsfarbe. -->
+    <a
+      href={hint.href}
+      class="absolute bottom-2 left-5 z-10 flex items-center gap-1 rounded-sm text-xs font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 {color ? '' : 'left-3'}"
+    >
+      {hint.label}
+      <ArrowRightIcon class="size-3" aria-hidden="true" />
+    </a>
   {/if}
 </div>

@@ -207,18 +207,15 @@ export interface IndividualGrade {
 
 /**
  * Durchschnitts-Zusammenfassung einer Durchschnittsleistung (input_mode 'average'):
- * `raw` = exaktes Mittel der Einzelnoten, `rounded` = kaufmännisch auf 0,25 gerundet
- * (gleich `value` der Zelle), `is_rounded` = Rundung war nötig (UI markiert „*“ mit Rohwert
- * im Tooltip), `n_grades` = Anzahl erfasster Einzelnoten.
+ * `raw` = exaktes arithmetisches Mittel der Einzelnoten (ungerundet, gleich `value` der
+ * Zelle — UI zeigt zwei Dezimalstellen), `n_grades` = Anzahl erfasster Einzelnoten.
  */
 export interface AverageGradeSummary {
   raw: number;
-  rounded: number;
-  is_rounded: boolean;
   n_grades: number;
 }
 
-/** Eine Zeile der Leistungs-Übersicht; `value` ist null, wenn noch keine Note vergeben wurde. Bei 'average' ist `value` die gerundete Durchschnittsnote, `average` null ohne erfasste Einzelnote. */
+/** Eine Zeile der Leistungs-Übersicht; `value` ist null, wenn noch keine Note vergeben wurde. Bei 'average' ist `value` die ungerundete Durchschnittsnote, `average` null ohne erfasste Einzelnote. */
 export interface ExamOverviewRow {
   student_id: number;
   first_name: string;
@@ -258,7 +255,7 @@ export interface ClassOverviewColumn {
   grade6_upto: number | null;
 }
 
-/** Eine Raster-Zelle der Klassen-Übersicht: erfasste Note inkl. Kommentar zu dieser Note (`note`, grades.note; null = keiner). Bei Durchschnittsleistungen ist `value` die gerundete Durchschnittsnote und `average` trägt Rohwert/Rundungsmarkierung/Anzahl. */
+/** Eine Raster-Zelle der Klassen-Übersicht: erfasste Note inkl. Kommentar zu dieser Note (`note`, grades.note; null = keiner). Bei Durchschnittsleistungen ist `value` die ungerundete Durchschnittsnote und `average` trägt Rohwert/Anzahl. */
 export interface ClassOverviewCell {
   value: number;
   note: string | null;
@@ -709,6 +706,24 @@ export function addGrade(
 /** Löscht eine einzelne mündliche Einzelnote einer Durchschnittsleistung. */
 export function deleteGrade(gradeId: number): Promise<void> {
   return call<void>("delete_grade", { gradeId });
+}
+
+/**
+ * Löscht die direkt erfasste Note einer Leistung (input_mode 'direct') — Löschweg im
+ * Notenraster der Klassen-Übersicht (setGrade mit leerem Feld bedeutet dort „keine
+ * Änderung“). Fehler, wenn für (examId, studentId) noch keine Note existiert.
+ */
+export function deleteExamGrade(examId: number, studentId: number): Promise<void> {
+  return call<void>("delete_exam_grade", { examId, studentId });
+}
+
+/**
+ * Ändert nachträglich den Notenwert einer mündlichen Einzelnote einer
+ * Durchschnittsleistung (Inline-Edit des Noten-Chips in der Detailansicht).
+ * Nur `value` wird geändert; Datum und Notiz bleiben unangetastet.
+ */
+export function updateGrade(gradeId: number, value: number): Promise<Grade> {
+  return call<Grade>("update_grade", { gradeId, value });
 }
 
 /** Gewichtete Schnitte aller Schüler einer Klasse (Fach ergibt sich aus der Klasse, Migration 0010). */

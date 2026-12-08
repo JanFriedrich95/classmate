@@ -275,6 +275,58 @@
 	}
 }
 
+/*
+ * Bestätigungs-Flash auf Summen-/Notenzelle nach Abschluss einer Zeile im Punkte-Raster:
+ * einmaliger Background-Flash in der Akzentfarbe (--primary, Default Indigo) mit geringer
+ * Deckkraft. Dauer 600 ms — siehe CELL_FLASH_MS in app-settings.svelte.ts (Timer, der die
+ * Klasse wieder entfernt). prefers-reduced-motion schaltet die Animation ab.
+ */
+@keyframes cell-flash {
+	from {
+		background-color: color-mix(in oklab, var(--primary) 18%, transparent);
+	}
+	to {
+		background-color: transparent;
+	}
+}
+
+@layer utilities {
+	.cell-flash {
+		animation: cell-flash 600ms ease-out;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.cell-flash {
+		animation: none;
+	}
+}
+
+/*
+ * Zeilen-Hinweis „zuletzt bearbeitet“ im Punkte-Raster (Klasse auf dem <tr>, Selektor
+ * .row-hint). Passend zum App-Design: flache Flächen statt Rahmen — wie hover:bg-muted/50
+ * auf Zeilen und bg-accent auf ausgewählten Listbox-Einträgen. Dezente Akzent-Füllung der
+ * Zellen + schmale Akzent-Leiste (2px) am linken Zeilenrand, Vollton --primary (Default
+ * Indigo). Füllung/Leiste auf den <td>, nicht auf dem <tr>: box-shadow auf Tabellenzeilen
+ * wird in manchen WebViews (z. B. WebKitGTK) nicht gezeichnet, und die Zell-Füllung
+ * überdeckt hover:bg-muted/50 (Hinweis koexistiert mit hover, wird nicht ausgeblendet).
+ * Ein-/Ausblenden über 120 ms ease-out (motion-ui-Sprache), siehe .points-grid unten.
+ */
+@layer utilities {
+	.row-hint > td {
+		background-color: color-mix(in oklab, var(--primary) 8%, transparent);
+	}
+	.row-hint > td:first-child {
+		box-shadow: inset 2px 0 0 0 var(--primary);
+	}
+	/* Sanftes Ein-/Ausblenden des Hinweises auf den Zellen des Punkte-Rasters. */
+	.points-grid > tbody > tr > td {
+		transition:
+			box-shadow 120ms ease-out,
+			background-color 120ms ease-out;
+	}
+}
+
 @layer base {
 	* {
 		@apply border-border outline-ring/50;

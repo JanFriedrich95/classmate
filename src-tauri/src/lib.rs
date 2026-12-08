@@ -20,7 +20,8 @@ use commands::{
     add_student, add_students_bulk, add_subject, class_overview, class_scheme_impact,
     class_score_overview, export_exam_pdf,
     create_backup, create_exam_kind, dashboard_summary, db_stats, delete_class, delete_entity,
-    delete_exam, delete_exam_kind, delete_exam_task, delete_grade, delete_grading_scheme,
+    delete_exam, delete_exam_grade, delete_exam_kind, delete_exam_task, delete_grade,
+    delete_grading_scheme,
     delete_individual_grade, delete_student, delete_subject, deletion_preview, exam_grade_average,
     exam_point_overview, export_csv, export_score_pdf, list_classes, list_exam_grades,
     list_exam_kinds, list_exam_overview, list_exam_tasks, list_exams, list_grading_schemes,
@@ -30,7 +31,7 @@ use commands::{
     set_task_points, student_score_overview, update_class, update_class_color, update_exam,
     update_exam_kind, update_exam_task,
     update_grading_scheme, update_individual_grade, update_student, update_student_comment,
-    update_subject, weight_percent,
+    update_subject, update_grade, weight_percent,
 };
 use settings::{get_settings, set_setting};
 use state::AppState;
@@ -81,6 +82,8 @@ pub fn run() {
             list_exam_grades,
             add_grade,
             delete_grade,
+            delete_exam_grade,
+            update_grade,
             list_student_averages,
             add_individual_grade,
             list_individual_grades,

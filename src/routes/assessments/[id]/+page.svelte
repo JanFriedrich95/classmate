@@ -21,6 +21,7 @@
     setTaskPoints,
     updateExam,
     updateExamTask,
+    updateGrade,
     weightPercent,
     type Class,
     type Exam,
@@ -48,14 +49,21 @@
     schemeValueError,
     schemeValueForSumThresholds,
   } from "$lib/grading-model.js";
+  import { gradeAtPercentOfMax } from "$lib/grade-math.js";
   import { scoreColorBarClass, scoreColorClass } from "$lib/score-color.js";
-  import { appSettings, type TaskStatMode } from "$lib/app-settings.svelte.js";
+  import {
+    appSettings,
+    CELL_FLASH_MS,
+    LAST_ROW_HINT_MS,
+    type TaskStatMode,
+  } from "$lib/app-settings.svelte.js";
   import { cn } from "$lib/utils.js";
   import { sortStudents } from "$lib/utils/sortStudents.js";
   import { formatStudentName, type NameDisplayMode } from "$lib/utils/student-name.js";
   import { exportExam, type ScoreExportStatus } from "$lib/exam-export.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
+  import NameFormatToggle from "$lib/components/name-format-toggle.svelte";
   import StudentSearch from "$lib/components/student-search.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -72,7 +80,9 @@
     TableRow,
   } from "$lib/components/ui/table/index.js";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
+  import CheckIcon from "@lucide/svelte/icons/check";
   import GripVerticalIcon from "@lucide/svelte/icons/grip-vertical";
+  import ListPlusIcon from "@lucide/svelte/icons/list-plus";
   import LockIcon from "@lucide/svelte/icons/lock";
   import LockOpenIcon from "@lucide/svelte/icons/lock-open";
   import PencilIcon from "@lucide/svelte/icons/pencil";
@@ -82,12 +92,6 @@
   /** Wählbare Leistungsarten — konfigurierbar (exam_kinds), geladen via listExamKinds. */
   let examKinds = $state<ExamKind[]>([]);
   const assessmentKinds = $derived(examKinds.map((k) => k.name));
-
-  /** Wählbare Namensformate für Anzeige und Sortierung (persistiert über appSettings). */
-  const nameFormatOptions: { value: NameDisplayMode; label: string }[] = [
-    { value: "firstLast", label: "Vorname Nachname" },
-    { value: "lastFirst", label: "Nachname, Vorname" },
-  ];
 
   /** Wählbare Darstellungen der Aufgaben-Statistik (persistiert über appSettings). */
   const taskStatModeOptions: { value: TaskStatMode; label: string }[] = [
@@ -111,14 +115,28 @@
   let overview = $state<ExamPointOverview | null>(null);
 
   // Durchschnittsleistung (input_mode 'average', Migration 0017): pro Schüler der
-  // gerundete Durchschnitt (list_exam_overview) + alle Einzelnoten (list_exam_grades).
+  // ungerundete Durchschnitt (list_exam_overview) + alle Einzelnoten (list_exam_grades).
   let avgRows = $state<ExamOverviewRow[]>([]);
   let avgEntries = $state<Grade[]>([]);
-  // Eingabepuffer der „Note erfassen“-Zeile je Schüler (onBlur-Speichern via add_grade).
-  let avgValueDrafts = $state<Record<number, string>>({});
-  let avgDateDrafts = $state<Record<number, string>>({});
-  let avgNoteDrafts = $state<Record<number, string>>({});
   let avgError = $state<string | null>(null);
+
+  // Modal „Einzelnote erfassen“ ( „+“-Button am Zeilenende): Ziel-Schüler + Eingabepuffer.
+  let gradeDialogOpen = $state(false);
+  let gradeDialogStudentId = $state<number | null>(null);
+  let gradeDialogValue = $state("");
+  let gradeDialogDate = $state("");
+  let gradeDialogNote = $state("");
+  let gradeDialogError = $state<string | null>(null);
+
+  // Sammelmodus „Für alle erfassen“: Eingabepuffer je Schüler + die im Sammelmodus bereits
+  // erfassten Schüler (diese bekommen kein neues Eingabefeld mehr).
+  let batchMode = $state(false);
+  let batchDrafts = $state<Record<number, string>>({});
+  let batchCaptured = $state<Set<number>>(new Set());
+
+  // Inline-Edit eines Noten-Chips (Klick auf den Chip wird zum Eingabefeld).
+  let editingGradeId = $state<number | null>(null);
+  let editingGradeValue = $state("");
   // Gesamtnotendurchschnitt der Leistung (Backend: Mittel der grades-Einträge mit dieser exam_id);
   // null = noch keine Note vergeben (Anzeige: Platzhalter „—“).
   let gradeAverage = $state<number | null>(null);
@@ -144,6 +162,71 @@
     clearTimeout(highlightTimer);
     highlightTimer = setTimeout(() => (highlightStudentId = null), 300);
   }
+
+  // Zeilen-Hinweis „zuletzt bearbeitet“ im Punkte-Raster: Rahmen in Akzentfarbe auf der Zeile,
+  // die zuletzt per Tab/Enter verlassen wurde (Fokus zurück ins Suchfeld), plus kurzer
+  // Bestätigungs-Flash auf Summen-/Notenzelle. Rein visuell — ohne Einfluss auf Fokus-,
+  // Speicher- oder Navigationslogik.
+  let lastRowHintId = $state<number | null>(null);
+  let lastRowHintTimer: ReturnType<typeof setTimeout> | undefined;
+  let flashRowId = $state<number | null>(null);
+  let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Timer sauber aufräumen bei Komponentenabbruch/Routenwechsel (kein Leaking).
+  $effect(() => {
+    return () => {
+      clearTimeout(highlightTimer);
+      clearTimeout(lastRowHintTimer);
+      clearTimeout(flashTimer);
+    };
+  });
+
+  /** Setzt den Hinweis auf die Zeile und startet den Ablauf-Timer (LAST_ROW_HINT_MS, 0 = aus). */
+  function markLastEditedRow(studentId: number) {
+    lastRowHintId = studentId;
+    flashResultCells(studentId);
+    clearTimeout(lastRowHintTimer);
+    if (LAST_ROW_HINT_MS > 0) {
+      lastRowHintTimer = setTimeout(() => (lastRowHintId = null), LAST_ROW_HINT_MS);
+    }
+  }
+
+  /** Einmaliger CSS-Flash auf den Ergebniszellen (Σ/Note) — Klasse nach CELL_FLASH_MS entfernt. */
+  function flashResultCells(studentId: number) {
+    clearTimeout(flashTimer);
+    if (flashRowId === studentId) {
+      // Dieselbe Zeile erneut: Klasse kurz zurücknehmen, damit die Animation neu startet.
+      flashRowId = null;
+      requestAnimationFrame(() => {
+        flashRowId = studentId;
+      });
+    } else {
+      flashRowId = studentId;
+    }
+    flashTimer = setTimeout(() => (flashRowId = null), CELL_FLASH_MS);
+  }
+
+  /**
+   * Globaler Fokus-Listener: Solange der Fokus im Suchfeld (Combobox) oder in einer Zelle
+   * der Hinweis-Zeile bleibt, besteht der Hinweis. Wandert der Fokus irgendwohin sonst
+   * (andere Zeile, Klick außerhalb, Dialog, anderes Steuerelement), verschwindet er sofort —
+   * zusätzlich zum Ablauf-Timer (LAST_ROW_HINT_MS).
+   */
+  $effect(() => {
+    function onFocusIn(event: FocusEvent) {
+      if (lastRowHintId === null) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (target.getAttribute("role") === "combobox") return;
+      const ri = Number(target.dataset.row);
+      const row = Number.isInteger(ri) ? rows[ri] : undefined;
+      if (row && row.student_id === lastRowHintId) return;
+      clearTimeout(lastRowHintTimer);
+      lastRowHintId = null;
+    }
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  });
 
   /**
    * Auswahl aus dem Suchfeld: gesperrte Zeile -> nur hervorheben + Badge im Suchfeld-Kontext
@@ -177,7 +260,10 @@
   function handleRowEnd(el: HTMLElement) {
     const ri = Number(el.dataset.row);
     const row = rows[ri];
-    if (row) highlightRow(row.student_id);
+    if (row) {
+      highlightRow(row.student_id);
+      markLastEditedRow(row.student_id);
+    }
     searchRef?.clear();
     searchRef?.focus();
   }
@@ -287,6 +373,12 @@
     }
     return map;
   });
+  // Im Sammelmodus offene Schüler (noch nicht im Sammelmodus erfasst), in Tabellenreihenfolge.
+  const batchOpenIds = $derived(
+    batchMode
+      ? avgRowsSorted.filter((r) => !batchCaptured.has(r.student_id)).map((r) => r.student_id)
+      : [],
+  );
   // Effektive Schwellentabelle der Leistung (pro-Leistungs-Overrides bei 'points' + 'grade').
   const effectiveSchemeThresholds = $derived(
     overview && overview.scheme.kind === "grade"
@@ -299,6 +391,20 @@
       ? effectiveGradeThresholdsLocal(overview.scheme, overview.grade1_from, overview.grade6_upto)
       : null,
   );
+  // Rein lesende Anzeige „Note bei 50 %“: nur bei input_mode 'points' mit gesetztem
+  // max_points und vorhandener Schwellentabelle; sonst null (keine Anzeige). dieselbe
+  // Formel wie die echte Notenberechnung (gradeAtPercentOfMax, gespiegelt zum Backend).
+  const gradeAt50 = $derived.by(() => {
+    const o = overview;
+    if (!o || assessment?.input_mode !== "points") return null;
+    return gradeAtPercentOfMax({
+      maxPoints: o.max_points,
+      percent: 50,
+      scheme: o.scheme,
+      grade1From: o.grade1_from,
+      grade6Upto: o.grade6_upto,
+    });
+  });
   /** Klasse des Edit-Dialogs und daraus abgeleitetes Fach (Migration 0010: Fach folgt aus der Klasse). */
   const editClass = $derived(classes.find((c) => c.id === editClassId) ?? null);
   const editSubject = $derived(
@@ -466,6 +572,11 @@
     return (Math.round(n * 100) / 100).toFixed(2).replace(".", ",");
   }
 
+  /** Ungerundeter Durchschnittswert mit genau zwei Dezimalstellen, deutsche Formatierung (z. B. „1,83“). */
+  function formatAvg2(n: number): string {
+    return n.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
   /**
    * Prozentwirkung einer Gewichtung im Kontext Klasse+Fach des Edit-Dialogs debounced
    * abrufen (replaceWeight = bisherige Gewichtung der Leistung, damit sie ersetzt statt
@@ -618,11 +729,11 @@
         if (seq !== loadSeq) return;
         avgRows = loadedAvgRows;
         avgEntries = loadedAvgEntries;
-        // Eingabepuffer zurücksetzen (Datum default = heute).
-        avgValueDrafts = {};
-        avgDateDrafts = Object.fromEntries(loadedAvgRows.map((r) => [r.student_id, todayIso()]));
-        avgNoteDrafts = {};
         avgError = null;
+        batchMode = false;
+        batchDrafts = {};
+        batchCaptured = new Set();
+        editingGradeId = null;
       } else {
         avgRows = [];
         avgEntries = [];
@@ -699,46 +810,203 @@
 
   // ---------- Durchschnittsleistung: mündliche Einzelnoten (input_mode 'average') ----------
 
-  /**
-   * Erfasst eine mündliche Einzelnote per onBlur der „Note erfassen“-Eingabe (add_grade).
-   * Leer = nichts passiert; ungültiger Wert (nicht auf dem Schema-Raster) -> Fehlermeldung,
-   * Puffer bleibt stehen. Datum/Notiz kommen aus den Nebenfeldern der Zeile (Default: heute).
-   */
-  async function handleAddAvgGrade(studentId: number) {
+  /** Einzelnote lokal in avgEntries einsortieren (chronologisch aufsteigend wie list_exam_grades). */
+  function insertAvgEntry(entry: Grade) {
+    const list = [...(avgEntriesByStudent.get(entry.student_id) ?? []), entry];
+    list.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+    avgEntries = [...avgEntries.filter((g) => g.student_id !== entry.student_id), ...list];
+  }
+
+  /** Durchschnitts-Zeile eines Schülers lokal aus dessen Einzelnoten neu berechnen (kein Reload nötig). */
+  function recomputeAvgRow(studentId: number) {
+    const values = (avgEntriesByStudent.get(studentId) ?? []).map((g) => g.value);
+    const raw = values.length > 0 ? values.reduce((a, b) => a + b, 0) / values.length : null;
+    avgRows = avgRows.map((r) =>
+      r.student_id === studentId
+        ? { ...r, value: raw, average: raw === null ? null : { raw, n_grades: values.length } }
+        : r,
+    );
+  }
+
+  /** Gesamtnotendurchschnitt der Leistung nach einer Änderung neu laden (Backend-Rechnung). */
+  async function refreshGradeAverage() {
+    gradeAverage = await examGradeAverage(assessmentId).catch(() => gradeAverage);
+  }
+
+  /** Öffnet das Modal „Einzelnote erfassen“ für einen Schüler (Datum default = heute). */
+  function openGradeDialog(studentId: number) {
+    gradeDialogStudentId = studentId;
+    gradeDialogValue = "";
+    gradeDialogDate = todayIso();
+    gradeDialogNote = "";
+    gradeDialogError = null;
+    gradeDialogOpen = true;
+  }
+
+  /** Bestätigt das Modal: Note (Pflicht) wird über add_grade gespeichert, Modal schließt. */
+  async function handleGradeDialogSubmit(event: SubmitEvent) {
+    event.preventDefault();
     const current = assessment;
-    if (!current) return;
-    const raw = (avgValueDrafts[studentId] ?? "").trim();
-    if (raw === "") return;
+    const studentId = gradeDialogStudentId;
+    if (!current || studentId === null) return;
+    const raw = gradeDialogValue.trim();
     const scheme = overview?.scheme;
-    const value = scheme ? parseSchemeValueInput(raw, scheme) : null;
+    const value = raw === "" ? null : scheme ? parseSchemeValueInput(raw, scheme) : null;
     if (value === null) {
-      avgError = scheme
-        ? schemeValueError(scheme)
-        : "Notenwert ist ungültig.";
+      gradeDialogError =
+        raw === ""
+          ? "Bitte eine Note eingeben."
+          : scheme
+            ? schemeValueError(scheme)
+            : "Notenwert ist ungültig.";
       return;
     }
-    const date = (avgDateDrafts[studentId] ?? "").trim() || todayIso();
-    const note = (avgNoteDrafts[studentId] ?? "").trim();
+    const date = gradeDialogDate.trim() || todayIso();
+    const note = gradeDialogNote.trim();
     try {
-      await addGrade(current.id, studentId, value, date, note === "" ? null : note);
+      const entry = await addGrade(current.id, studentId, value, date, note === "" ? null : note);
+      gradeDialogOpen = false;
       avgError = null;
       error = null;
-      avgValueDrafts = { ...avgValueDrafts, [studentId]: "" };
-      avgNoteDrafts = { ...avgNoteDrafts, [studentId]: "" };
-      await reload(assessmentId);
+      insertAvgEntry(entry);
+      recomputeAvgRow(studentId);
+      await refreshGradeAverage();
+    } catch (e) {
+      gradeDialogError = errorMessage(e);
+    }
+  }
+
+  /** Löscht eine mündliche Einzelnote (delete_grade) und aktualisiert die Anzeige lokal. */
+  async function handleDeleteAvgGrade(gradeId: number) {
+    try {
+      await deleteGrade(gradeId);
+      const entry = avgEntries.find((g) => g.id === gradeId);
+      avgEntries = avgEntries.filter((g) => g.id !== gradeId);
+      if (entry) recomputeAvgRow(entry.student_id);
+      if (editingGradeId === gradeId) editingGradeId = null;
+      avgError = null;
+      await refreshGradeAverage();
     } catch (e) {
       avgError = errorMessage(e);
     }
   }
 
-  /** Löscht eine mündliche Einzelnote (delete_grade) und lädt die Detailansicht neu. */
-  async function handleDeleteAvgGrade(gradeId: number) {
+  // ---------- Inline-Edit eines Noten-Chips (update_grade) ----------
+
+  /** Chip-Klick: Chip wird zum kleinen Eingabefeld mit dem aktuellen Wert. */
+  function startEditGrade(entry: Grade) {
+    editingGradeId = entry.id;
+    editingGradeValue = formatGrade(entry.value);
+  }
+
+  /** Speichert den Inline-Edit über update_grade; blur oder Enter bestätigt, Escape bricht ab. */
+  async function commitEditGrade(entry: Grade) {
+    editingGradeId = null;
+    const raw = editingGradeValue.trim();
+    if (raw === "") return;
+    const scheme = overview?.scheme;
+    const value = scheme ? parseSchemeValueInput(raw, scheme) : null;
+    if (value === null) {
+      avgError = scheme ? schemeValueError(scheme) : "Notenwert ist ungültig.";
+      return;
+    }
+    if (value === entry.value) return;
     try {
-      await deleteGrade(gradeId);
+      const updated = await updateGrade(entry.id, value);
+      avgEntries = avgEntries.map((g) => (g.id === entry.id ? updated : g));
+      recomputeAvgRow(entry.student_id);
       avgError = null;
-      await reload(assessmentId);
+      error = null;
+      await refreshGradeAverage();
     } catch (e) {
       avgError = errorMessage(e);
+    }
+  }
+
+  function handleEditGradeKeydown(event: KeyboardEvent, entry: Grade) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void commitEditGrade(entry);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      editingGradeId = null;
+    }
+  }
+
+  // ---------- Sammelmodus „Für alle erfassen“ ----------
+
+  /** Startet den Sammelmodus und fokussiert das erste offene Eingabefeld. */
+  function startBatchMode() {
+    batchMode = true;
+    batchDrafts = {};
+    batchCaptured = new Set();
+    avgError = null;
+    queueMicrotask(() => focusBatchInput(batchOpenIds[0] ?? null));
+  }
+
+  /** Beendet den Sammelmodus (Fertig-Button oder letzter offener Schüler). */
+  function endBatchMode() {
+    batchMode = false;
+    batchDrafts = {};
+    batchCaptured = new Set();
+  }
+
+  function focusBatchInput(studentId: number | null) {
+    if (studentId === null) return;
+    document.querySelector<HTMLInputElement>(`input[data-batch-student="${studentId}"]`)?.focus();
+  }
+
+  /** Speichert die Sammelmodus-Note eines Schülers (Datum = heute, Notiz = leer); true = gespeichert. */
+  async function saveBatchGrade(studentId: number): Promise<boolean> {
+    const current = assessment;
+    if (!current) return false;
+    const raw = (batchDrafts[studentId] ?? "").trim();
+    if (raw === "") return false;
+    const scheme = overview?.scheme;
+    const value = scheme ? parseSchemeValueInput(raw, scheme) : null;
+    if (value === null) {
+      avgError = scheme ? schemeValueError(scheme) : "Notenwert ist ungültig.";
+      return false;
+    }
+    try {
+      const entry = await addGrade(current.id, studentId, value, todayIso(), null);
+      batchCaptured = new Set(batchCaptured).add(studentId);
+      batchDrafts = { ...batchDrafts, [studentId]: "" };
+      avgError = null;
+      error = null;
+      insertAvgEntry(entry);
+      recomputeAvgRow(studentId);
+      await refreshGradeAverage();
+      return true;
+    } catch (e) {
+      avgError = errorMessage(e);
+      return false;
+    }
+  }
+
+  /** blur im Sammelmodus: Note speichern, Feld sperrt sich (wird zum Chip). */
+  async function handleBatchBlur(studentId: number) {
+    if (!batchMode || batchCaptured.has(studentId)) return;
+    const saved = await saveBatchGrade(studentId);
+    // Nach dem letzten offenen Schüler (keiner mehr übrig) endet der Sammelmodus automatisch.
+    if (saved && batchOpenIds.length === 0) endBatchMode();
+  }
+
+  /** Enter im Sammelmodus: speichern und ins Eingabefeld der nächsten offenen Zeile springen. */
+  async function handleBatchKeydown(event: KeyboardEvent, studentId: number) {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    if (!batchMode || batchCaptured.has(studentId)) return;
+    // Nächstes offenes Feld VOR dem Speichern bestimmen — danach ist der Schüler bereits
+    // in batchCaptured und steht nicht mehr in batchOpenIds.
+    const openIds = [...batchOpenIds];
+    const nextId = openIds[openIds.indexOf(studentId) + 1] ?? null;
+    const saved = await saveBatchGrade(studentId);
+    if (!saved) return;
+    if (batchOpenIds.length === 0) {
+      endBatchMode();
+    } else {
+      focusBatchInput(nextId);
     }
   }
 
@@ -1104,6 +1372,7 @@
     subjectLabel={subjectName(assessment.subject_id)}
     {headerPercent}
     {gradeAverage}
+    {gradeAt50}
     {avgPerTask}
     {taskStatMode}
     {tasksMaxSum}
@@ -1128,10 +1397,25 @@
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Durchschnittsleistung — mündliche Einzelnoten">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Mündliche Einzelnoten</h2>
-      <span class="text-xs text-muted-foreground">
-        {#if assessment}Gewichtung {formatNumDe(assessment.weighting)}{/if}
-        — alle Einzelnoten gleichgewichtet; die Spalte in der Klassenübersicht zeigt den gerundeten Durchschnitt (mit „*“ bei Rundung)
-      </span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs text-muted-foreground">
+          {#if assessment}Gewichtung {formatNumDe(assessment.weighting)} —{/if}
+          alle Einzelnoten gleichgewichtet; die Klassenübersicht zeigt den ungerundeten Durchschnitt
+        </span>
+        <Button
+          variant={batchMode ? "default" : "outline"}
+          size="sm"
+          onclick={() => (batchMode ? endBatchMode() : startBatchMode())}
+          aria-pressed={batchMode}
+        >
+          {#if batchMode}
+            <CheckIcon /> Fertig
+          {:else}
+            <ListPlusIcon /> Für alle erfassen
+          {/if}
+        </Button>
+        <NameFormatToggle />
+      </div>
     </div>
     {#if avgError}
       <p role="alert" class="border-b px-3 py-2 text-xs text-destructive">{avgError}</p>
@@ -1142,51 +1426,75 @@
           <TableRow class="hover:bg-transparent">
             <TableHead class="h-8 px-2 text-xs">Schüler</TableHead>
             <TableHead class="h-8 px-2 text-right text-xs">Durchschnitt</TableHead>
-            <TableHead class="h-8 px-2 text-xs">Erfasste Einzelnoten</TableHead>
-            <TableHead class="h-8 px-2 text-xs">Note erfassen</TableHead>
+            <TableHead class="h-8 px-2 text-right text-xs">Erfasste Einzelnoten</TableHead>
+            <TableHead class="h-8 w-10 px-2 text-right text-xs">
+              <span class="sr-only">Note erfassen</span>
+            </TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
-          {#each avgRowsSorted as row, ri (row.student_id)}
+          {#each avgRowsSorted as row, i (row.student_id)}
             {@const entries = avgEntriesByStudent.get(row.student_id) ?? []}
-            <TableRow>
+            <TableRow
+              class={i > 0 && i % 5 === 0 ? "border-t-2 border-muted-foreground/50" : undefined}
+            >
               <TableCell class="px-2 py-1 font-medium">
-                {formatStudentName(row, nameMode)}
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                  >
+                    {i + 1}
+                  </span>
+                  <span>{formatStudentName(row, nameMode)}</span>
+                </div>
               </TableCell>
               <TableCell class="px-2 py-1 text-right tabular-nums">
                 {#if row.value !== null}
                   <span class={cn("font-medium", gradeColorClass(row.value))}>
-                    {formatGrade(row.value)}
+                    {formatAvg2(row.value)}
                   </span>
-                  {#if row.average?.is_rounded}
-                    <span
-                      class="text-xs text-muted-foreground"
-                      title={`Gerundet — Rohwert ${formatNumDe(row.average.raw, 2)} (${row.average.n_grades} ${row.average.n_grades === 1 ? "Note" : "Noten"})`}
-                    >*</span>
-                  {/if}
                 {:else}
                   <span class="text-muted-foreground">–</span>
                 {/if}
               </TableCell>
-              <TableCell class="px-2 py-1">
+              <TableCell class="px-2 py-1 text-right">
                 {#if entries.length > 0}
-                  <ul class="flex flex-wrap items-center gap-1">
+                  <ul class="flex flex-wrap justify-end gap-1">
                     {#each entries as entry (entry.id)}
-                      <li class="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-1.5 py-0.5 text-xs tabular-nums">
-                        <span class={gradeColorClass(entry.value)}>{formatGrade(entry.value)}</span>
-                        <span class="text-muted-foreground">{formatDate(entry.date)}</span>
-                        {#if entry.note}
-                          <span class="text-muted-foreground" title={entry.note}>· Notiz</span>
+                      <li class="inline-flex items-center gap-0.5">
+                        {#if editingGradeId === entry.id}
+                          <Input
+                            type="text"
+                            inputmode="decimal"
+                            bind:value={editingGradeValue}
+                            onblur={() => {
+                              if (editingGradeId === entry.id) void commitEditGrade(entry);
+                            }}
+                            onkeydown={(e) => handleEditGradeKeydown(e, entry)}
+                            aria-label={`Einzelnote ${formatGrade(entry.value)} von ${formatStudentName(row, nameMode)} bearbeiten`}
+                            class="h-6 w-14 px-1 text-center text-xs tabular-nums"
+                            autofocus
+                          />
+                        {:else}
+                          <button
+                            type="button"
+                            class="inline-flex h-6 items-center rounded-md border bg-muted/40 px-1.5 text-xs tabular-nums hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                            title={`${formatDate(entry.date)}${entry.note ? ` – ${entry.note}` : ""}`}
+                            aria-label={`Einzelnote ${formatGrade(entry.value)} vom ${formatDate(entry.date)}${entry.note ? `, Notiz: ${entry.note}` : ""} — Klick zum Bearbeiten`}
+                            onclick={() => startEditGrade(entry)}
+                          >
+                            <span class={gradeColorClass(entry.value)}>{formatGrade(entry.value)}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            onclick={() => void handleDeleteAvgGrade(entry.id)}
+                            aria-label={`Einzelnote ${formatGrade(entry.value)} vom ${formatDate(entry.date)} löschen`}
+                            title="Einzelnote löschen"
+                          >
+                            <Trash2Icon class="size-3" />
+                          </button>
                         {/if}
-                        <button
-                          type="button"
-                          class="inline-flex size-4 items-center justify-center rounded-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                          onclick={() => void handleDeleteAvgGrade(entry.id)}
-                          aria-label={`Einzelnote ${formatGrade(entry.value)} vom ${formatDate(entry.date)} löschen`}
-                          title="Einzelnote löschen"
-                        >
-                          <Trash2Icon class="size-3" />
-                        </button>
                       </li>
                     {/each}
                   </ul>
@@ -1194,39 +1502,30 @@
                   <span class="text-xs text-muted-foreground">noch keine</span>
                 {/if}
               </TableCell>
-              <TableCell class="px-2 py-1">
-                <div class="flex flex-wrap items-center gap-1">
+              <TableCell class="px-2 py-1 text-right">
+                {#if batchMode && !batchCaptured.has(row.student_id)}
                   <Input
                     type="text"
                     inputmode="decimal"
                     placeholder="Note"
-                    aria-label={`Mündliche Note für ${formatStudentName(row, nameMode)} erfassen`}
-                    bind:value={avgValueDrafts[row.student_id]}
-                    onblur={() => void handleAddAvgGrade(row.student_id)}
-                    onkeydown={(e) => handleGridKeydown(e, { quarterChars, onRowEnd: handleRowEnd })}
-                    data-row={ri}
-                    data-col={0}
-                    class="h-7 w-16 px-1 text-center tabular-nums"
+                    aria-label={`Mündliche Note für ${formatStudentName(row, nameMode)} (Sammelerfassung)`}
+                    bind:value={batchDrafts[row.student_id]}
+                    onblur={() => void handleBatchBlur(row.student_id)}
+                    onkeydown={(e) => void handleBatchKeydown(e, row.student_id)}
+                    data-batch-student={row.student_id}
+                    class="ml-auto h-7 w-16 px-1 text-center tabular-nums"
                   />
-                  <Input
-                    type="date"
-                    aria-label={`Datum der mündlichen Note für ${formatStudentName(row, nameMode)}`}
-                    bind:value={avgDateDrafts[row.student_id]}
-                    data-row={ri}
-                    data-col={1}
-                    class="h-7 w-36 px-1 text-xs"
-                  />
-                  <Input
-                    type="text"
-                    placeholder="Notiz (optional)"
-                    aria-label={`Notiz zur mündlichen Note für ${formatStudentName(row, nameMode)}`}
-                    bind:value={avgNoteDrafts[row.student_id]}
-                    onblur={() => void handleAddAvgGrade(row.student_id)}
-                    data-row={ri}
-                    data-col={2}
-                    class="h-7 w-32 px-1 text-xs"
-                  />
-                </div>
+                {:else}
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onclick={() => openGradeDialog(row.student_id)}
+                    aria-label={`Einzelnote für ${formatStudentName(row, nameMode)} erfassen`}
+                    title="Einzelnote erfassen"
+                  >
+                    <PlusIcon />
+                  </Button>
+                {/if}
               </TableCell>
             </TableRow>
           {/each}
@@ -1350,27 +1649,7 @@
             <PencilIcon /> Bearbeiten
           </Button>
         {/if}
-        <div
-          class="inline-flex items-center rounded-md border bg-background p-0.5"
-          role="group"
-          aria-label="Namensformat"
-        >
-          {#each nameFormatOptions as option (option.value)}
-            <button
-              type="button"
-              aria-pressed={nameMode === option.value}
-              class={cn(
-                "rounded-[min(var(--radius-md),8px)] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-                nameMode === option.value
-                  ? "bg-primary text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-              onclick={() => (appSettings.nameDisplayMode = option.value)}
-            >
-              {option.label}
-            </button>
-          {/each}
-        </div>
+        <NameFormatToggle />
       </div>
     </div>
     <div class="overflow-x-auto p-3">
@@ -1391,7 +1670,7 @@
       {:else if rows.length === 0}
         <p class="text-sm text-muted-foreground">Keine Schüler in dieser Klasse.</p>
       {:else if overview}
-        <Table>
+        <Table class="points-grid">
           <TableHeader>
             <TableRow class="hover:bg-transparent">
               <TableHead class="h-8 w-8 px-1 text-xs">
@@ -1423,6 +1702,11 @@
                   "transition-colors",
                   locked && "bg-muted/40",
                   highlightStudentId === row.student_id && "bg-primary/10",
+                  // 5er-Gruppierung: nach jedem 5. Schüler (Zeilenindex 5, 10, …) Trennlinie.
+                  ri > 0 && ri % 5 === 0 && "border-t-2 border-muted-foreground/50",
+                  // Hinweis „zuletzt bearbeitet“: Akzent-Füllung + linke Leiste auf den
+                  // Zellen (siehe .row-hint in app.css), koexistiert mit hover.
+                  lastRowHintId === row.student_id && "row-hint",
                 )}
               >
                 <TableCell class="w-8 px-1 py-1 text-center">
@@ -1437,7 +1721,14 @@
                 <TableCell
                   class={cn("px-2 py-1 whitespace-nowrap", locked && "text-muted-foreground")}
                 >
-                  {formatStudentName(row, nameMode)}
+                  <div class="flex items-center gap-1.5">
+                    <span
+                      class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                    >
+                      {ri + 1}
+                    </span>
+                    <span>{formatStudentName(row, nameMode)}</span>
+                  </div>
                 </TableCell>
                 {#each tasks as task, i (task.id)}
                   {@const key = `${row.student_id}:${task.id}`}
@@ -1471,11 +1762,13 @@
                   </TableCell>
                 {/each}
                 {@const overSum = sumOverMax(row)}
+                {@const flashed = flashRowId === row.student_id}
                 <TableCell
                   class={cn(
                     "px-2 py-1 text-right tabular-nums",
                     locked && "text-muted-foreground",
                     overSum && "font-medium text-amber-700 dark:text-amber-400",
+                    flashed && "cell-flash",
                   )}
                   title={overSum && row.sum !== null && pointsDenominator !== null
                     ? `${formatNum(row.sum)}/${formatNum(pointsDenominator)} Punkte (über Maximum)`
@@ -1488,6 +1781,7 @@
                     "px-2 py-1 text-right tabular-nums font-medium",
                     (row.grade === null || locked) && "text-muted-foreground",
                     gradeColorClass(row.grade),
+                    flashed && "cell-flash",
                   )}
                 >
                   {row.grade === null ? "—" : formatGrade(row.grade)}
@@ -1780,6 +2074,65 @@
       {/if}
       <Dialog.Footer>
         <Button type="button" variant="outline" onclick={() => (editOpen = false)}>Abbrechen</Button>
+        <Button type="submit">Speichern</Button>
+      </Dialog.Footer>
+    </form>
+  </Dialog.Content>
+</Dialog.Root>
+
+<Dialog.Root bind:open={gradeDialogOpen}>
+  <Dialog.Content class="sm:max-w-md">
+    <Dialog.Header>
+      <Dialog.Title>Einzelnote erfassen</Dialog.Title>
+      <Dialog.Description>
+        {#if gradeDialogStudentId !== null}
+          Mündliche Einzelnote für {formatStudentName(
+            avgRows.find((r) => r.student_id === gradeDialogStudentId) ?? {
+              student_id: gradeDialogStudentId,
+              first_name: "",
+              last_name: "",
+            },
+            nameMode,
+          )}.
+        {/if}
+      </Dialog.Description>
+    </Dialog.Header>
+    <form class="flex flex-col gap-3" onsubmit={handleGradeDialogSubmit}>
+      <div class="flex flex-col gap-3">
+        <div class="flex flex-col gap-1.5">
+          <Label for="grade-value" class="text-xs text-muted-foreground">Note</Label>
+          <Input
+            id="grade-value"
+            type="text"
+            inputmode="decimal"
+            bind:value={gradeDialogValue}
+            placeholder="z. B. 2,25"
+            required
+            aria-label="Note (Pflicht)"
+            class="h-8 tabular-nums"
+            autofocus
+          />
+        </div>
+        <div class="flex flex-col gap-1.5">
+          <Label for="grade-date" class="text-xs text-muted-foreground">Datum</Label>
+          <Input id="grade-date" type="date" bind:value={gradeDialogDate} required class="h-8" />
+        </div>
+        <div class="flex flex-col gap-1.5">
+          <Label for="grade-note" class="text-xs text-muted-foreground">Notiz</Label>
+          <Input
+            id="grade-note"
+            bind:value={gradeDialogNote}
+            placeholder="optional"
+            aria-label="Notiz (optional)"
+            class="h-8"
+          />
+        </div>
+      </div>
+      {#if gradeDialogError}
+        <p role="alert" class="text-xs text-destructive">{gradeDialogError}</p>
+      {/if}
+      <Dialog.Footer>
+        <Button type="button" variant="outline" onclick={() => (gradeDialogOpen = false)}>Abbrechen</Button>
         <Button type="submit">Speichern</Button>
       </Dialog.Footer>
     </form>

@@ -54,6 +54,16 @@ export const NAME_DISPLAY_MODES = ["firstLast", "lastFirst"] as const;
 export const TASK_STAT_MODES = ["absolute", "relative"] as const;
 export type TaskStatMode = (typeof TASK_STAT_MODES)[number];
 
+/** Dauer des Zeilen-Hinweises „zuletzt bearbeitet“ im Punkte-Raster der Leistungs-Detailansicht
+ *  in Millisekunden (Rahmen in Akzentfarbe nach Abschluss einer Zeile; 18 s, gewünscht waren
+ *  15–20 s). 0 = Hinweis aus. Der Hinweis endet außerdem sofort, sobald der Fokus das
+ *  Suchfeld/Raster in Richtung einer anderen Zeile oder eines anderen Elements verlässt. */
+export const LAST_ROW_HINT_MS = 18000;
+
+/** Dauer des Bestätigungs-Flash auf Summen-/Notenzelle nach Abschluss einer Zeile (ms).
+ *  Muss zur CSS-Animation `cell-flash` in app.css passen (dort 600 ms). */
+export const CELL_FLASH_MS = 600;
+
 type PersistedSettings = {
   startView: StartView;
   accent: Accent;

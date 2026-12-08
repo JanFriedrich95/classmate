@@ -136,23 +136,12 @@ impl InputMode {
     }
 }
 
-/// Ergebnis der Durchschnittsbildung einer Durchschnittsleistung (input_mode 'average'):
-/// `raw` ist das exakte arithmetische Mittel der Einzelnoten, `rounded` der kaufmännisch
-/// auf das 0,25-Raster gerundete Wert (analog der bisherigen linearen Notenformel im
-/// Punkte-Subsystem, `(x * 4).round() / 4`), `is_rounded` markiert, ob gerundet wurde —
-/// die UI kennzeichnet solche Werte (z. B. „*“ mit Rohwert im Tooltip).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct AverageGrade {
-    pub raw: f64,
-    pub rounded: f64,
-    pub is_rounded: bool,
-}
-
-/// Bildet den Durchschnitt über `values` (alle Einzelnoten gleichgewichtet) und rundet
-/// kaufmännisch auf 0,25-Stufen. Nicht-endliche Werte werden ignoriert; bei leerer Menge
-/// (bzw. nur nicht-endlichen Werten) liefert die Funktion `None` — der Schüler zählt dann
-/// als „ohne Note“ (Zelle bleibt NULL).
-pub fn average_grade(values: &[f64]) -> Option<AverageGrade> {
+/// Bildet den Durchschnitt über `values` (alle Einzelnoten gleichgewichtet) — das exakte
+/// arithmetische Mittel, OHNE Rundung auf 0,25-Stufen (die UI zeigt ihn mit zwei
+/// Dezimalstellen an). Nicht-endliche Werte werden ignoriert; bei leerer Menge (bzw. nur
+/// nicht-endlichen Werten) liefert die Funktion `None` — der Schüler zählt dann als
+/// „ohne Note“ (Zelle bleibt NULL).
+pub fn average_grade(values: &[f64]) -> Option<f64> {
     let vals: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if vals.is_empty() {
         return None;
@@ -161,12 +150,7 @@ pub fn average_grade(values: &[f64]) -> Option<AverageGrade> {
     if !raw.is_finite() {
         return None;
     }
-    let rounded = (raw * 4.0).round() / 4.0;
-    Some(AverageGrade {
-        raw,
-        rounded,
-        is_rounded: (rounded - raw).abs() > 1e-9,
-    })
+    Some(raw)
 }
 
 /// Rundung des Prozentwerts VOR der Schwellenabfrage. 'ceil' rundet auf (BW-Sonderfall:
@@ -661,51 +645,25 @@ mod tests {
         assert_eq!(average_grade(&[]), None);
         assert_eq!(average_grade(&[f64::NAN, f64::INFINITY]), None);
         // Nicht-endliche Werte werden ignoriert, endliche zählen.
-        let a = average_grade(&[f64::NAN, 2.0]).unwrap();
-        assert_eq!(a.raw, 2.0);
-        assert_eq!(a.rounded, 2.0);
-        assert!(!a.is_rounded);
+        assert_eq!(average_grade(&[f64::NAN, 2.0]), Some(2.0));
     }
 
     #[test]
-    fn average_grade_exact_raster_values_stay_untouched() {
-        // Exakte 0,25-Rasterwerte bleiben exakt und unmarkiert.
+    fn average_grade_returns_raw_arithmetic_mean_without_rounding() {
+        // Exakte Werte bleiben exakt — es gibt keine 0,25-Rundung mehr.
         for v in [1.0, 2.25, 2.5, 4.75, 6.0] {
-            let a = average_grade(&[v]).unwrap();
-            assert_eq!(a.raw, v);
-            assert_eq!(a.rounded, v);
-            assert!(!a.is_rounded, "{v} darf nicht als gerundet markiert sein");
+            assert_eq!(average_grade(&[v]), Some(v));
         }
-        // (2,0 + 3,0) / 2 = 2,5 — exakt auf dem Raster.
-        let a = average_grade(&[2.0, 3.0]).unwrap();
-        assert_eq!(a.raw, 2.5);
-        assert_eq!(a.rounded, 2.5);
-        assert!(!a.is_rounded);
-    }
-
-    #[test]
-    fn average_grade_rounds_commercially_to_quarter_grid() {
-        // 4,76 -> 4,75 (kaufmännisch: 4,76*4 = 19,04 -> 19 -> 4,75).
-        let a = average_grade(&[4.76]).unwrap();
-        assert_eq!(a.rounded, 4.75);
-        assert!(a.is_rounded);
-        // 4,75 bleibt 4,75.
-        let a = average_grade(&[4.75]).unwrap();
-        assert_eq!(a.rounded, 4.75);
-        assert!(!a.is_rounded);
-        // Grenzfall Halbschritt: 4,875*4 = 19,5 -> kaufmännisch auf 20 -> 5,0.
-        let a = average_grade(&[4.875]).unwrap();
-        assert_eq!(a.rounded, 5.0);
-        assert!(a.is_rounded);
-        // (1,0 + 1,0 + 2,0) / 3 = 1,333.. -> *4 = 5,33 -> 5 -> 1,25.
+        // (2,0 + 3,0) / 2 = 2,5.
+        assert_eq!(average_grade(&[2.0, 3.0]), Some(2.5));
+        // (1,0 + 1,0 + 2,0) / 3 = 1,333.. — Rohwert, NICHT auf 1,25 gerundet.
         let a = average_grade(&[1.0, 1.0, 2.0]).unwrap();
-        assert!((a.raw - 4.0 / 3.0).abs() < 1e-12);
-        assert_eq!(a.rounded, 1.25);
-        assert!(a.is_rounded);
-        // (2,0 + 2,5) / 2 = 2,25 exakt.
-        let a = average_grade(&[2.0, 2.5]).unwrap();
-        assert_eq!(a.rounded, 2.25);
-        assert!(!a.is_rounded);
+        assert!((a - 4.0 / 3.0).abs() < 1e-12);
+        // (2,0 + 2,0 + 3,0) / 3 = 2,333.. — Rohwert, NICHT auf 2,25 gerundet.
+        let a = average_grade(&[2.0, 2.0, 3.0]).unwrap();
+        assert!((a - 7.0 / 3.0).abs() < 1e-12);
+        // 4,76 bleibt 4,76 (keine kaufmännische Rundung auf 4,75).
+        assert_eq!(average_grade(&[4.76]), Some(4.76));
     }
 
     // ---------- Effektive Benotungsschwellen (Overrides, Migration 0008) ----------

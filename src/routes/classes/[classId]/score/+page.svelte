@@ -254,9 +254,18 @@
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {#each studentRows as student (student.student_id)}
-                  <TableRow>
+                {#each studentRows as student, i (student.student_id)}
+                  <TableRow
+                    class={i > 0 && i % 5 === 0 ? "border-t-2 border-muted-foreground/50" : undefined}
+                  >
                     <TableCell class="px-2 py-1">
+                      <div class="flex items-center gap-1.5">
+                        <span
+                          class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                        >
+                          {i + 1}
+                        </span>
+                        <div class="min-w-0 flex-1">
                       <p class="truncate text-sm font-medium" title={`${student.last_name}, ${student.first_name}`}>
                         {student.last_name}, {student.first_name}
                       </p>
@@ -269,6 +278,8 @@
                           <span class="truncate">{student.comment}</span>
                         </p>
                       {/if}
+                        </div>
+                      </div>
                     </TableCell>
                     <TableCell class="px-2 py-1 text-center">
                       <span
@@ -359,10 +370,19 @@
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {#each studentRows as student (student.student_id)}
+                    {#each studentRows as student, i (student.student_id)}
                       {@const row = student.cells}
-                      <TableRow>
+                      <TableRow
+                        class={i > 0 && i % 5 === 0 ? "border-t-2 border-muted-foreground/50" : undefined}
+                      >
                         <TableCell class="px-2 py-1">
+                          <div class="flex items-center gap-1.5">
+                            <span
+                              class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                            >
+                              {i + 1}
+                            </span>
+                            <div class="min-w-0 flex-1">
                           <p class="truncate text-sm" title={`${student.last_name}, ${student.first_name}`}>
                             {student.last_name}, {student.first_name}
                           </p>
@@ -375,6 +395,8 @@
                               <span class="truncate">{student.comment}</span>
                             </p>
                           {/if}
+                            </div>
+                          </div>
                         </TableCell>
                         {#each row as cell, k (data.columns[k].exam_id)}
                           {@const column = data.columns[k]}

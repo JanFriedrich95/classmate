@@ -22,9 +22,20 @@
 //!   gewähltem Namensmodus mit einer Approximation der deutschen Collation
 //!   (`de_collation_key`: case-insensitive, ä/ö/ü → a/o/u, ß → ss).
 //! - **Direktnoten (input_mode 'direct'):** dasselbe Template mit bedingten Abschnitten —
-//!   das Raster hat keine Aufgaben-Spalten, sondern direkt die Note; Notenschlüssel und
-//!   Aufgabenstatistik entfallen, Kennzahlen/Notenspiegel bleiben (Mitgeschrieben zählt
-//!   die direkt erfassten Noten).
+//!   das Raster hat keine Aufgaben-Spalten, sondern direkt die Note; die Schwellenspalte
+//!   der Notentabelle entfällt (nur Note | Anzahl), Kennzahlen bleiben (Mitgeschrieben
+//!   zählt die direkt erfassten Noten).
+//!
+//! **Layout (eine Seite für 10–15 Schüler mit 4–8 Aufgaben):**
+//! - Kopf: Titelzeile „{Art} vom {Datum}“, darunter Laufzeile Klasse · Fach · Art · Datum ·
+//!   Gewichtung; Exportdatum nur in der Seitenfußzeile (Titel · Exportdatum · Seite x / y).
+//! - KPI-Zeile (Notendurchschnitt, erreichbare Punkte, Mitgeschrieben x/y).
+//! - Notenschlüssel MIT Anzahl als eine Tabelle (Note | ab % | Anzahl) in bis zu drei
+//!   nebeneinanderliegenden Spaltenblöcken; Zeilen mit Anzahl 0 dezent, > 0 kräftig;
+//!   Notenspalte optional mit Notenfarben (color_grades).
+//! - Punkte-Raster mit 5er-Gruppierung (kräftigere Linie nach jedem 5. Schüler), „(fehlt)“
+//!   bei Schülern ohne Punkte und summarischer Ø-Fußzeile (je Aufgabe Ø Punkte + Erfasst
+//!   x/y, Klassendurchschnitt unter Σ/%/Note) — die separate Aufgaben-Statistik entfällt.
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,12 +44,12 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use super::score_export::{
-    archived_badge, chip_call, compile_to_pdf, effective_color_expr, prelude, sub_line,
-    write_pdf_file,
+    archived_badge, chip_call, compile_to_pdf, effective_color_expr, level_arrays_typst,
+    sub_line, write_pdf_file, PRELUDE,
 };
 use super::score_format::{
     fmt_date_de, fmt_num_de, fmt_percent, fmt_scheme_value, fmt_weighting_pct, to_fixed,
-    typst_escape,
+    typst_escape, typst_string_escape,
 };
 use super::{
     ExamPointOverviewTask, GradingScheme, class_scheme, exam_effective_thresholds,
@@ -118,14 +129,11 @@ pub(crate) struct ExamExportRow {
     pub grade: Option<f64>,
 }
 
-/// Statistik einer Aufgabe (wie Aufgaben-Statistik der Detailansicht).
+/// Statistik einer Aufgabe für die Ø-Fußzeile des Punkte-Rasters: Ø der eingetragenen
+/// Punkte und Erfasst-Zähler (wie Aufgaben-Statistik der Detailansicht).
 pub(crate) struct ExamTaskStat {
-    pub nr: i64,
-    pub title: Option<String>,
     pub avg: Option<f64>,
-    pub rel: Option<f64>,
     pub count: i64,
-    pub max_points: f64,
 }
 
 /// Alle Daten für den PDF-Export einer Leistung — zusammengebaut aus den bestehenden
@@ -153,8 +161,7 @@ pub(crate) struct ExamExportData {
     pub grade_average: Option<f64>,
     /// Schülerzeilen in Export-Reihenfolge (siehe Modul-Doku zur Sortierung).
     pub rows: Vec<ExamExportRow>,
-    /// Notenspiegel: (Notenwert, Anzahl) — Werte des Schemas, beste Note zuerst (wie UI).
-    pub buckets: Vec<(f64, i64)>,
+    /// Aufgabenstatistik (Ø Punkte, Erfasst-Zähler) — als Ø-Fußzeile im Punkte-Raster.
     pub task_stats: Vec<ExamTaskStat>,
     /// Mitgeschriebene Schüler (Note vorhanden) vs. Gesamtzahl.
     pub mitgeschrieben: i64,
@@ -270,7 +277,7 @@ fn exam_export_data_impl(
         by_student
             .into_iter()
             .filter_map(|(student_id, values)| {
-                average_grade(&values).map(|avg| (student_id, avg.rounded))
+                average_grade(&values).map(|avg| (student_id, avg))
             })
             .collect()
     } else {
@@ -321,35 +328,16 @@ fn exam_export_data_impl(
         sort_rows_de(&mut rows, name_mode);
     }
 
-    // Notenspiegel: Werte des Schemas, beste Note zuerst (grade: aufsteigend, points:
-    // absteigend) — dieselbe Datenquelle wie gradeBuckets der Detailansicht.
-    let mut values: Vec<f64> = ov.scheme.thresholds.iter().map(|t| t.value).collect();
-    values.sort_by(|a, b| {
-        if ov.scheme.kind == SchemeKind::Grade {
-            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
-        }
-    });
-    let buckets: Vec<(f64, i64)> = values
-        .iter()
-        .map(|v| {
-            let count = rows
-                .iter()
-                .filter(|r| r.grade.is_some_and(|g| (g - v).abs() < 1e-9))
-                .count() as i64;
-            (*v, count)
-        })
-        .collect();
     let mitgeschrieben = rows.iter().filter(|r| r.grade.is_some()).count() as i64;
 
-    // Aufgabenstatistik: Ø der eingetragenen Punkte je Aufgabe + Prozent von max (wie UI).
+    // Aufgabenstatistik für die Ø-Fußzeile: Ø der eingetragenen Punkte je Aufgabe +
+    // Erfasst-Zähler (wie Aufgaben-Statistik der Detailansicht).
     let total = rows.len() as i64;
     let task_stats: Vec<ExamTaskStat> = ov
         .tasks
         .iter()
         .enumerate()
-        .map(|(i, task)| {
+        .map(|(i, _task)| {
             let values: Vec<f64> = rows
                 .iter()
                 .filter_map(|r| r.points.get(i).copied().flatten())
@@ -359,17 +347,9 @@ fn exam_export_data_impl(
             } else {
                 Some(values.iter().sum::<f64>() / values.len() as f64)
             };
-            let rel = match avg {
-                Some(a) if task.max_points > 0.0 => Some((a / task.max_points) * 100.0),
-                _ => None,
-            };
             ExamTaskStat {
-                nr: task.nr,
-                title: task.title.clone(),
                 avg,
-                rel,
                 count: values.len() as i64,
-                max_points: task.max_points,
             }
         })
         .collect();
@@ -393,7 +373,6 @@ fn exam_export_data_impl(
         tasks_max_sum,
         grade_average,
         rows,
-        buckets,
         task_stats,
         mitgeschrieben,
         total,
@@ -459,42 +438,52 @@ fn build_exam_typst(data: &ExamExportData, color_grades: bool, stichtag_de: &str
         .clone()
         .unwrap_or_else(|| format!("{} vom {}", data.kind, fmt_date_de(&data.date)));
     let color = effective_color_expr(&data.class_color, &data.subject_color);
-    let mut s = prelude(
-        &format!(
-            "ClassMate — Leistung · {doc_title} · Klasse {}",
-            data.class_name
-        ),
-        &format!(
-            "Leistung · {doc_title} · Klasse {} · {} · Exportdatum: {stichtag_de}",
-            data.class_name, data.subject_name
-        ),
-        stichtag_de,
-    );
+    let mut s = exam_prelude(&doc_title, data, stichtag_de);
 
-    // 1. Kopf: Dokumenttitel als Überschrift, darunter Metadatenzeile
-    //    (Klasse, Fach, Datum, Leistungsart, Gewichtung, Exportdatum).
+    // 1. Kopf: Titelzeile „{Art} vom {Datum}“ (bzw. Thema), darunter eine Laufzeile mit
+    //    Klasse · Fach · Art · Datum · Gewichtung. Kein Exportdatum im Dokumentkörper —
+    //    das steht nur in der Seitenfußzeile.
     s.push_str(&format!("= #dot({color}) {}\n", typst_escape(&doc_title)));
     s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[Klasse {}{} · {} · {} · {} · Gewichtung {} · Exportdatum: {}]\n",
+        "#text(size: 9pt, fill: c-muted)[Klasse {}{} · {} · {} · {} · Gewichtung {}]\n",
         typst_escape(&data.class_name),
         archived_badge(data.class_archived),
         typst_escape(&data.subject_name),
         typst_escape(&data.kind),
         typst_escape(&fmt_date_de(&data.date)),
         typst_escape(&fmt_weighting_pct(data.weighting, data.weight_percent)),
-        typst_escape(stichtag_de),
     ));
 
     build_kennzahlen(data, &mut s);
-    if data.input_mode == InputMode::Points {
-        build_notenschluessel(data, &mut s);
-    }
+    build_grade_overview(data, color_grades, &mut s);
     build_raster(data, color_grades, &mut s);
-    build_notenspiegel(data, color_grades, &mut s);
-    if !data.tasks.is_empty() {
-        build_task_stats(data, &mut s);
-    }
     s
+}
+
+/// Präambel für den Leistungs-Export: dieselbe Basis wie der Score-Export (A4 hochkant,
+/// eingebettete Inter-Fonts, Kopfzeile ab Seite 2), aber mit Fußzeile
+/// „Titel · Exportdatum · Seite x / y“ auf jeder Seite.
+fn exam_prelude(doc_title: &str, data: &ExamExportData, stichtag_de: &str) -> String {
+    let header_line = format!(
+        "{doc_title} · Klasse {} · {}",
+        data.class_name, data.subject_name
+    );
+    let footer = format!(
+        "{} · Exportdatum: {} · Seite #counter(page).display(\"1 / 1\", both: true)",
+        typst_escape(doc_title),
+        typst_escape(stichtag_de)
+    );
+    PRELUDE
+        .replace("@LEVELS@", &level_arrays_typst())
+        .replace(
+            "@TITLE@",
+            &typst_string_escape(&format!(
+                "ClassMate — Leistung · {doc_title} · Klasse {}",
+                data.class_name
+            )),
+        )
+        .replace("@HEADER@", &typst_escape(&header_line))
+        .replace("@FOOTER@", &footer)
 }
 
 /// Kennzahlenzeile (Abschnitt 2): Notendurchschnitt (2 Dezimalstellen, deutsch), Summe der
@@ -527,10 +516,16 @@ fn build_kennzahlen(data: &ExamExportData, s: &mut String) {
     s.push_str(")\n");
 }
 
-/// Notenschlüssel (Abschnitt 3, nur bei berechneten Leistungen wie die Detailansicht): effektive
-/// Schwellen in Kurzform („1 ab 97,5 %“ … „6 bis 0 %“, beste Note zuerst) plus Schema-Name
-/// und erreichbare Punkte.
-fn build_notenschluessel(data: &ExamExportData, s: &mut String) {
+/// Notenschlüssel mit Anzahl (Abschnitt 3): ersetzt die bisher getrennten Tabellen
+/// „Notenschlüssel“ und „Notenspiegel“. Eine Tabelle mit den Spalten Note | ab % | Anzahl,
+/// als bis zu drei nebeneinanderliegende Spaltenblöcke à ceil(n/3) Rasterstufen aufgeteilt
+/// (bei 21 Stufen: 3 Blöcke à 7 Zeilen, also ca. 7–8 Zeilen hoch). Zeilen mit Anzahl 0
+/// sind dezent (c-muted), Zeilen mit Anzahl > 0 normal bis kräftig — auch ohne Farbe
+/// (Schwarzdruck) lesbar. Die schlechteste Stufe behält die Sonderformulierung „bis 0 %“.
+/// Bei gesetztem color_grades trägt die Notenspalte (nur bei Anzahl > 0) die konfigurierten
+/// Notenfarben; ohne die Option bleibt alles schwarz. Bei Direkt-/Durchschnittsnoten
+/// (kein Punkte-Schema) entfällt die Schwellenspalte — dann nur Note | Anzahl.
+fn build_grade_overview(data: &ExamExportData, color_grades: bool, s: &mut String) {
     let mut sorted = data.thresholds.clone();
     sorted.sort_by(|a, b| {
         if data.scheme.kind == SchemeKind::Grade {
@@ -539,6 +534,20 @@ fn build_notenschluessel(data: &ExamExportData, s: &mut String) {
             b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
         }
     });
+    let n = sorted.len();
+    if n == 0 {
+        return;
+    }
+    let blocks = n.min(3);
+    let block_size = n.div_ceil(blocks);
+    let with_pct = data.input_mode == InputMode::Points;
+    let cells_per_block = if with_pct { 3 } else { 2 };
+    let count_of = |v: f64| {
+        data.rows
+            .iter()
+            .filter(|r| r.grade.is_some_and(|g| (g - v).abs() < 1e-9))
+            .count() as i64
+    };
     let reachable = match data.max_points {
         Some(mp) if mp.is_finite() && mp > 0.0 => fmt_num_de(mp, 4),
         _ => fmt_num_de(data.tasks_max_sum, 4),
@@ -549,24 +558,88 @@ fn build_notenschluessel(data: &ExamExportData, s: &mut String) {
         typst_escape(&data.scheme.name),
         typst_escape(&reachable)
     ));
-    s.push_str("#table(\n  columns: (1fr, 1fr),\n  table.header(hcell([Note]), hcell-r([Schwelle])),\n");
-    let last = sorted.len().saturating_sub(1);
-    for (i, (value, min_percent)) in sorted.iter().enumerate() {
-        let label = fmt_scheme_value(data.scheme.kind, Some(*value));
-        let verb = if i == last { "bis" } else { "ab" };
-        s.push_str(&format!(
-            "  table.cell[#text(weight: \"bold\")[{}]],\n  table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{verb} {} %]],\n",
-            typst_escape(&label),
-            typst_escape(&fmt_num_de(*min_percent, 4)),
-        ));
+    let mut cols = String::from("  columns: (");
+    for b in 0..blocks {
+        if b > 0 {
+            cols.push_str(", ");
+        }
+        cols.push_str(if with_pct { "auto, 1fr, auto" } else { "auto, auto" });
+    }
+    cols.push_str("),\n");
+    s.push_str(&format!("#table(\n{cols}"));
+    // Kopfzeile: Spaltenbeschriftung nur im ersten Block, die übrigen Blöcke leer.
+    let mut header = Vec::new();
+    for b in 0..blocks {
+        if b == 0 {
+            if with_pct {
+                header.push("hcell([Note])".to_string());
+                header.push("hcell-r([ab %])".to_string());
+                header.push("hcell-r([Anzahl])".to_string());
+            } else {
+                header.push("hcell([Note])".to_string());
+                header.push("hcell-r([Anzahl])".to_string());
+            }
+        } else {
+            for _ in 0..cells_per_block {
+                header.push("hcell([])".to_string());
+            }
+        }
+    }
+    s.push_str(&format!("  table.header({}),\n", header.join(", ")));
+    let last = n - 1;
+    for r in 0..block_size {
+        let mut cells: Vec<String> = Vec::new();
+        for b in 0..blocks {
+            let idx = b * block_size + r;
+            if idx >= n {
+                for _ in 0..cells_per_block {
+                    cells.push("table.cell([])".to_string());
+                }
+                continue;
+            }
+            let (value, min_percent) = sorted[idx];
+            let count = count_of(value);
+            let muted = count == 0;
+            let label = fmt_scheme_value(data.scheme.kind, Some(value));
+            let note_cell = if muted {
+                format!("#text(fill: c-muted)[{}]", typst_escape(&label))
+            } else if color_grades {
+                chip_call(&data.scheme, Some(value), true)
+            } else {
+                format!("#text(weight: \"bold\")[{}]", typst_escape(&label))
+            };
+            cells.push(format!("table.cell(align: center)[{note_cell}]"));
+            if with_pct {
+                let verb = if idx == last { "bis" } else { "ab" };
+                let pct = format!("{verb} {} %", fmt_num_de(min_percent, 4));
+                let pct_cell = if muted {
+                    format!("#text(size: 8pt, fill: c-muted, features: (\"tnum\",))[{}]", typst_escape(&pct))
+                } else {
+                    format!("#text(size: 8pt, features: (\"tnum\",))[{}]", typst_escape(&pct))
+                };
+                cells.push(format!("table.cell(align: right)[{pct_cell}]"));
+            }
+            let count_cell = if muted {
+                format!("#text(size: 8pt, fill: c-muted, features: (\"tnum\",))[{count}]")
+            } else {
+                format!("#text(size: 8pt, weight: \"bold\", features: (\"tnum\",))[{count}]")
+            };
+            cells.push(format!("table.cell(align: right)[{count_cell}]"));
+        }
+        s.push_str(&format!("  {},\n", cells.join(", ")));
     }
     s.push_str(")\n");
 }
 
 /// Haupttabelle (Abschnitt 4): Punkteraster mit einer Zeile je Schüler. Spalten: Schülername (im
-/// gewählten Namensformat), je Aufgabe die erreichten Punkte (– bei fehlend), Summe,
-/// Prozentwert, Note. Zweite Kopfzeile mit den Max-Punkten je Aufgabe; beide Kopfzeilen
-/// wiederholen sich über table.header auf jeder Folgeseite. Bei Direktnoten ohne
+/// gewählten Namensformat, fehlende Schüler mit „(fehlt)“), je Aufgabe die erreichten Punkte
+/// (– bei fehlend), Summe, Prozentwert, Note. Zweite Kopfzeile mit den Max-Punkten je Aufgabe;
+/// beide Kopfzeilen wiederholen sich über table.header auf jeder Folgeseite. Nach jedem 5.
+/// Schüler eine kräftigere horizontale Linie (5er-Gruppierung). Summarische Fußzeile (table.footer,
+/// wiederholt sich je Seite): je Aufgabe Ø Punkte und Erfasst-Zähler (x/y), unter Σ/%/Note der
+/// Klassendurchschnitt — die separate Aufgaben-Statistik-Tabelle entfällt damit. Bei vielen
+/// Aufgaben werden die Aufgabenspalten auto-skaliert (kleinere Schrift), das Raster bricht
+/// nie mitten in einer Zeile um (Zellen sind global unbreakable). Bei Direktnoten ohne
 /// Aufgaben-Spalten, dafür Note direkt.
 fn build_raster(data: &ExamExportData, color_grades: bool, s: &mut String) {
     let scheme = &data.scheme;
@@ -577,17 +650,29 @@ fn build_raster(data: &ExamExportData, color_grades: bool, s: &mut String) {
             "== Noten (direkt erfasst)\n"
         });
         s.push_str("#table(\n  columns: (1fr, 14%),\n  table.header(hcell([Schüler]), hcell-c([Note])),\n");
-        for row in &data.rows {
+        for (i, row) in data.rows.iter().enumerate() {
             s.push_str(&format!(
                 "  {},\n  table.cell(align: center)[{}],\n",
                 name_cell(row, data.name_mode),
                 chip_call(scheme, row.grade, color_grades)
             ));
+            push_five_group_line(s, i, data.rows.len());
         }
+        // table.footer muss im Markup die letzte Zeile sein (wird je Seite unten wiederholt).
+        s.push_str(&format!("  table.footer({}),\n", raster_footer_cells(data).0));
         s.push_str(")\n");
         return;
     }
 
+    // Auto-Skalierung der Aufgabenspalten: je mehr Aufgaben, desto kleiner die Zellschrift —
+    // das Raster passt so auch mit 8+ Aufgaben in die Breite, ohne umzubrechen.
+    let cell_size = if data.tasks.len() <= 5 {
+        "8pt"
+    } else if data.tasks.len() <= 8 {
+        "7pt"
+    } else {
+        "6pt"
+    };
     s.push_str("== Punkte-Raster\n");
     // Spalten: Name, je Aufgabe 1fr, Summe/Prozent/Note rechts.
     let mut cols = String::from("  columns: (20%");
@@ -618,14 +703,14 @@ fn build_raster(data: &ExamExportData, color_grades: bool, s: &mut String) {
     }
     s.push_str(", hcell([]), hcell([]), hcell([])),\n");
 
-    for row in &data.rows {
+    for (i, row) in data.rows.iter().enumerate() {
         let mut cells = vec![name_cell(row, data.name_mode)];
         for p in &row.points {
             cells.push(format!(
                 "table.cell(align: center)[{}]",
                 match p {
                     Some(v) => format!(
-                        "#text(size: 8pt, features: (\"tnum\",))[{}]",
+                        "#text(size: {cell_size}, features: (\"tnum\",))[{}]",
                         typst_escape(&fmt_num_de(*v, 4))
                     ),
                     None => "#ndash".to_string(),
@@ -636,7 +721,7 @@ fn build_raster(data: &ExamExportData, color_grades: bool, s: &mut String) {
             "table.cell(align: right)[{}]",
             match row.sum {
                 Some(sum) => format!(
-                    "#text(size: 8pt, features: (\"tnum\",))[{}]",
+                    "#text(size: {cell_size}, features: (\"tnum\",))[{}]",
                     typst_escape(&fmt_num_de(sum, 4))
                 ),
                 None => "#ndash".to_string(),
@@ -646,7 +731,7 @@ fn build_raster(data: &ExamExportData, color_grades: bool, s: &mut String) {
             "table.cell(align: right)[{}]",
             match row.percent {
                 Some(p) => format!(
-                    "#text(size: 8pt, features: (\"tnum\",))[{}]",
+                    "#text(size: {cell_size}, features: (\"tnum\",))[{}]",
                     typst_escape(&fmt_percent(Some(p)))
                 ),
                 None => "#ndash".to_string(),
@@ -657,64 +742,86 @@ fn build_raster(data: &ExamExportData, color_grades: bool, s: &mut String) {
             chip_call(scheme, row.grade, color_grades)
         ));
         s.push_str(&format!("  {},\n", cells.join(", ")));
+        push_five_group_line(s, i, data.rows.len());
     }
+    // Summarische Fußzeile: Ø je Aufgabe (Punkte + Erfasst x/y), Klassendurchschnitt unter
+    // Σ/%/Note. table.footer muss im Markup die letzte Zeile sein (wird je Seite wiederholt).
+    s.push_str(&format!("  table.footer({}),\n", raster_footer_cells(data).1));
     s.push_str(")\n");
 }
 
-/// Schülernamens-Zelle (fett, im gewählten Namensformat).
-fn name_cell(row: &ExamExportRow, name_mode: &str) -> String {
-    format!(
-        "table.cell[#text(weight: \"bold\")[{}]]",
-        typst_escape(&format_student_name(&row.first_name, &row.last_name, name_mode))
-    )
-}
-
-/// Notenspiegel (Abschnitt 5): 0,25-stufige Notenverteilung über die Schema-Werte (beste zuerst) als
-/// kompakte Tabelle, plus „Mitgeschrieben“-Zähler — gleiche Datenquelle wie die UI.
-fn build_notenspiegel(data: &ExamExportData, color_grades: bool, s: &mut String) {
-    s.push_str("== Notenspiegel\n");
-    s.push_str("#table(\n  columns: (1fr, 14%),\n  table.header(hcell([Note]), hcell-r([Anzahl])),\n");
-    for (value, count) in &data.buckets {
-        s.push_str(&format!(
-            "  table.cell(align: center)[{}],\n  table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]],\n",
-            chip_call(&data.scheme, Some(*value), color_grades),
-            count,
-        ));
-    }
-    s.push_str(")\n");
-    s.push_str(&format!(
-        "#text(size: 8pt, fill: c-muted)[Mitgeschrieben: {} von {}]\n",
-        data.mitgeschrieben, data.total
-    ));
-}
-
-/// Aufgabenstatistik (Abschnitt 6): Ø Punkte je Aufgabe (Zahlenwert und Prozent von max) sowie
-/// Erfassungs-Zähler — wie in der Detailansicht.
-fn build_task_stats(data: &ExamExportData, s: &mut String) {
-    s.push_str("== Aufgaben-Statistik\n");
-    s.push_str("#table(\n  columns: (1fr, 14%, 14%, 12%, 10%),\n  table.header(hcell([Aufgabe]), hcell-r([Ø Punkte]), hcell-r([% von max]), hcell-r([Erfasst]), hcell-r([Max])),\n");
+/// Summarische Fußzeile des Rasters: „Ø“ in der Namensspalte, je Aufgabe „Ø Punkte (x/y)“,
+/// unter Σ/%/Note der Klassendurchschnitt. Liefert (Direkt/Average-Variante, Punkte-Variante).
+fn raster_footer_cells(data: &ExamExportData) -> (String, String) {
+    let avg_label = |v: Option<f64>| v.map(fmt_avg_de).unwrap_or_else(|| "–".to_string());
+    let sum_avg = {
+        let vals: Vec<f64> = data.rows.iter().filter_map(|r| r.sum).collect();
+        if vals.is_empty() {
+            None
+        } else {
+            Some(vals.iter().sum::<f64>() / vals.len() as f64)
+        }
+    };
+    let pct_avg = {
+        let vals: Vec<f64> = data.rows.iter().filter_map(|r| r.percent).collect();
+        if vals.is_empty() {
+            None
+        } else {
+            Some(vals.iter().sum::<f64>() / vals.len() as f64)
+        }
+    };
+    let head = "table.cell(fill: c-headbg)[#text(size: 8pt, fill: c-headfg, weight: \"bold\")[Ø]]";
+    // Direkt-/Durchschnittsnoten: nur Ø-Notendurchschnitt unter der Note.
+    let direct = format!(
+        "{head}, table.cell(fill: c-headbg, align: center)[#text(size: 8pt, fill: c-headfg)[{}]]",
+        typst_escape(&avg_label(data.grade_average))
+    );
+    // Punkte-Raster: Ø je Aufgabe mit Erfasst-Zähler, dann Σ-Ø, %-Ø, Noten-Ø.
+    let mut cells = vec![head.to_string()];
     for stat in &data.task_stats {
-        let aufgabe = match &stat.title {
-            Some(t) if !t.is_empty() => format!("Aufg. {} — {}", stat.nr, t),
-            _ => format!("Aufg. {}", stat.nr),
-        };
-        let avg = stat.avg.map(fmt_avg_de).unwrap_or_else(|| "–".to_string());
-        let rel = stat
-            .rel
-            .filter(|r| r.is_finite())
-            .map(|r| format!("{} %", r.round() as i64))
-            .unwrap_or_else(|| "–".to_string());
-        s.push_str(&format!(
-            "  table.cell([{}]),\n  table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]],\n  table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]],\n  table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}/{}]],\n  table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]],\n",
-            typst_escape(&aufgabe),
-            typst_escape(&avg),
-            typst_escape(&rel),
+        cells.push(format!(
+            "table.cell(fill: c-headbg, align: center)[#text(size: 7pt, fill: c-headfg)[{} ({}/{})]]",
+            typst_escape(&avg_label(stat.avg)),
             stat.count,
-            data.total,
-            typst_escape(&fmt_num_de(stat.max_points, 4)),
+            data.total
         ));
     }
-    s.push_str(")\n");
+    cells.push(format!(
+        "table.cell(fill: c-headbg, align: right)[#text(size: 7pt, fill: c-headfg, features: (\"tnum\",))[{}]]",
+        typst_escape(&avg_label(sum_avg))
+    ));
+    cells.push(format!(
+        "table.cell(fill: c-headbg, align: right)[#text(size: 7pt, fill: c-headfg, features: (\"tnum\",))[{}]]",
+        typst_escape(&fmt_percent(pct_avg))
+    ));
+    cells.push(format!(
+        "table.cell(fill: c-headbg, align: center)[#text(size: 7pt, fill: c-headfg, weight: \"bold\")[{}]]",
+        typst_escape(&avg_label(data.grade_average))
+    ));
+    (direct, cells.join(", "))
+}
+
+/// Kräftigere horizontale Linie nach jedem 5. Schüler (5er-Gruppierung) — nicht nach der
+/// letzten Zeile (dort trennt ohnehin die Fußzeile bzw. der Tabellenrand).
+fn push_five_group_line(s: &mut String, row_index: usize, row_count: usize) {
+    if (row_index + 1) % 5 == 0 && row_index + 1 < row_count {
+        s.push_str("  table.hline(stroke: 0.9pt + c-headfg),\n");
+    }
+}
+
+/// Schülernamens-Zelle (fett, im gewählten Namensformat); Schüler ohne Punkte (fehlend)
+/// zusätzlich dezent mit „(fehlt)“ — die Datenzellen bleiben Striche.
+fn name_cell(row: &ExamExportRow, name_mode: &str) -> String {
+    let name = format_student_name(&row.first_name, &row.last_name, name_mode);
+    if row.sum.is_none() {
+        format!(
+            "table.cell[#text(weight: \"bold\")[{}] #text(size: 8pt, fill: c-muted)[{}]]",
+            typst_escape(&name),
+            typst_escape("(fehlt)")
+        )
+    } else {
+        format!("table.cell[#text(weight: \"bold\")[{}]]", typst_escape(&name))
+    }
 }
 
 // ---------- Tests ----------
@@ -759,9 +866,16 @@ mod tests {
     #[test]
     fn export_points_exam_content_and_structure() {
         let conn = seeded_points_conn();
+        // Vierter Schüler ohne jegliche Punkte -> „(fehlt)“ im Raster.
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (4, 1, 'Karl', 'Fehl')",
+            [],
+        )
+        .unwrap();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
         let (path, pdf, src) = export_seeded(&conn, "lastFirst", None);
-        // Kopf: Titel (Fallback Art + Datum), Klasse, Fach, Art, Datum, Gewichtung, Exportdatum.
+        // Kopf: Titelzeile (Fallback Art + Datum) + Laufzeile Klasse · Fach · Art · Datum ·
+        // Gewichtung — kein Exportdatum im Körper, das steht nur in der Seitenfußzeile.
         assert!(src.contains("= #dot("), "Überschrift fehlt");
         assert!(src.contains("Klausur vom 10.01.2024"), "Titel-Fallback fehlt");
         assert!(src.contains("Klasse 10a"), "Klasse fehlt");
@@ -769,30 +883,42 @@ mod tests {
         assert!(src.contains("10.01.2024"), "Leistungsdatum fehlt");
         assert!(src.contains("Klausur"), "Leistungsart fehlt");
         assert!(src.contains("Gewichtung 1"), "Gewichtung fehlt");
-        assert!(src.contains("Exportdatum: 29.11.2026"), "Exportdatum fehlt");
+        assert!(src.contains("Exportdatum: 29.11.2026"), "Exportdatum in Fußzeile fehlt");
+        assert!(src.contains("Seite #counter(page).display"), "Seitenzähler in Fußzeile fehlt");
         assert!(!src.contains("Stichtag"), "„Stichtag“ noch im Template");
-        // Kennzahlen: Ø 2,63 (1,0 und 4,25), erreichbare Punkte 40 P, mitgeschrieben 2/3.
+        // Kennzahlen: Ø 2,63 (1,0 und 4,25), erreichbare Punkte 40 P, mitgeschrieben 2/4.
         assert!(src.contains("2,63"), "Notendurchschnitt fehlt: {src}");
         assert!(src.contains("40 P"), "Summe erreichbare Punkte fehlt");
-        assert!(src.contains("2 \\/ 3"), "Mitgeschrieben fehlt");
-        // Notenschlüssel in Kurzform inkl. Schema-Name und erreichbaren Punkten.
+        assert!(src.contains("2 \\/ 4"), "Mitgeschrieben fehlt");
+        // Notenschlüssel MIT Anzahl (ersetzt Schlüssel- und Notenspiegel-Tabelle): eine
+        // Tabelle mit Note | ab % | Anzahl in 3 Spaltenblöcken (21 Stufen à 7 Zeilen).
         assert!(src.contains("== Notenschlüssel"));
         assert!(src.contains("Schema „Noten (1\\-6)“"), "Schema-Name fehlt");
+        assert!(src.contains("hcell-r([Anzahl])"), "Anzahl-Spalte fehlt");
         assert!(src.contains("ab 97,5 %"), "Schwelle Note 1 fehlt: {src}");
         assert!(src.contains("bis 0 %"), "Schwelle Note 6 fehlt: {src}");
-        // Haupttabelle: table.header (wiederholt sich), Max-Punkte-Kopfzeile, Zellen.
+        // 21 Stufen in 3 Blöcken à 7 Zeilen -> 9 Spalten, 7 Datenzeilen (+ Header).
+        assert!(src.contains("columns: (auto, 1fr, auto, auto, 1fr, auto, auto, 1fr, auto)"), "3-Block-Layout fehlt: {src}");
+        // Anzahl > 0 kräftig, Anzahl 0 dezent (c-muted).
+        assert!(src.contains("weight: \"bold\", features: (\"tnum\",))"), "kräftige Anzahl fehlt");
+        assert!(src.contains("fill: c-muted, features"), "dezente 0-Zeilen fehlen");
+        // Alte separate Tabellen entfallen.
+        assert!(!src.contains("== Notenspiegel"), "Notenspiegel noch da");
+        assert!(!src.contains("== Aufgaben-Statistik"), "Aufgaben-Statistik noch da");
+        assert!(!src.contains("Mitgeschrieben: 2 von"), "Mitgeschrieben-Zeile noch da");
+        // Haupttabelle: table.header (wiederholt sich), Max-Punkte-Kopfzeile, Ø-Fußzeile.
         assert!(src.contains("== Punkte-Raster"));
         assert!(src.contains("table.header("));
+        assert!(src.contains("table.footer("), "Ø-Fußzeile fehlt");
+        assert!(src.contains("[Ø]"), "Ø-Beschriftung fehlt");
+        assert!(src.contains("(2/4)"), "Erfasst-Zähler in Ø-Zeile fehlt: {src}");
         assert!(src.contains("Aufg. 1") && src.contains("max 25"));
         assert!(src.contains("Aufg. 2") && src.contains("max 15"));
-        // Noten-Chips: Ada 1,0 (g0), Alan 4,25 (g3); Grace ohne Note -> ndash.
+        // Fehlender Schüler: „(fehlt)“ in der Namensspalte, Datenzellen bleiben Striche.
+        assert!(src.contains("(fehlt)"), "(fehlt)-Kennzeichnung fehlt: {src}");
+        // Noten-Chips: Ada 1,0 (g0), Alan 4,25 (g3); Grace/Karl ohne Note -> ndash.
         assert!(src.contains("#chip(\"1,0\", 0)"), "g0-Chip fehlt");
         assert!(src.contains("#chip(\"4,25\", 3)"), "g3-Chip fehlt");
-        // Notenspiegel + Mitgeschrieben, Aufgabenstatistik.
-        assert!(src.contains("== Notenspiegel"));
-        assert!(src.contains("Mitgeschrieben: 2 von 3"));
-        assert!(src.contains("== Aufgaben-Statistik"));
-        assert!(src.contains("Ø Punkte") && src.contains("% von max"));
         // Datei: .pdf ergänzt, Magic Bytes.
         assert!(path.ends_with("leistung-test.pdf"), "Pfad: {path}");
         assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000);
@@ -853,18 +979,21 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-"));
         let data = exam_export_data_impl(&conn, 2, "lastFirst", None).unwrap();
         let src = build_exam_typst(&data, true, "29.11.2026");
-        // the same template with conditional sections: no task columns / no Notenschlüssel /
-        // no Aufgabenstatistik, but note directly + Kennzahlen + Notenspiegel.
+        // the same template with conditional sections: no task columns / no Schwellenspalte /
+        // no Aufgabenstatistik, but note directly + Kennzahlen + Notenschlüssel mit Anzahl.
         assert!(!src.contains("Punkte-Raster"), "Raster bei Direktnoten noch da");
-        assert!(!src.contains("== Notenschlüssel"), "Notenschlüssel bei Direktnoten noch da");
+        assert!(!src.contains("hcell-r([ab %])"), "Schwellenspalte bei Direktnoten noch da");
         assert!(!src.contains("Aufgaben-Statistik"), "Statistik bei Direktnoten noch da");
         assert!(src.contains("== Noten (direkt erfasst)"));
         assert!(src.contains("#chip(\"2,0\", 1)"), "Direktnote 2,0 fehlt: {src}");
         assert!(src.contains("#chip(\"4,5\", 4)"), "Direktnote 4,5 fehlt: {src}");
-        // Grace ohne Note -> ndash in der Zeile; Ø = 3,25; mitgeschrieben 2/3.
+        // Notenschlüssel-Tabelle ohne Schwellenspalte (Note | Anzahl in Blöcken).
+        assert!(src.contains("== Notenschlüssel"));
+        assert!(src.contains("hcell-r([Anzahl])"));
+        // Grace ohne Note -> ndash in der Zeile; Ø = 3,25 in KPI + Ø-Fußzeile; mitgeschrieben 2/3.
         assert!(src.contains("#ndash"));
         assert!(src.contains("3,25"), "Direkt-Ø fehlt");
-        assert!(src.contains("Mitgeschrieben: 2 von 3"));
+        assert!(src.contains("2 \\/ 3"), "Mitgeschrieben fehlt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -902,6 +1031,70 @@ mod tests {
         assert!(doc.pages().len() > 1, "erwartet mehrseitig, got {}", doc.pages().len());
         // Kopfzeilen (beide Zeilen) sind im table.header und wiederholen sich je Seite.
         assert!(src.contains("table.header("));
+        // 5er-Gruppierung: 3 Seed-Schüler + 60 neue = 63 Zeilen -> kräftigere Linie nach
+        // jedem 5. Schüler, nicht nach der letzten (12×).
+        let hlines = src.matches("table.hline(stroke: 0.9pt + c-headfg)").count();
+        assert_eq!(hlines, 12, "5er-Linien falsch: {hlines}");
+        // Ø-Fußzeile und (fehlt) sind im Raster verankert.
+        assert!(src.contains("table.footer("));
+        let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    /// Beispiel-Export fürs Qualitäts-Gate: 12 Schüler, 6 Aufgaben (max je 10 P), ein
+    /// fehlender Schüler — Ziel: eine Seite, alle Blöcke auf Seite 1.
+    #[test]
+    fn example_export_12_students_6_tasks_fits_one_page() {
+        let conn = seeded_points_conn();
+        // 6 Aufgaben à 10 P (Aufgaben 1+2 bleiben, 3..6 ergänzt; max_points = 60).
+        for i in 3..=6 {
+            conn.execute(
+                "INSERT INTO exam_tasks (id, exam_id, nr, title, max_points) VALUES (?1, 1, ?2, ?3, 10.0)",
+                params![i, i, format!("T{i}")],
+            )
+            .unwrap();
+        }
+        conn.execute("UPDATE exams SET max_points = 60.0 WHERE id = 1", []).unwrap();
+        // 12 Schüler gesamt: 3 bestehende + 9 neue; einer davon ohne Punkte (fehlt).
+        for i in 4..=12 {
+            conn.execute(
+                "INSERT INTO students (id, class_id, first_name, last_name) VALUES (?1, 1, ?2, ?3)",
+                params![i, format!("Vor{i:02}"), format!("Nach{i:02}")],
+            )
+            .unwrap();
+        }
+        // Punkte für alle außer Schüler 12 (fehlt) und Grace (bestehend, unvollständig).
+        for t in 1..=6 {
+            for st in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+                let pts = if st == 1 { 10.0 } else { 5.0 };
+                if t <= 2 && (st == 1 || st == 2) {
+                    continue; // bestehende Punkte aus dem Seed behalten
+                }
+                if t == 1 && st == 3 {
+                    continue; // Grace: nur Aufgabe 1
+                }
+                conn.execute(
+                    "INSERT INTO task_points (task_id, student_id, points) VALUES (?1, ?2, ?3)",
+                    params![t, st, pts],
+                )
+                .unwrap();
+            }
+        }
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+        let data = exam_export_data_impl(&conn, 1, "lastFirst", None).unwrap();
+        let src = build_exam_typst(&data, true, "29.11.2026");
+        let (doc, warnings) = compile_doc(&src).unwrap();
+        assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
+        let pages = doc.pages().len();
+        println!("BEISPIEL-EXPORT: Seitenzahl = {pages}");
+        assert_eq!(pages, 1, "12 Schüler / 6 Aufgaben sollen auf eine Seite passen");
+        // 5er-Linien nach dem 5. und 10. Schüler (nicht nach dem 12. = letzter).
+        let hlines = src.matches("table.hline(stroke: 0.9pt + c-headfg)").count();
+        println!("BEISPIEL-EXPORT: 5er-Linien = {hlines}");
+        assert_eq!(hlines, 2);
+        // Ø-Fußzeile mit Erfasst-Zählern (11/12 erfasst, Schüler 12 fehlt).
+        assert!(src.contains("(11/12)"), "Erfasst-Zähler fehlt: {src}");
+        assert!(src.contains("(fehlt)"), "(fehlt) fehlt: {src}");
         let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
     }

@@ -7,6 +7,7 @@
     addStudent,
     addStudentsBulk,
     classOverview,
+    deleteExamGrade,
     deleteIndividualGrade,
     deleteStudent,
     errorMessage,
@@ -743,6 +744,25 @@
     }
   }
 
+  /**
+   * Löscht die direkt erfasste Note (input_mode 'direct') über delete_exam_grade —
+   * absichtsvoller Löschweg im Raster (onBlur mit leerem Feld stellt nur den alten Wert
+   * wieder her). Bewusst OHNE Bestätigungsdialog, konsistent zum Löschen einzelner
+   * 'average'-Einzelnoten (delete_grade): Das erneute Erfassen der Note ist trivial.
+   * Danach Reload der Übersicht — Zeile fällt in den Amber-Zustand „Note fehlt“, Werte,
+   * Schüler- und Klassenschnitt enthalten die gelöschte Note nicht mehr.
+   */
+  async function handleDeleteDirectGrade(row: ClassOverviewRow, col: ClassOverviewColumn) {
+    try {
+      await deleteExamGrade(col.exam_id, row.student_id);
+      cellError = null;
+      error = null;
+      await reloadClassData(selectedClassId);
+    } catch (e) {
+      cellError = errorMessage(e);
+    }
+  }
+
   // ---------- Kommentare (Migration 0009) ----------
 
   /** Öffnet das Kommentar-Popover eines Schülers (Schülerliste und Raster-Zeile). */
@@ -1097,6 +1117,11 @@
   /** Wert gemäß dem Notenschema der Klasse formatieren (Noten: 1 Nachkommastelle, Punkte: ganz/2 Stellen); „–“ wenn keine vorliegt. */
   function formatGrade(value: number | null): string {
     return formatSchemeValue(selectedScheme?.kind ?? "grade", value);
+  }
+
+  /** Ungerundeter Durchschnittswert (Durchschnittsleistungen) mit genau zwei Dezimalstellen, deutsche Formatierung (z. B. „1,83“). */
+  function formatAvg2De(n: number): string {
+    return n.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
   /**
@@ -1799,6 +1824,9 @@
                         class={cn(
                           "group motion-ui",
                           rowMissing ? MISSING_ROW_CLASS : "hover:bg-muted",
+                          // 5er-Gruppierung: nach jedem 5. Schüler (Zeilenindex 5, 10, …)
+                          // deutlich sichtbare Trennlinie am oberen Rand der Folgezeile.
+                          ri > 0 && ri % 5 === 0 && "border-t-2 border-muted-foreground/50",
                         )}
                       >
                         <!-- Namensspalte in der Zeile: sticky left, opaque bg inkl. Hover-Farbe (bei
@@ -1809,9 +1837,18 @@
                             rowMissing ? MISSING_STICKY_CELL_CLASS : "bg-background group-hover:bg-muted",
                           )}
                         >
+                          <div class="flex items-center gap-1.5">
+                            <!-- Laufende Nummer in der aktuell sichtbaren Reihenfolge (bei
+                                 Sortierung/Filterung ab 1 neu gezählt); feste schmale Spalte
+                                 links vom Namen, Namensspaltenbreite (nameColumnWidth) unberührt. -->
+                            <span
+                              class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                            >
+                              {ri + 1}
+                            </span>
                           {#if editingStudentId === row.student_id}
                             <!-- Inline-Umbenennen direkt in der Zeile (aus dem Drei-Punkte-Menü gestartet). -->
-                            <div class="flex flex-col gap-1">
+                            <div class="flex min-w-0 flex-1 flex-col gap-1">
                               <form
                                 class="flex items-center gap-1"
                                 onsubmit={(e) => {
@@ -1858,7 +1895,7 @@
                               {/if}
                             </div>
                           {:else}
-                          <div class="flex items-center gap-0.5">
+                          <div class="flex min-w-0 flex-1 items-center gap-0.5">
                             <span
                               class="min-w-0 flex-1 truncate"
                               title={`${row.last_name}, ${row.first_name}`}
@@ -1976,6 +2013,7 @@
                             </div>
                           </div>
                           {/if}
+                          </div>
                         </TableCell>
                         {#each overview.columns as col, i (col.exam_id)}
                           {@const cell = row.values[i] ?? null}
@@ -2004,6 +2042,17 @@
                                   )}
                                 />
                                 {#if cell}
+                                  <!-- Note löschen (nur 'direct'): X-Icon bei Hover/Fokus, gleiches
+                                       Icon-Button-Muster wie der Kommentar-Trigger daneben. -->
+                                  <button
+                                    type="button"
+                                    class="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80 group-hover:opacity-60"
+                                    aria-label={`Note löschen: ${row.first_name} ${row.last_name}, ${col.subject_name} ${col.kind}`}
+                                    title="Note löschen"
+                                    onclick={() => void handleDeleteDirectGrade(row, col)}
+                                  >
+                                    <XIcon class="size-3.5" />
+                                  </button>
                                   <!-- Noten-Kommentar (grades.note): Icon bei Hover, Marker-Punkt in der Ecke. -->
                                   <Popover.Root
                                     open={noteOpen[key] ?? false}
@@ -2050,14 +2099,18 @@
                                 : "Berechnete Leistung — Erfassung über die Detailseite der Leistung"}
                             >
                               <div class="relative flex items-center justify-center gap-0.5">
-                                <span class={cn(excluded && "line-through")}>{formatGrade(value)}</span>
-                                {#if cell?.average?.is_rounded}
-                                  <span
-                                    class="text-xs text-muted-foreground"
-                                    title={`Gerundet — Rohwert ${formatNumDe(cell.average.raw, 2)} (${cell.average.n_grades} ${cell.average.n_grades === 1 ? "Note" : "Noten"})`}
-                                    aria-label={`Gerundet — Rohwert ${formatNumDe(cell.average.raw, 2)} (${cell.average.n_grades} Noten)`}
-                                  >*</span>
-                                {/if}
+                                <span
+                                  class={cn(excluded && "line-through")}
+                                  title={col.input_mode === "average" && cell?.average
+                                    ? `Ungerundeter Durchschnitt aus ${cell.average.n_grades} ${cell.average.n_grades === 1 ? "Einzelnote" : "Einzelnoten"}`
+                                    : undefined}
+                                >
+                                  {#if col.input_mode === "average" && cell?.average}
+                                    {formatAvg2De(cell.average.raw)}
+                                  {:else}
+                                    {formatGrade(value)}
+                                  {/if}
+                                </span>
                                 {#if cell}
                                   <Popover.Root
                                     open={noteOpen[key] ?? false}
@@ -2236,11 +2289,18 @@
               </TableRow>
             </TableHeader>
             <TableBody>
-              {#each students as student (student.id)}
-                <TableRow>
+              {#each students as student, i (student.id)}
+                <TableRow
+                  class={i > 0 && i % 5 === 0 ? "border-t-2 border-muted-foreground/50" : undefined}
+                >
                   {#if editingStudentId === student.id}
                     <TableCell class="px-2 py-1">
-                      <div class="flex items-center gap-1">
+                      <div class="flex items-center gap-1.5">
+                        <span
+                          class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                        >
+                          {i + 1}
+                        </span>
                         <Input
                           bind:value={editFirstName}
                           aria-label="Vorname"
@@ -2275,7 +2335,14 @@
                     </TableCell>
                   {:else}
                     <TableCell class="px-2 py-1 whitespace-nowrap">
-                      {student.last_name}, {student.first_name}
+                      <div class="flex items-center gap-1.5">
+                        <span
+                          class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                        >
+                          {i + 1}
+                        </span>
+                        <span>{student.last_name}, {student.first_name}</span>
+                      </div>
                     </TableCell>
                     <TableCell class="px-2 py-1 text-right whitespace-nowrap">
                       <Popover.Root
@@ -2402,9 +2469,21 @@
                 </TableHeader>
                 <TableBody>
                   {#each parsedStudents as student, i (i)}
-                    <TableRow class={!student.valid ? "text-destructive" : undefined}>
+                    <TableRow
+                      class={cn(
+                        !student.valid && "text-destructive",
+                        i > 0 && i % 5 === 0 && "border-t-2 border-muted-foreground/50",
+                      )}
+                    >
                       <TableCell class="px-2 py-1 text-sm">
-                        {student.valid ? student.firstName : student.line}
+                        <div class="flex items-center gap-1.5">
+                          <span
+                            class="w-6 shrink-0 select-none text-right text-xs tabular-nums text-muted-foreground"
+                          >
+                            {i + 1}
+                          </span>
+                          <span>{student.valid ? student.firstName : student.line}</span>
+                        </div>
                       </TableCell>
                       <TableCell class="px-2 py-1 text-sm">
                         {student.valid ? student.lastName : "— fehlerhaft, kein Name trennbar"}

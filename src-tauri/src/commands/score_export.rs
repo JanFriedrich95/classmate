@@ -313,8 +313,9 @@ pub(crate) fn write_pdf_file(target_path: &str, pdf: &[u8]) -> Result<String, St
 
 /// Vordefinierte Farben/Helfer + Seiten-Setup (A4, Kopfzeile ab Seite 2, Fußzeile mit
 /// Exportdatum und Seitenzahlen „x / y“). Platzhalter @TITLE@/@HEADER@/@FOOTER@/@LEVELS@
-/// werden ersetzt.
-const PRELUDE: &str = r##"#let c-ink = rgb("#171717")
+/// werden ersetzt. `pub(crate)`, damit exam_export.rs dieselbe Basis mit eigener Fußzeile
+/// wiederverwenden kann (export_score_pdf selbst bleibt unverändert).
+pub(crate) const PRELUDE: &str = r##"#let c-ink = rgb("#171717")
 #let c-muted = rgb("#737373")
 #let c-cellline = rgb("#e5e5e5")
 #let c-headbg = rgb("#f5f5f5")
@@ -349,7 +350,8 @@ const PRELUDE: &str = r##"#let c-ink = rgb("#171717")
 "##;
 
 /// Farbstufen-Arrays c-gbg/c-gfg als Typst-Definitionen (g0..g5, gespiegelt zu SCORE_COLOR_LEVELS).
-fn level_arrays_typst() -> String {
+/// `pub(crate)` für die eigene Präambel des Leistungs-Exports (exam_export.rs).
+pub(crate) fn level_arrays_typst() -> String {
     let bg: Vec<String> = LEVEL_BG
         .iter()
         .zip(LEVEL_BG_ALPHA.iter())
