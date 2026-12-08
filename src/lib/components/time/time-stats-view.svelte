@@ -4,8 +4,10 @@
   import { formatDuration, monthNameDe, TIME_CATEGORY_LABELS, todayIso } from "$lib/time-utils.js";
   import {
     CATEGORY_CHART_COLORS,
+    categoryDistribution,
     monthlySeries,
     rollingMonthKeys,
+    weeklySeries,
     yearMonthKeys,
     yearsOf,
   } from "$lib/time-charts.js";
@@ -118,6 +120,95 @@
       },
     };
   });
+
+  // --- Donut: nur mit aktivem Zeitraumfilter (Semantik wie Listenansicht) ---
+  const hasDateRange = $derived(Boolean(filter.dateFrom && filter.dateTo));
+  const rangeTotal = $derived(entries.reduce((sum, e) => sum + e.duration_minutes, 0));
+
+  const donutConfig = $derived.by<ChartConfiguration>(() => {
+    const dist = categoryDistribution(entries).filter((d) => d.minutes > 0);
+    return {
+      type: "doughnut",
+      data: {
+        labels: dist.map((d) => TIME_CATEGORY_LABELS[d.category]),
+        datasets: [
+          {
+            data: dist.map((d) => d.minutes),
+            backgroundColor: dist.map((d) => CATEGORY_CHART_COLORS[d.category]),
+            borderColor: theme.tooltipBg,
+            borderWidth: 1,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        cutout: "60%",
+        plugins: {
+          legend: { position: "bottom", labels: { color: theme.tick, boxWidth: 12, boxHeight: 12, usePointStyle: true, pointStyle: "rect" } },
+          tooltip: {
+            backgroundColor: theme.tooltipBg,
+            titleColor: theme.tooltipText,
+            bodyColor: theme.tooltipText,
+            borderColor: theme.tooltipBorder,
+            borderWidth: 1,
+            callbacks: {
+              label: (ctx) => ` ${ctx.label ?? ""}: ${formatDuration(Number(ctx.parsed))}`,
+            },
+          },
+        },
+      },
+    };
+  });
+
+  // --- Wochen-Linienchart: Summe je ISO-Kalenderwoche (Kategorie-Filter wirkt über `entries`) ---
+  const weeks = $derived(weeklySeries(entries));
+
+  const weeklyConfig = $derived.by<ChartConfiguration>(() => {
+    return {
+      type: "line",
+      data: {
+        labels: weeks.map((w) => w.key),
+        datasets: [
+          {
+            label: "Minuten je Woche",
+            data: weeks.map((w) => w.minutes),
+            borderColor: CATEGORY_CHART_COLORS.unterricht,
+            backgroundColor: CATEGORY_CHART_COLORS.unterricht,
+            pointRadius: 3,
+            tension: 0.2,
+            fill: false,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: theme.tooltipBg,
+            titleColor: theme.tooltipText,
+            bodyColor: theme.tooltipText,
+            borderColor: theme.tooltipBorder,
+            borderWidth: 1,
+            callbacks: {
+              label: (ctx) => ` ${formatDuration(Number(ctx.parsed.y))}`,
+            },
+          },
+        },
+        scales: {
+          x: { ticks: { color: theme.tick, maxRotation: 45 }, grid: { color: theme.grid } },
+          y: {
+            beginAtZero: true,
+            title: { display: true, text: "Minuten", color: theme.tick },
+            ticks: { color: theme.tick },
+            grid: { color: theme.grid },
+          },
+        },
+      },
+    };
+  });
 </script>
 
 <div class="space-y-3">
@@ -149,4 +240,37 @@
       </div>
     {/if}
   </section>
+
+  <div class="grid gap-3 lg:grid-cols-2">
+    <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Kategorie-Verteilung im Zeitraum">
+      <h2 class="text-sm font-semibold">Kategorie-Verteilung</h2>
+      {#if !hasDateRange}
+        <p class="text-sm text-muted-foreground">
+          Zeitraum „Von“/„Bis“ in der Filterleiste setzen, um die Verteilung zu sehen.
+        </p>
+      {:else if rangeTotal === 0}
+        <p class="text-sm text-muted-foreground">Keine Einträge im gewählten Zeitraum.</p>
+      {:else}
+        <div class="relative h-64">
+          <TimeChart config={donutConfig} class="absolute inset-0" />
+        </div>
+      {/if}
+    </section>
+
+    <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Summe je Kalenderwoche">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 class="text-sm font-semibold">Summe je Kalenderwoche</h2>
+        {#if filter.category}
+          <span class="text-xs text-muted-foreground">Kategorie: {TIME_CATEGORY_LABELS[filter.category]}</span>
+        {/if}
+      </div>
+      {#if weeks.length === 0}
+        <p class="text-sm text-muted-foreground">Keine Einträge vorhanden.</p>
+      {:else}
+        <div class="relative h-64">
+          <TimeChart config={weeklyConfig} class="absolute inset-0" />
+        </div>
+      {/if}
+    </section>
+  </div>
 </div>
