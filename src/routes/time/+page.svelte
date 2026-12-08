@@ -29,6 +29,7 @@
   import TimeWeekView from "$lib/components/time/time-week-view.svelte";
   import TimeMonthView from "$lib/components/time/time-month-view.svelte";
   import TimeListView from "$lib/components/time/time-list-view.svelte";
+  import TimeStatsView from "$lib/components/time/time-stats-view.svelte";
   import TimeEntryDialog, { type TimeEntryPreset } from "$lib/components/time/time-entry-dialog.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
@@ -41,11 +42,12 @@
   /** Sentinel-Wert der Filter-Selects für „keine Einschränkung“ (Backend: null). */
   const ALL = "all";
 
-  type TimeView = "week" | "month" | "list";
+  type TimeView = "week" | "month" | "list" | "stats";
   const VIEW_OPTIONS: { value: TimeView; label: string }[] = [
     { value: "week", label: "Woche" },
     { value: "month", label: "Monat" },
     { value: "list", label: "Liste" },
+    { value: "stats", label: "Auswertung" },
   ];
 
   let view = $state<TimeView>("week");
@@ -316,7 +318,7 @@
       {/each}
     </div>
     <div class="flex items-center gap-1 justify-self-center">
-      {#if view !== "list"}
+      {#if view === "week" || view === "month"}
         <Button
           variant="outline"
           size="icon-sm"
@@ -338,15 +340,19 @@
         </Button>
       {/if}
     </div>
-    <h2 class="justify-self-end text-sm font-semibold tabular-nums">
-      {view === "month" ? monthLabel : `KW ${weekLabel}`}
-    </h2>
+    {#if view === "week" || view === "month"}
+      <h2 class="justify-self-end text-sm font-semibold tabular-nums">
+        {view === "month" ? monthLabel : `KW ${weekLabel}`}
+      </h2>
+    {/if}
   </div>
 
   {#if view === "week"}
     <TimeWeekView {days} {entries} onEntryClick={handleEntryClick} onSlotClick={handleSlotClick} />
   {:else if view === "month"}
     <TimeMonthView {month} {entries} onDayClick={handleDayClick} />
+  {:else if view === "stats"}
+    <TimeStatsView {entries} filter={currentFilter()} {classes} {subjects} />
   {:else}
     <TimeListView
       {entries}
