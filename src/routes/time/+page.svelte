@@ -199,7 +199,7 @@
    */
   async function handleEntryMove(
     entry: TimeEntry,
-    target: { date: string; start: string; end: string },
+    target: { date: string; start: string; end: string; durationMinutes: number },
   ): Promise<boolean> {
     try {
       const updated = await updateTimeEntry({
@@ -207,7 +207,7 @@
         date: target.date,
         startTime: target.start,
         endTime: target.end,
-        durationMinutes: entry.duration_minutes,
+        durationMinutes: target.durationMinutes,
         category: entry.category,
         classId: entry.class_id,
         subjectId: entry.subject_id,

@@ -11,6 +11,7 @@
     hhmmToMinutes,
     minutesToHhmm,
     moveTargetStart,
+    resizeEdgeMinutes,
     TIME_CATEGORY_LABELS,
     timeWindowMinutes,
     todayIso,
@@ -20,11 +21,12 @@
   import { formatDateShortDe } from "$lib/date-format.js";
   import { cn } from "$lib/utils.js";
 
-  /** Ziel einer Drag-Operation (Move): neuer Tag + neues Zeitfenster. */
+  /** Ziel einer Drag-Operation (Move/Resize): neuer Tag + neues Zeitfenster + Dauer. */
   export type DragTarget = {
     date: string;
     start: string;
     end: string;
+    durationMinutes: number;
     /** true, wenn das Zielfenster von einem anderen Eintrag belegt ist. */
     occupied: boolean;
   };
@@ -56,9 +58,12 @@
 
   type DragState = {
     entry: TimeEntry;
+    mode: "move" | "resize";
+    /** nur bei mode "resize": welche Kante gezogen wird */
+    edge: "top" | "bottom" | null;
     startX: number;
     startY: number;
-    /** Minuten zwischen Pointer und Block-Start (Move) — Dauer bleibt erhalten. */
+    /** Minuten zwischen Pointer und Block-Start (nur Move) — Dauer bleibt erhalten. */
     grabOffset: number;
     /** erst true, wenn die Schwelle überschritten wurde */
     active: boolean;
@@ -146,11 +151,23 @@
 
   function handleBlockPointerDown(event: PointerEvent, entry: TimeEntry) {
     if (event.button !== 0 || busyId !== null || !entry.start_time || !entry.end_time) return;
+    // Ziehpunkt an der Ober-/Unterkante (data-resize) -> Resize, sonst Move.
+    const resizeEdge = (event.target as HTMLElement).dataset?.resize;
+    const mode = resizeEdge === "top" || resizeEdge === "bottom" ? "resize" : "move";
     const el = event.currentTarget as HTMLElement;
     el.setPointerCapture(event.pointerId);
     const col = columnAt(event.clientX, event.clientY);
-    const grabOffset = col ? pointerMinutes(event.clientY, col.el) - hhmmToMinutes(entry.start_time) : 0;
-    drag = { entry, startX: event.clientX, startY: event.clientY, grabOffset, active: false, target: null };
+    const grabOffset = col && mode === "move" ? pointerMinutes(event.clientY, col.el) - hhmmToMinutes(entry.start_time) : 0;
+    drag = {
+      entry,
+      mode,
+      edge: mode === "resize" ? (resizeEdge as "top" | "bottom") : null,
+      startX: event.clientX,
+      startY: event.clientY,
+      grabOffset,
+      active: false,
+      target: null,
+    };
   }
 
   function updateDragTarget(event: PointerEvent) {
@@ -163,6 +180,23 @@
       return;
     }
     const minutes = pointerMinutes(event.clientY, col.el);
+    if (d.mode === "resize") {
+      // Resize bleibt im Tag des Eintrags; Fenster bleibt innerhalb 07:00–19:00.
+      const start0 = hhmmToMinutes(d.entry.start_time!);
+      const end0 = start0 + timeWindowMinutes(d.entry.start_time!, d.entry.end_time!);
+      const edge = d.edge === "top" ? "top" : "bottom";
+      const newEdge = resizeEdgeMinutes(minutes, edge === "top" ? end0 : start0, edge);
+      const startMin = edge === "top" ? newEdge : start0;
+      const endMin = edge === "top" ? end0 : newEdge;
+      d.target = {
+        date: d.entry.date,
+        start: minutesToHhmm(startMin),
+        end: minutesToHhmm(endMin),
+        durationMinutes: endMin - startMin,
+        occupied: false,
+      };
+      return;
+    }
     const duration = d.entry.duration_minutes;
     // Fenster, die nicht mehr in die Skala passen (Mitternachtsfälle), sind nicht per Drag verschiebbar.
     if (duration >= DAY_SPAN_MINUTES) {
@@ -175,6 +209,7 @@
       date: col.day,
       start: minutesToHhmm(startMin),
       end: minutesToHhmm(endMin),
+      durationMinutes: duration,
       occupied: isOccupied(col.day, startMin, endMin, d.entry.id),
     };
   }
@@ -306,6 +341,9 @@
               }}
               title={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)} (bearbeiten)`}
             >
+              <!-- Ziehpunkte zum Vergrößern/Verkleinern (oben/unten, 15-Min-Schritte) -->
+              <div class="absolute inset-x-0 top-0 z-10 h-2 cursor-ns-resize" data-resize="top" aria-hidden="true"></div>
+              <div class="absolute inset-x-0 bottom-0 z-10 h-2 cursor-ns-resize" data-resize="bottom" aria-hidden="true"></div>
               <span class="block truncate font-semibold tabular-nums">
                 {entry.start_time}–{entry.end_time}
               </span>
