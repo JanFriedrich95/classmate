@@ -298,8 +298,24 @@
 </section>
 
 <section aria-label="Ansicht" class="space-y-2">
-  <div class="flex flex-wrap items-center justify-between gap-2">
-    <div class="flex items-center gap-1">
+  <!-- Dreispaltiges Grid (1fr auto 1fr): Der Switcher bleibt links stehen und die
+       Blättern-Buttons bleiben zentriert, auch wenn sie im Listenmodus ausgeblendet
+       sind — der Switcher springt dann nicht nach rechts. -->
+  <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+    <div class="inline-flex justify-self-start rounded-md border bg-muted/40 p-0.5" role="group" aria-label="Ansicht wählen">
+      {#each VIEW_OPTIONS as option (option.value)}
+        <Button
+          variant={view === option.value ? "default" : "ghost"}
+          size="sm"
+          class={cn("h-7 px-2.5 text-xs", view !== option.value && "text-muted-foreground")}
+          aria-pressed={view === option.value}
+          onclick={() => (view = option.value)}
+        >
+          {option.label}
+        </Button>
+      {/each}
+    </div>
+    <div class="flex items-center gap-1 justify-self-center">
       {#if view !== "list"}
         <Button
           variant="outline"
@@ -321,21 +337,8 @@
           <ChevronRightIcon />
         </Button>
       {/if}
-      <div class="ml-2 inline-flex rounded-md border bg-muted/40 p-0.5" role="group" aria-label="Ansicht wählen">
-        {#each VIEW_OPTIONS as option (option.value)}
-          <Button
-            variant={view === option.value ? "default" : "ghost"}
-            size="sm"
-            class={cn("h-7 px-2.5 text-xs", view !== option.value && "text-muted-foreground")}
-            aria-pressed={view === option.value}
-            onclick={() => (view = option.value)}
-          >
-            {option.label}
-          </Button>
-        {/each}
-      </div>
     </div>
-    <h2 class="text-sm font-semibold tabular-nums">
+    <h2 class="justify-self-end text-sm font-semibold tabular-nums">
       {view === "month" ? monthLabel : `KW ${weekLabel}`}
     </h2>
   </div>
