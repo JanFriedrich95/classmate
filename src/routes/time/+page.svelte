@@ -15,23 +15,39 @@
   import { formatDateDe } from "$lib/date-format.js";
   import {
     addDaysIso,
+    firstOfMonth,
+    lastOfMonth,
     mondayOfWeek,
     monthNameDe,
+    monthOfIso,
+    shiftMonth,
     TIME_CATEGORIES,
     TIME_CATEGORY_LABELS,
     todayIso,
     weekDays,
   } from "$lib/time-utils.js";
   import TimeWeekView from "$lib/components/time/time-week-view.svelte";
+  import TimeMonthView from "$lib/components/time/time-month-view.svelte";
+  import TimeListView from "$lib/components/time/time-list-view.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
   import ChevronLeftIcon from "@lucide/svelte/icons/chevron-left";
   import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
+  import { cn } from "$lib/utils.js";
 
   /** Sentinel-Wert der Filter-Selects für „keine Einschränkung“ (Backend: null). */
   const ALL = "all";
+
+  type TimeView = "week" | "month" | "list";
+  const VIEW_OPTIONS: { value: TimeView; label: string }[] = [
+    { value: "week", label: "Woche" },
+    { value: "month", label: "Monat" },
+    { value: "list", label: "Liste" },
+  ];
+
+  let view = $state<TimeView>("week");
 
   // --- Filterzustand (Filterleiste, Semantik = Backend-Filter, alle optional) ---
   let filterDateFrom = $state("");
@@ -48,11 +64,15 @@
   let exams = $state<Exam[]>([]);
   let error = $state<string | null>(null);
 
-  // --- Wochen-Navigation: angezeigte Woche liegt am dateFrom (Default: heute) ---
+  // --- Navigation: angezeigte Woche/Monat liegen am dateFrom (Default: heute) ---
   const weekAnchor = $derived(filterDateFrom || todayIso());
   const days = $derived(weekDays(weekAnchor));
   const weekLabel = $derived(
     `${formatDateDe(days[0])} – ${formatDateDe(days[6])}`,
+  );
+  const month = $derived(monthOfIso(weekAnchor));
+  const monthLabel = $derived(
+    `${monthNameDe(Number(month.slice(5, 7)))} ${month.slice(0, 4)}`,
   );
 
   function shiftWeek(delta: number) {
@@ -62,10 +82,22 @@
     filterDateTo = addDaysIso(next, 6);
   }
 
-  function goToCurrentWeek() {
-    const monday = mondayOfWeek(todayIso());
-    filterDateFrom = monday;
-    filterDateTo = addDaysIso(monday, 6);
+  function shiftMonthBy(delta: number) {
+    const next = shiftMonth(month, delta);
+    filterDateFrom = firstOfMonth(next);
+    filterDateTo = lastOfMonth(next);
+  }
+
+  function goToToday() {
+    if (view === "month") {
+      const current = monthOfIso(todayIso());
+      filterDateFrom = firstOfMonth(current);
+      filterDateTo = lastOfMonth(current);
+    } else {
+      const monday = mondayOfWeek(todayIso());
+      filterDateFrom = monday;
+      filterDateTo = addDaysIso(monday, 6);
+    }
   }
 
   function className(id: number): string {
@@ -137,6 +169,10 @@
 
   function handleSlotClick(_date: string, _start: string, _end: string) {
     // Stufe C: Anlege-Dialog mit vorbefülltem Datum und Zeitfenster öffnen.
+  }
+
+  function handleDayClick(_date: string) {
+    // Stufe C: Anlege-Dialog mit vorbefülltem Datum öffnen.
   }
 </script>
 
@@ -241,23 +277,60 @@
   </div>
 </section>
 
-<section aria-label="Wochenansicht" class="space-y-2">
+<section aria-label="Ansicht" class="space-y-2">
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-1">
-      <Button variant="outline" size="icon-sm" onclick={() => shiftWeek(-1)} aria-label="Vorherige Woche" title="Vorherige Woche">
-        <ChevronLeftIcon />
-      </Button>
-      <Button variant="outline" size="sm" onclick={goToCurrentWeek}>Heute</Button>
-      <Button variant="outline" size="icon-sm" onclick={() => shiftWeek(1)} aria-label="Nächste Woche" title="Nächste Woche">
-        <ChevronRightIcon />
-      </Button>
+      {#if view !== "list"}
+        <Button
+          variant="outline"
+          size="icon-sm"
+          onclick={() => (view === "week" ? shiftWeek(-1) : shiftMonthBy(-1))}
+          aria-label={view === "week" ? "Vorherige Woche" : "Vorheriger Monat"}
+          title={view === "week" ? "Vorherige Woche" : "Vorheriger Monat"}
+        >
+          <ChevronLeftIcon />
+        </Button>
+        <Button variant="outline" size="sm" onclick={goToToday}>Heute</Button>
+        <Button
+          variant="outline"
+          size="icon-sm"
+          onclick={() => (view === "week" ? shiftWeek(1) : shiftMonthBy(1))}
+          aria-label={view === "week" ? "Nächste Woche" : "Nächster Monat"}
+          title={view === "week" ? "Nächste Woche" : "Nächster Monat"}
+        >
+          <ChevronRightIcon />
+        </Button>
+      {/if}
+      <div class="ml-2 inline-flex rounded-md border bg-muted/40 p-0.5" role="group" aria-label="Ansicht wählen">
+        {#each VIEW_OPTIONS as option (option.value)}
+          <Button
+            variant={view === option.value ? "default" : "ghost"}
+            size="sm"
+            class={cn("h-7 px-2.5 text-xs", view !== option.value && "text-muted-foreground")}
+            aria-pressed={view === option.value}
+            onclick={() => (view = option.value)}
+          >
+            {option.label}
+          </Button>
+        {/each}
+      </div>
     </div>
     <h2 class="text-sm font-semibold tabular-nums">
-      KW {weekLabel}
+      {view === "month" ? monthLabel : `KW ${weekLabel}`}
     </h2>
-    <span class="text-xs text-muted-foreground tabular-nums">
-      {monthNameDe(Number(weekAnchor.slice(5, 7)))} {weekAnchor.slice(0, 4)}
-    </span>
   </div>
-  <TimeWeekView {days} {entries} onEntryClick={handleEntryClick} onSlotClick={handleSlotClick} />
+
+  {#if view === "week"}
+    <TimeWeekView {days} {entries} onEntryClick={handleEntryClick} onSlotClick={handleSlotClick} />
+  {:else if view === "month"}
+    <TimeMonthView {month} {entries} onDayClick={handleDayClick} />
+  {:else}
+    <TimeListView
+      {entries}
+      className={className}
+      subjectName={subjectName}
+      examLabel={examLabel}
+      onEntryClick={handleEntryClick}
+    />
+  {/if}
 </section>
