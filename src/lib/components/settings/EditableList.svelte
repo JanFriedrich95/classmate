@@ -14,10 +14,12 @@
   import PlusIcon from "@lucide/svelte/icons/plus";
 
   /**
-   * Gemeinsame Stammdaten-Liste (Fächer, Leistungsarten): direkt editierbare Zeilen
-   * [Drag-Handle] [Icon/Farbe via Slot] [Name inline] [Hoch/Runter] [Löschen], Ghost-Row
-   * zum Anlegen am Listenende. Die sichtbare Reihenfolge IST die Sortierung — sie wird über
-   * reorderItems persistiert (Backend: sort_order = Positionsindex, eine Transaktion).
+   * Gemeinsame Stammdaten-Liste (Fächer, Leistungsarten, Zeiterfassungs-Kategorien):
+   * direkt editierbare Zeilen [Drag-Handle] [Icon/Farbe via Slot] [Name inline]
+   * [Hoch/Runter] [Löschen], Ghost-Row zum Anlegen am Listenende. Die sichtbare
+   * Reihenfolge IST die Sortierung — sie wird über reorderItems persistiert (Backend:
+   * sort_order = Positionsindex, eine Transaktion). Ohne reorderItems (z. B. Kategorien
+   * in ID-Reihenfolge) entfällt die Reorder-UI komplett (kein Drag-Handle, keine Pfeile).
    * Alle Mutationen laufen über die übergebenen Callbacks (bestehende Commands, kein eigener
    * IPC-Layer); Fehler werden als Toast gemeldet.
    */
@@ -51,7 +53,8 @@
     createItem: (name: string) => Promise<void>;
     renameItem: (item: T, name: string) => Promise<void>;
     deleteItem: (item: T) => Promise<void>;
-    reorderItems: (orderedIds: number[]) => Promise<void>;
+    /** Optional: Persistiert eine neue Reihenfolge. Ohne Callback = keine Reorder-UI. */
+    reorderItems?: (orderedIds: number[]) => Promise<void>;
     /** Slot für die feste 24px-Spalte links vom Namen (Icon-Picker, Farbkreis). */
     leading?: Snippet<[{ item: T }]>;
   } = $props();
@@ -182,6 +185,7 @@
   }
 
   async function handleDndFinalize(event: CustomEvent<DndEvent<T>>) {
+    if (!reorderItems) return;
     const newItems = event.detail.items;
     const newIds = newItems.map((item) => item.id);
     const oldIds = items.map((item) => item.id);
@@ -200,6 +204,7 @@
 
   /** Tastatur-Alternative zum Drag&Drop: tauscht zwei Positionen (gleiches reorder-Command). */
   async function moveItem(id: number, direction: -1 | 1) {
+    if (!reorderItems) return;
     const from = dndItems.findIndex((item) => item.id === id);
     const to = from + direction;
     if (from < 0 || to < 0 || to >= dndItems.length) return;
@@ -222,26 +227,87 @@
   </div>
   <div class="p-3">
     {#if dndItems.length > 0}
-      <!-- dnd-Zone: direktes <ul>, weil Svelte-Actions nicht an Komponenten hängen. -->
-      <ul
-        class="flex flex-col"
-        use:dragHandleZone={{ items: dndItems, flipDurationMs: 150 }}
-        onconsider={handleDndConsider}
-        onfinalize={(e) => void handleDndFinalize(e)}
-      >
-        {#each dndItems as item, index (item.id)}
-          <li
-            animate:flip={{ duration: 150 }}
-            class="flex h-10 items-center gap-1 border-b transition-colors hover:bg-muted/50"
-          >
-            <span
-              use:dragHandle
-              class="flex size-6 shrink-0 cursor-grab touch-none items-center justify-center text-muted-foreground"
-              aria-label={`${itemLabel} ${item.name} verschieben`}
-              title="Per Drag-and-Drop verschieben"
+      {#if reorderItems}
+        <!-- dnd-Zone: direktes <ul>, weil Svelte-Actions nicht an Komponenten hängen. -->
+        <ul
+          class="flex flex-col"
+          use:dragHandleZone={{ items: dndItems, flipDurationMs: 150 }}
+          onconsider={handleDndConsider}
+          onfinalize={(e) => void handleDndFinalize(e)}
+        >
+          {#each dndItems as item, index (item.id)}
+            <li
+              animate:flip={{ duration: 150 }}
+              class="flex h-10 items-center gap-1 border-b transition-colors hover:bg-muted/50"
             >
-              <GripVerticalIcon class="size-4" aria-hidden="true" />
-            </span>
+              <span
+                use:dragHandle
+                class="flex size-6 shrink-0 cursor-grab touch-none items-center justify-center text-muted-foreground"
+                aria-label={`${itemLabel} ${item.name} verschieben`}
+                title="Per Drag-and-Drop verschieben"
+              >
+                <GripVerticalIcon class="size-4" aria-hidden="true" />
+              </span>
+              <span class="flex size-6 shrink-0 items-center justify-center">
+                {@render leading?.({ item })}
+              </span>
+              {#if editingId === item.id}
+                <Input
+                  bind:value={editName}
+                  autofocus
+                  class="h-7 flex-1"
+                  aria-label={`${itemLabel} umbenennen`}
+                  onkeydown={(e) => onEditKeydown(e, item)}
+                  onblur={() => void saveEdit(item)}
+                  onfocus={(e) => e.currentTarget.select()}
+                />
+              {:else}
+                <button
+                  type="button"
+                  class="min-w-0 flex-1 truncate rounded-sm px-1 py-1 text-left text-sm outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50"
+                  onclick={() => startEdit(item)}
+                  title={`${itemLabel} ${item.name} umbenennen`}
+                >
+                  {item.name}
+                </button>
+              {/if}
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                disabled={index === 0}
+                onclick={() => void moveItem(item.id, -1)}
+                aria-label={`${itemLabel} ${item.name} nach oben verschieben`}
+                title="Nach oben"
+              >
+                <ArrowUpIcon />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                disabled={index === dndItems.length - 1}
+                onclick={() => void moveItem(item.id, 1)}
+                aria-label={`${itemLabel} ${item.name} nach unten verschieben`}
+                title="Nach unten"
+              >
+                <ArrowDownIcon />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                onclick={() => askDelete(item)}
+                aria-label={`${itemLabel} ${item.name} löschen`}
+                title="Löschen"
+              >
+                <Trash2Icon />
+              </Button>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <!-- Ohne reorderItems: feste Reihenfolge (z. B. ID-Reihenfolge), keine Reorder-UI. -->
+        {#snippet row(item: T)}
+          <li class="flex h-10 items-center gap-1 border-b transition-colors hover:bg-muted/50">
+            <span class="size-6 shrink-0" aria-hidden="true"></span>
             <span class="flex size-6 shrink-0 items-center justify-center">
               {@render leading?.({ item })}
             </span>
@@ -268,26 +334,6 @@
             <Button
               variant="ghost"
               size="icon-xs"
-              disabled={index === 0}
-              onclick={() => void moveItem(item.id, -1)}
-              aria-label={`${itemLabel} ${item.name} nach oben verschieben`}
-              title="Nach oben"
-            >
-              <ArrowUpIcon />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              disabled={index === dndItems.length - 1}
-              onclick={() => void moveItem(item.id, 1)}
-              aria-label={`${itemLabel} ${item.name} nach unten verschieben`}
-              title="Nach unten"
-            >
-              <ArrowDownIcon />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-xs"
               onclick={() => askDelete(item)}
               aria-label={`${itemLabel} ${item.name} löschen`}
               title="Löschen"
@@ -295,8 +341,13 @@
               <Trash2Icon />
             </Button>
           </li>
-        {/each}
-      </ul>
+        {/snippet}
+        <ul class="flex flex-col">
+          {#each dndItems as item (item.id)}
+            {@render row(item)}
+          {/each}
+        </ul>
+      {/if}
     {:else}
       <p class="pb-1 text-sm text-muted-foreground">{emptyText}</p>
     {/if}
