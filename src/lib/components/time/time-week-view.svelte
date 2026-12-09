@@ -77,6 +77,13 @@
   let drag = $state<DragState | null>(null);
   /** ID des Eintrags, für den gerade ein updateTimeEntry läuft (kein Doppel-Drop). */
   let busyId = $state<number | null>(null);
+  /**
+   * true, wenn die letzte Pointer-Geste ein Drag war: Der danach feuernde Click
+   * (Common Ancestor von pointerdown auf dem Block und pointerup evtl. auf der
+   * freien Spalte) darf nicht den Anlege-Dialog öffnen. Wird per setTimeout(0)
+   * zurückgesetzt, falls der Click ausbleibt (z. B. pointerup außerhalb des Fensters).
+   */
+  let suppressClickAfterDrag = false;
   /** Anlege-Hint auf freien Flächen: horizontale Linie an der gerundeten 15-Min-Position. */
   let hint = $state<{ date: string; minutes: number } | null>(null);
 
@@ -148,6 +155,11 @@
   }
 
   function handleSlotClick(event: MouseEvent, date: string) {
+    // Click direkt nach einem Drag: Der Drag endete auf der freien Spalte -> Anlegen unterdrücken.
+    if (suppressClickAfterDrag) {
+      suppressClickAfterDrag = false;
+      return;
+    }
     // Klicks, die von einem Block (oder dessen Edit-Button) stammen, nicht als Anlegen werten.
     if ((event.target as HTMLElement).closest("[data-time-block]")) return;
     const target = event.currentTarget as HTMLElement;
@@ -290,6 +302,11 @@
     const target = d.active ? (computeDragTarget(event.clientX, event.clientY) ?? d.target) : null;
     drag = null;
     if (!d.active) return; // Geste war ein Klick, kein Drag
+    // War ein Drag: der Folge-Click (pointerup evtl. auf freier Fläche) darf nicht Anlegen auslösen.
+    suppressClickAfterDrag = true;
+    setTimeout(() => {
+      suppressClickAfterDrag = false;
+    }, 0);
     if (!target) return; // außerhalb des Rasters abgelegt -> Abbruch, Block bleibt stehen
     if (target.occupied) {
       showToast("Hier liegt bereits ein Eintrag");
