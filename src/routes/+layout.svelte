@@ -9,11 +9,7 @@
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { loadQuarterChars } from "$lib/quarter-chars.svelte.js";
   import { cn } from "$lib/utils.js";
-  // App-Logo als Inline-SVG (fill="currentColor" im Asset): ?raw liefert den rohen
-  // SVG-Quelltext (?inline würde eine Data-URI liefern, die als Text rendern würde).
-  // Über text-primary erbt das SVG currentColor und folgt damit Light/Dark-Mode und
-  // Akzentfarbenwechsel.
-  import logoSvg from "$lib/assets/logo.svg?raw";
+  import { routeTitle } from "$lib/route-title.js";
 
   let { children } = $props();
 
@@ -36,6 +32,8 @@
   const containerClass = $derived(
     cn("mx-auto w-full px-6", fullWidthPage ? "max-w-none" : "max-w-6xl"),
   );
+  // Kontext der aktuellen Route als Titel der Titelleiste (null -> kein Titel).
+  const title = $derived(routeTitle(page.url.pathname));
 </script>
 
 <ModeWatcher />
@@ -45,14 +43,10 @@
     <!-- Sticky-Header der Content-Area: halbtransparent + backdrop-blur für Layering-Effekt beim Scrollen. -->
     <header class="sticky top-0 z-40 border-b bg-background/80 backdrop-blur">
       <div class={cn(containerClass, "flex h-12 items-center justify-between")}>
-        <span class="flex items-center gap-2 text-sm font-semibold tracking-tight">
-          <span
-            class="inline-block size-6 shrink-0 text-primary [&>svg]:block [&>svg]:size-full"
-            aria-hidden="true"
-          >{@html logoSvg}</span>
-          ClassMate
-        </span>
-        <div class="flex items-center gap-2">
+        {#if title}
+          <span class="text-sm font-medium text-foreground">{title}</span>
+        {/if}
+        <div class="ml-auto flex items-center gap-2">
           <Sidebar.Trigger
             aria-label="Sidebar ein- oder ausklappen"
             title="Sidebar umschalten"

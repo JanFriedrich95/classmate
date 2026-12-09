@@ -270,7 +270,7 @@
       <!-- CM-Monogramm als Mark-Element (28 px); im eingeklappten Icon-Modus mittig sichtbar. -->
       <CmMonogram class="size-7 group-data-[collapsible=icon]:mx-auto" />
       <span class="px-1 text-xs font-semibold text-muted-foreground group-data-[collapsible=icon]:hidden">
-        Navigation
+        ClassMate
       </span>
       <Button
         variant="ghost"
