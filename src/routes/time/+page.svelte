@@ -40,6 +40,7 @@
   import * as Select from "$lib/components/ui/select/index.js";
   import ChevronLeftIcon from "@lucide/svelte/icons/chevron-left";
   import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
+  import PlusIcon from "@lucide/svelte/icons/plus";
   import { cn } from "$lib/utils.js";
 
   /** Sentinel-Wert der Filter-Selects für „keine Einschränkung“ (Backend: null). */
@@ -229,6 +230,20 @@
     dialogMode = "create";
     dialogOpen = true;
   }
+
+  /**
+   * Toolbar-Button „Neuer Eintrag“ (nur Wochenansicht): Anlege-Dialog ohne Zeitfenster.
+   * Datum = heute, falls heute in der angezeigten Woche liegt, sonst der Montag der Woche.
+   */
+  function handleToolbarCreate() {
+    const today = todayIso();
+    const monday = mondayOfWeek(weekAnchor);
+    const sunday = addDaysIso(monday, 6);
+    editingEntry = null;
+    createPreset = { date: today >= monday && today <= sunday ? today : monday };
+    dialogMode = "create";
+    dialogOpen = true;
+  }
 </script>
 
 <svelte:head>
@@ -373,11 +388,19 @@
         </Button>
       {/if}
     </div>
-    {#if view === "week" || view === "month"}
-      <h2 class="justify-self-end text-sm font-semibold tabular-nums">
-        {view === "month" ? monthLabel : `KW ${weekLabel}`}
-      </h2>
-    {/if}
+    <div class="flex items-center gap-2 justify-self-end">
+      {#if view === "week"}
+        <Button variant="default" size="sm" class="h-7 px-2.5 text-xs" onclick={handleToolbarCreate}>
+          <PlusIcon />
+          Neuer Eintrag
+        </Button>
+      {/if}
+      {#if view === "week" || view === "month"}
+        <h2 class="text-sm font-semibold tabular-nums">
+          {view === "month" ? monthLabel : `KW ${weekLabel}`}
+        </h2>
+      {/if}
+    </div>
   </div>
 
   {#if view === "week"}
