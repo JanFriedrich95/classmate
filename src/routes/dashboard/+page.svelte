@@ -130,26 +130,29 @@
       <Settings2Icon class="size-4" />
     </DropdownMenu.Trigger>
     <DropdownMenu.Content align="end" class="w-56">
-      <DropdownMenu.Label>Widgets anpassen</DropdownMenu.Label>
-      <DropdownMenu.Separator />
-      {#each menuKeys as key (key)}
-        {@const def = DASHBOARD_WIDGET_DEFS[key]}
-        <!-- closeOnSelect=false: Menü bleibt beim Umschalten offen -->
-        <DropdownMenu.Item
-          closeOnSelect={false}
-          onclick={() => void setDashboardWidgetVisible(key, !dashboardWidgets.isVisible(key))}
-        >
-          <span class="flex-1">{def.title}</span>
-          <!-- rein visuell: Klick läuft auf den Menü-Eintrag durch -->
-          <Switch
-            checked={dashboardWidgets.isVisible(key)}
-            size="sm"
-            tabindex={-1}
-            class="pointer-events-none"
-            aria-label={`${def.title} einblenden`}
-          />
-        </DropdownMenu.Item>
-      {/each}
+      <!-- Group-Pflicht: bits-ui verlangt für Label (GroupHeading) einen Menu.Group-Kontext -->
+      <DropdownMenu.Group>
+        <DropdownMenu.Label>Widgets anpassen</DropdownMenu.Label>
+        <DropdownMenu.Separator />
+        {#each menuKeys as key (key)}
+          {@const def = DASHBOARD_WIDGET_DEFS[key]}
+          <!-- closeOnSelect=false: Menü bleibt beim Umschalten offen -->
+          <DropdownMenu.Item
+            closeOnSelect={false}
+            onclick={() => void setDashboardWidgetVisible(key, !dashboardWidgets.isVisible(key))}
+          >
+            <span class="flex-1">{def.title}</span>
+            <!-- rein visuell: Klick läuft auf den Menü-Eintrag durch -->
+            <Switch
+              checked={dashboardWidgets.isVisible(key)}
+              size="sm"
+              tabindex={-1}
+              class="pointer-events-none"
+              aria-label={`${def.title} einblenden`}
+            />
+          </DropdownMenu.Item>
+        {/each}
+      </DropdownMenu.Group>
     </DropdownMenu.Content>
   </DropdownMenu.Root>
 </div>
