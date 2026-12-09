@@ -1236,17 +1236,24 @@ export interface DashboardRecentGrade {
   date: string;
 }
 
+/** Eine Leistungsart mit ihrer Notenzahl in der Notenbasis einer Klasse. */
+export interface GradeBasisKind {
+  /**
+   * Leistungsart der zugehörigen Leistung (exams.kind) bzw. Notentyp der Einzelnote
+   * (grades.grade_type, wenn exam_id null).
+   */
+  name: string;
+  count: number;
+}
+
 /** Notenbasis einer aktiven Klasse für den Dashboard-Hinweisstreifen. */
 export interface GradeBasis {
   class_id: number;
-  /** Noten mit exam_id != null (Klassenarbeitsnoten). */
-  exam_grade_count: number;
-  /** Einzelnoten mit grade_type "muendlich". */
-  muendlich_count: number;
-  /** Einzelnoten mit grade_type "heft". */
-  heft_count: number;
-  /** Einzelnoten mit grade_type "sonstige". */
-  sonstige_count: number;
+  /**
+   * Noten je Leistungsart (nur count > 0), sortiert nach name — die sichtbare
+   * Reihenfolge nach den Stammdaten-Leistungsarten (listExamKinds) macht das Frontend.
+   */
+  kinds: GradeBasisKind[];
   /** Schülerzahl der Klasse (wie in DashboardClass.student_count). */
   student_count: number;
 }

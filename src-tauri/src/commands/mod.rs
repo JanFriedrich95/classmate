@@ -544,23 +544,27 @@ pub struct DashboardRecentGrade {
     pub date: String,
 }
 
-/// Notenbasis einer aktiven Klasse für den Dashboard-Hinweisstreifen: KA-Noten
-/// (exam_id NOT NULL) und Einzelnoten (exam_id IS NULL) je Notentyp. Zählen nur Noten
-/// des Halbjahres, das aus `today` abgeleitet wird, wenn das Halbjahres-Feature aktiv
-/// ist; sonst alle Noten (Datumbezug: grades.date, nicht exams.date).
+/// Notenbasis einer aktiven Klasse für den Dashboard-Hinweisstreifen: Noten je
+/// Leistungsart. Zählen nur Noten des Halbjahres, das aus `today` abgeleitet wird,
+/// wenn das Halbjahres-Feature aktiv ist; sonst alle Noten (Datumbezug: grades.date,
+/// nicht exams.date).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GradeBasis {
     pub class_id: i64,
-    /// Noten mit exam_id != NULL (Klassenarbeitsnoten).
-    pub exam_grade_count: i64,
-    /// Einzelnoten mit grade_type 'muendlich'.
-    pub muendlich_count: i64,
-    /// Einzelnoten mit grade_type 'heft'.
-    pub heft_count: i64,
-    /// Einzelnoten mit grade_type 'sonstige'.
-    pub sonstige_count: i64,
+    /// Noten je Leistungsart (nur count > 0), sortiert nach name — die sichtbare
+    /// Reihenfolge nach den Stammdaten-Leistungsarten (exam_kinds) macht das Frontend.
+    pub kinds: Vec<GradeBasisKind>,
     /// Schülerzahl der Klasse (wie in DashboardClass.student_count).
     pub student_count: i64,
+}
+
+/// Eine Leistungsart mit ihrer Notenzahl in der Notenbasis einer Klasse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GradeBasisKind {
+    /// Leistungsart der zugehörigen Leistung (exams.kind) bzw. Notentyp der
+    /// Einzelnote (grades.grade_type, wenn exam_id NULL).
+    pub name: String,
+    pub count: i64,
 }
 
 /// Summe der erfassten Minuten je Zeiterfassungs-Kategorie für eine Kalenderwoche.
@@ -6225,10 +6229,12 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
         .map_err(to_err)?;
     drop(stmt);
 
-    // Notenbasis je aktiver Klasse: KA-Noten (exam_id NOT NULL) und Einzelnoten je
-    // grade_type. Halbjahres-Filter: nur wenn das Feature aktiv ist, zählen ausschließlich
-    // Noten des Halbjahres, das aus `today` abgeleitet wird — die Ableitung läuft zentral
-    // über term_of_date (Datumbezug: grades.date, nicht exams.date), kein Inline-Vergleich.
+    // Notenbasis je aktiver Klasse: Noten je Leistungsart — COALESCE(exams.kind,
+    // grades.grade_type), also die Stammdaten-Leistungsart der Leistung bzw. der
+    // Notentyp einer Einzelnote ohne Leistung. Halbjahres-Filter: nur wenn das
+    // Feature aktiv ist, zählen ausschließlich Noten des Halbjahres, das aus `today`
+    // abgeleitet wird — die Ableitung läuft zentral über term_of_date (Datumbezug:
+    // grades.date, nicht exams.date), kein Inline-Vergleich.
     let term_settings = terms::load_term_settings(conn)?;
     let term_filter = if term_settings.enabled {
         let today_term = term_of_date(&today, &term_settings.boundary);
@@ -6239,53 +6245,57 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
     let grade_basis_label = term_filter
         .as_ref()
         .map(|(t, _)| t.label_de().to_string());
-    let mut counts_by_class: HashMap<i64, [i64; 5]> = HashMap::new();
+    let mut counts_by_class: HashMap<i64, HashMap<String, i64>> = HashMap::new();
     let mut stmt = conn
         .prepare(
-            "SELECT g.class_id, g.exam_id, g.grade_type, g.date
+            "SELECT g.class_id, COALESCE(ex.kind, g.grade_type), g.date
              FROM grades g
-             JOIN classes c ON c.id = g.class_id AND c.archived = 0",
+             JOIN classes c ON c.id = g.class_id AND c.archived = 0
+             LEFT JOIN exams ex ON ex.id = g.exam_id",
         )
         .map_err(to_err)?;
     let basis_rows = stmt
         .query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
             ))
         })
         .map_err(to_err)?;
     for row in basis_rows {
-        let (class_id, exam_id, grade_type, date) = row.map_err(to_err)?;
+        let (class_id, kind, date) = row.map_err(to_err)?;
         if let Some((today_term, boundary)) = &term_filter
             && term_of_date(&date, boundary) != *today_term
         {
             continue;
         }
-        let counts = counts_by_class.entry(class_id).or_insert([0; 5]);
-        if exam_id.is_some() {
-            counts[0] += 1; // KA-Note
-        } else {
-            match grade_type.as_str() {
-                "muendlich" => counts[1] += 1,
-                "heft" => counts[2] += 1,
-                _ => counts[3] += 1, // 'sonstige' (CHECK-Constraint erlaubt nur die drei Typen)
-            }
-        }
+        *counts_by_class
+            .entry(class_id)
+            .or_default()
+            .entry(kind)
+            .or_insert(0) += 1;
     }
     drop(stmt);
     let grade_basis = classes
         .iter()
         .map(|c| {
-            let counts = counts_by_class.get(&c.class_id).copied().unwrap_or([0; 5]);
+            let mut kinds: Vec<GradeBasisKind> = counts_by_class
+                .get(&c.class_id)
+                .map(|by_kind| {
+                    by_kind
+                        .iter()
+                        .map(|(name, count)| GradeBasisKind {
+                            name: name.clone(),
+                            count: *count,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            kinds.sort_by(|a, b| a.name.cmp(&b.name));
             GradeBasis {
                 class_id: c.class_id,
-                exam_grade_count: counts[0],
-                muendlich_count: counts[1],
-                heft_count: counts[2],
-                sonstige_count: counts[3],
+                kinds,
                 student_count: c.student_count,
             }
         })
@@ -10743,19 +10753,16 @@ mod tests {
         // Gleiche Reihenfolge wie classes (10a, 10b).
         let a = &summary.grade_basis[0];
         assert_eq!(a.class_id, 1);
-        // 10a: drei KA-Noten (IDs 1, 2, 3), keine Einzelnoten, 2 Schüler.
-        assert_eq!(a.exam_grade_count, 3);
-        assert_eq!(a.muendlich_count, 0);
-        assert_eq!(a.heft_count, 0);
-        assert_eq!(a.sonstige_count, 0);
+        // 10a: Noten je Leistungsart — Klausur 2 (Noten 1, 2 an KA 1), Test 1 (Note 3
+        // an KA 2); kinds sortiert nach name. 2 Schüler.
+        let a_kinds: Vec<(&str, i64)> = a.kinds.iter().map(|k| (k.name.as_str(), k.count)).collect();
+        assert_eq!(a_kinds, vec![("Klausur", 2), ("Test", 1)]);
         assert_eq!(a.student_count, 2);
         let b = &summary.grade_basis[1];
         assert_eq!(b.class_id, 2);
-        // 10b: eine Einzelnote heft (Grace), keine KA-Noten, 1 Schüler.
-        assert_eq!(b.exam_grade_count, 0);
-        assert_eq!(b.muendlich_count, 0);
-        assert_eq!(b.heft_count, 1);
-        assert_eq!(b.sonstige_count, 0);
+        // 10b: eine Einzelnote heft (Grace, kein exam_id -> grade_type als Art), 1 Schüler.
+        let b_kinds: Vec<(&str, i64)> = b.kinds.iter().map(|k| (k.name.as_str(), k.count)).collect();
+        assert_eq!(b_kinds, vec![("heft", 1)]);
         assert_eq!(b.student_count, 1);
     }
 
@@ -10765,34 +10772,35 @@ mod tests {
         crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
 
         // Heute 2024-06-10 -> HJ2 (Default-Grenze 01-31: HJ2 = 01.02.–31.07.).
-        // Zählen nur Noten mit grades.date im HJ2: KA-Note 3 (2024-06-10) und die
-        // Heft-Note von Grace (2024-06-01); die KA1-Noten (2024-01-10, HJ1) nicht.
+        // Zählen nur Noten mit grades.date im HJ2: Note 3 (2024-06-10, Test) und die
+        // Heft-Note von Grace (2024-06-01); die Klausur-Noten 1/2 (2024-01-10, HJ1) nicht.
         let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
         assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 2"));
         let a = &summary.grade_basis[0];
-        assert_eq!(a.exam_grade_count, 1);
-        assert_eq!(a.heft_count, 0);
+        let a_kinds: Vec<(&str, i64)> = a.kinds.iter().map(|k| (k.name.as_str(), k.count)).collect();
+        assert_eq!(a_kinds, vec![("Test", 1)]);
         let b = &summary.grade_basis[1];
-        assert_eq!(b.exam_grade_count, 0);
-        assert_eq!(b.heft_count, 1);
+        let b_kinds: Vec<(&str, i64)> = b.kinds.iter().map(|k| (k.name.as_str(), k.count)).collect();
+        assert_eq!(b_kinds, vec![("heft", 1)]);
 
-        // Heute 2024-11-15 -> HJ1 (August–Januar). Jetzt zählen nur die KA1-Noten
-        // (2024-01-10, HJ1); KA-Note 3 (2024-06-10) und die Heft-Note (2024-06-01, HJ2) nicht.
+        // Heute 2024-11-15 -> HJ1 (August–Januar). Jetzt zählen nur die Klausur-Noten
+        // 1/2 (2024-01-10, HJ1); Test-Note 3 (2024-06-10) und die Heft-Note (2024-06-01, HJ2) nicht.
         let summary = dashboard_summary_impl(&conn, "2024-11-15").unwrap();
         assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 1"));
         let a = &summary.grade_basis[0];
-        assert_eq!(a.exam_grade_count, 2);
-        let b = &summary.grade_basis[1];
-        assert_eq!(b.heft_count, 0);
-        assert_eq!(b.exam_grade_count, 0);
+        let a_kinds: Vec<(&str, i64)> = a.kinds.iter().map(|k| (k.name.as_str(), k.count)).collect();
+        assert_eq!(a_kinds, vec![("Klausur", 2)]);
+        assert!(summary.grade_basis[1].kinds.is_empty());
 
         // Grenztag: heute 2025-01-31 liegt noch im HJ1, 2025-02-01 im HJ2.
         let summary = dashboard_summary_impl(&conn, "2025-01-31").unwrap();
         assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 1"));
-        assert_eq!(summary.grade_basis[0].exam_grade_count, 2);
+        assert_eq!(summary.grade_basis[0].kinds[0].name, "Klausur");
+        assert_eq!(summary.grade_basis[0].kinds[0].count, 2);
         let summary = dashboard_summary_impl(&conn, "2025-02-01").unwrap();
         assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 2"));
-        assert_eq!(summary.grade_basis[0].exam_grade_count, 1);
+        assert_eq!(summary.grade_basis[0].kinds[0].name, "Test");
+        assert_eq!(summary.grade_basis[0].kinds[0].count, 1);
     }
 
     #[test]
@@ -10803,8 +10811,14 @@ mod tests {
         // Heute im HJ1: ohne Filter zählen trotzdem ALLE Noten (auch HJ2-Datum 2024-06-10).
         let summary = dashboard_summary_impl(&conn, "2024-11-15").unwrap();
         assert_eq!(summary.grade_basis_label, None);
-        assert_eq!(summary.grade_basis[0].exam_grade_count, 3);
-        assert_eq!(summary.grade_basis[1].heft_count, 1);
+        let a_kinds: Vec<(&str, i64)> = summary.grade_basis[0]
+            .kinds
+            .iter()
+            .map(|k| (k.name.as_str(), k.count))
+            .collect();
+        assert_eq!(a_kinds, vec![("Klausur", 2), ("Test", 1)]);
+        assert_eq!(summary.grade_basis[1].kinds[0].name, "heft");
+        assert_eq!(summary.grade_basis[1].kinds[0].count, 1);
     }
 
     #[test]
@@ -10827,10 +10841,7 @@ mod tests {
         assert_eq!(summary.grade_basis.len(), 1);
         let g = &summary.grade_basis[0];
         assert_eq!(g.class_id, 1);
-        assert_eq!(g.exam_grade_count, 0);
-        assert_eq!(g.muendlich_count, 0);
-        assert_eq!(g.heft_count, 0);
-        assert_eq!(g.sonstige_count, 0);
+        assert!(g.kinds.is_empty());
         assert_eq!(g.student_count, 1);
     }
 

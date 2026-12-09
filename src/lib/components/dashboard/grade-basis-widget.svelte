@@ -1,52 +1,99 @@
 <script lang="ts">
-  import type { DashboardClass, GradeBasis } from "$lib/ipc";
+  import type { DashboardClass, ExamKind, GradeBasis } from "$lib/ipc";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
 
   /**
    * Kompakte sekundäre Darstellung der Notenbasis je Klasse als horizontaler
-   * Zusammensetzungs-Balken (KA · mündlich · Heft · sonstige, Breite proportional
-   * zum Anteil an der Gesamtnotenzahl der Klasse) im Zeitfenster des Halbjahres.
-   * Keine eigene Sektionskarte mehr: ein schlichter Streifen unterhalb der
-   * Klassenliste. Der Klassenname ist ein Link zur Klassendetailseite. Rendert
-   * NULL, wenn keine Klasse irgendeine Note im Fenster hat. Über das Anpassen-Menü
-   * (Key „grade-basis") weiterhin ein-/ausblendbar.
+   * Zusammensetzungs-Balken im Zeitfenster des Halbjahres: ein Segment je
+   * Leistungsart (Stammdaten exam_kinds, Reihenfolge der Liste), Breite proportional
+   * zum Anteil an der Gesamtnotenzahl der Klasse. Keine eigene Sektionskarte mehr:
+   * ein schlichter Streifen unterhalb der Klassenliste. Der Klassenname ist ein Link
+   * zur Klassendetailseite. Rendert NULL, wenn keine Klasse irgendeine Note im Fenster
+   * hat. Über das Anpassen-Menü (Key „grade-basis") weiterhin ein-/ausblendbar.
    */
   let {
     basis,
     classes,
+    examKinds,
     label,
     loading = false,
   }: {
     basis: GradeBasis[];
     /** Klassenliste nur für die Namensauflösung (gleiche Reihenfolge wie basis). */
     classes: DashboardClass[];
+    /** Stammdaten-Leistungsarten (listExamKinds, sortiert nach sort_order) für Reihenfolge/Label. */
+    examKinds: ExamKind[];
     /** „Halbjahr 1“/„Halbjahr 2“ aus today abgeleitet, null = gesamter Bestand. */
     label: string | null;
     loading?: boolean;
   } = $props();
 
-  /** Die vier Balken-Segmente in fester Reihenfolge (KA zuerst). */
-  const SEGMENTS = [
-    // KA = --primary: der umschaltbare App-Akzent (Default indigo). --accent wäre
-    // falsch: das ist im Light-Mode ein beinahe weißes oklch(0.97 0 0) für Hover-Flächen.
-    { key: "exam_grade_count", short: "KA", long: "Klassenarbeitsnoten", className: "bg-primary" },
-    {
-      key: "muendlich_count",
-      short: "mündlich",
-      long: "mündliche Noten",
-      className: "bg-amber-500 dark:bg-amber-400",
-    },
-    {
-      key: "heft_count",
-      short: "Heft",
-      long: "Heftnoten",
-      className: "bg-emerald-500 dark:bg-emerald-400",
-    },
-    { key: "sonstige_count", short: "sonstige", long: "sonstige Noten", className: "bg-muted-foreground" },
+  /**
+   * Segmentfarben: Palette bestehender Token, zyklisch je Leistungsart in
+   * Stammdaten-Reihenfolge; erste Art ist der umschaltbare App-Akzent (--primary,
+   * Default indigo — NICHT --accent, das ist im Light-Mode eine helle Hover-Fläche).
+   * Ab der 7. Art dezentes Grau.
+   */
+  const KIND_PALETTE = [
+    "bg-primary",
+    "bg-amber-500 dark:bg-amber-400",
+    "bg-emerald-500 dark:bg-emerald-400",
+    "bg-sky-500 dark:bg-sky-400",
+    "bg-violet-500 dark:bg-violet-400",
+    "bg-rose-500 dark:bg-rose-400",
   ] as const;
+  const KIND_FALLBACK = "bg-muted-foreground";
+
+  /** Anzeige-Label für Legacy-Notentypen von Einzelnoten ohne Leistung (grade_type). */
+  const GRADE_TYPE_LABELS: Record<string, string> = {
+    muendlich: "Mündlich",
+    heft: "Heft",
+    sonstige: "Sonstige",
+  };
+
+  interface KindInfo {
+    /** Rohwert aus der DB (exams.kind bzw. grades.grade_type), Kleinschreibung als Key. */
+    key: string;
+    label: string;
+    className: string;
+  }
+
+  function kindLabel(name: string): string {
+    const known = examKinds.find((k) => k.name.toLowerCase() === name.toLowerCase());
+    return known?.name ?? GRADE_TYPE_LABELS[name] ?? name;
+  }
+
+  /**
+   * Alle im Bestand vorkommenden Leistungsarten, in Stammdaten-Reihenfolge
+   * (examKinds ist bereits nach sort_order sortiert; Unbekannte hinten, alphabetisch).
+   * Jedem Eintrag wird hier einmalig seine Farbe zugewiesen — Legende und Balken
+   * bleiben dadurch konsistent.
+   */
+  const kindInfos = $derived.by((): KindInfo[] => {
+    const present = new Map<string, string>();
+    for (const b of basis) {
+      for (const k of b.kinds) present.set(k.name.toLowerCase(), k.name);
+    }
+    const names = [...present.values()].sort((a, b) => {
+      const rank = (n: string) => {
+        const i = examKinds.findIndex((k) => k.name.toLowerCase() === n.toLowerCase());
+        return i === -1 ? examKinds.length : i;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      return ra !== rb ? ra - rb : kindLabel(a).localeCompare(kindLabel(b));
+    });
+    return names.map((name, i) => ({
+      key: name.toLowerCase(),
+      label: kindLabel(name),
+      className: i < KIND_PALETTE.length ? KIND_PALETTE[i] : KIND_FALLBACK,
+    }));
+  });
 
   interface RowSegment {
-    short: string;
+    /** Kleingeschriebener Leistungsart-Key (Lookup in kindInfos für Reihenfolge/Farbe). */
+    key: string;
+    label: string;
     count: number;
     /** Breite in Prozent am Balken (0-Segmente werden gar nicht erst erzeugt). */
     percent: number;
@@ -58,7 +105,7 @@
     name: string;
     total: number;
     segments: RowSegment[];
-    /** title-Tooltip mit absoluten Zahlen inkl. Null-Anteilen. */
+    /** title-Tooltip mit absoluten Zahlen je Leistungsart. */
     tooltip: string;
     /** aria-label der Zeile: Zusammensetzung als Text. */
     ariaLabel: string;
@@ -66,27 +113,34 @@
 
   const rows = $derived(
     basis.map((b): Row => {
-      const total = b.exam_grade_count + b.muendlich_count + b.heft_count + b.sonstige_count;
-      const counts: Record<(typeof SEGMENTS)[number]["key"], number> = {
-        exam_grade_count: b.exam_grade_count,
-        muendlich_count: b.muendlich_count,
-        heft_count: b.heft_count,
-        sonstige_count: b.sonstige_count,
-      };
-      const segments: RowSegment[] = SEGMENTS.filter((s) => counts[s.key] > 0).map((s) => ({
-        short: s.short,
-        count: counts[s.key],
-        percent: (counts[s.key] / total) * 100,
-        className: s.className,
-      }));
+      const total = b.kinds.reduce((sum, k) => sum + k.count, 0);
+      const byKey = new Map(kindInfos.map((info) => [info.key, info]));
+      const segments: RowSegment[] = b.kinds
+        .filter((k) => k.count > 0)
+        .map((k) => {
+          const info = byKey.get(k.name.toLowerCase());
+          return {
+            key: k.name.toLowerCase(),
+            label: info?.label ?? k.name,
+            count: k.count,
+            percent: total > 0 ? (k.count / total) * 100 : 0,
+            className: info?.className ?? KIND_FALLBACK,
+          };
+        })
+        // Gleiche Reihenfolge wie die Legende (Stammdaten-Reihenfolge).
+        .sort(
+          (a, b) =>
+            kindInfos.findIndex((i) => i.key === a.key) -
+            kindInfos.findIndex((i) => i.key === b.key),
+        );
       const name = classes.find((c) => c.class_id === b.class_id)?.name ?? `Klasse ${b.class_id}`;
       return {
         class_id: b.class_id,
         name,
         total,
         segments,
-        tooltip: `${b.exam_grade_count} KA · ${b.muendlich_count} mündlich · ${b.heft_count} Heft · ${b.sonstige_count} sonstige`,
-        ariaLabel: `${name}: ${b.exam_grade_count} Klassenarbeitsnoten, ${b.muendlich_count} mündliche, ${b.heft_count} Heft, ${b.sonstige_count} sonstige`,
+        tooltip: segments.map((s) => `${s.count} ${s.label}`).join(" · "),
+        ariaLabel: `${name}: ${segments.map((s) => `${s.count} ${s.label}`).join(", ")}`,
       };
     }),
   );
@@ -104,16 +158,18 @@
     <p class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
       Notenbasis · {windowLabel}
     </p>
-    <ul
-      class="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs lowercase text-muted-foreground"
-    >
-      {#each SEGMENTS as seg (seg.key)}
-        <li class="flex items-center gap-1">
-          <span class="size-2 shrink-0 rounded-full {seg.className}" aria-hidden="true"></span>
-          {seg.short}
-        </li>
-      {/each}
-    </ul>
+    {#if kindInfos.length > 0}
+      <ul
+        class="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs lowercase text-muted-foreground"
+      >
+        {#each kindInfos as kind (kind.key)}
+          <li class="flex items-center gap-1">
+            <span class="size-2 shrink-0 rounded-full {kind.className}" aria-hidden="true"></span>
+            {kind.label}
+          </li>
+        {/each}
+      </ul>
+    {/if}
     <ul class="flex flex-col gap-0.5">
       {#each rows as row (row.class_id)}
         <li class="flex items-center gap-2 rounded-sm px-1.5 py-0.5 text-xs" title={row.tooltip}>
@@ -128,7 +184,7 @@
               role="img"
               aria-label={row.ariaLabel}
             >
-              {#each row.segments as seg (seg.short)}
+              {#each row.segments as seg (seg.label)}
                 <span class="h-full {seg.className}" style:width={`${seg.percent}%`}></span>
               {/each}
             </span>

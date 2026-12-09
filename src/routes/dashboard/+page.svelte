@@ -208,6 +208,7 @@
         <GradeBasisWidget
           basis={summary?.grade_basis ?? []}
           classes={summary?.classes ?? []}
+          {examKinds}
           label={summary?.grade_basis_label ?? null}
           {loading}
         />
