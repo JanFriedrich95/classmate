@@ -27,7 +27,9 @@
 
   /** Die vier Balken-Segmente in fester Reihenfolge (KA zuerst). */
   const SEGMENTS = [
-    { key: "exam_grade_count", short: "KA", long: "Klassenarbeitsnoten", className: "bg-accent" },
+    // KA = --primary: der umschaltbare App-Akzent (Default indigo). --accent wäre
+    // falsch: das ist im Light-Mode ein beinahe weißes oklch(0.97 0 0) für Hover-Flächen.
+    { key: "exam_grade_count", short: "KA", long: "Klassenarbeitsnoten", className: "bg-primary" },
     {
       key: "muendlich_count",
       short: "mündlich",
@@ -130,7 +132,8 @@
                 <span class="h-full {seg.className}" style:width={`${seg.percent}%`}></span>
               {/each}
             </span>
-            <span class="shrink-0 text-muted-foreground tabular-nums">{row.total}</span>
+            <!-- Fixe Breite, damit die Balken aller Zeilen exakt gleich lang sind. -->
+            <span class="w-8 shrink-0 text-right text-muted-foreground tabular-nums">{row.total}</span>
           {:else}
             <span class="min-w-0 flex-1 text-muted-foreground">keine Noten</span>
           {/if}
