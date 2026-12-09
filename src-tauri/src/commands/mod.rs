@@ -191,6 +191,17 @@ pub struct NewStudent {
     pub last_name: String,
 }
 
+/// Eine Aufgabe für die Bulk-Anlage. Serde erwartet camelCase-Felder, damit das
+/// Frontend (ipc.ts) die gleiche Konvention wie bei den Command-Argumenten hat.
+/// Validierung wie beim Einzel-Anlegen (add_exam_task_tx): Titel wird getrimmt
+/// (leer -> None), max_points muss endlich und > 0 sein.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewExamTask {
+    pub title: Option<String>,
+    pub max_points: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Subject {
     pub id: i64,
@@ -4295,6 +4306,93 @@ pub fn add_exam_task(
     add_exam_task_tx(&mut conn, exam_id, title, max_points)
 }
 
+/// Legt mehrere Aufgaben einer Leistung in EINER Transaktion an: entweder alle oder keine.
+/// Gedacht für den Listen-Import aus dem Frontend (Bulk-Anlage). Validierung pro Eintrag
+/// VOR dem Schreiben (gleiche Regeln wie add_exam_task_tx); bei einem ungültigen Eintrag
+/// wird die gesamte Transaktion abgelehnt, nichts geschrieben. Die Nr wird serverseitig
+/// vergeben: fortlaufend ab der aktuell höchsten vorhandenen Nr der Leistung.
+fn add_exam_tasks_bulk_impl(
+    conn: &mut Connection,
+    exam_id: i64,
+    tasks: Vec<NewExamTask>,
+) -> Result<Vec<ExamTask>, String> {
+    if tasks.is_empty() {
+        return Err("Die Aufgabenliste darf nicht leer sein.".to_string());
+    }
+    // Validierung vor der Transaktion, damit ungültige Einträge sofort ablehnen.
+    let mut validated = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        let title = optional_text(task.title.clone(), MAX_TASK_TITLE_LEN, "Aufgabentitel")?;
+        let max_points = valid_task_max_points(task.max_points)?;
+        validated.push((title, max_points));
+    }
+    if !exam_exists(conn, exam_id)? {
+        return Err(format!(
+            "Keine Klassenarbeit mit der ID {exam_id} gefunden."
+        ));
+    }
+    // Bei 'direct' (einfache Leistung) gibt es keine Aufgaben (gleiche Regel wie add_exam_task_tx).
+    let input_mode_raw: String = conn
+        .query_row(
+            "SELECT input_mode FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if InputMode::parse(&input_mode_raw) == Some(InputMode::Direct) {
+        return Err(
+            "Für direkte Leistungen (Noteneingabe direkt) werden keine Aufgaben angelegt — die Note wird im Notenraster der Klasse erfasst."
+                .to_string(),
+        );
+    }
+    let tx = conn.transaction().map_err(to_err)?;
+    // Start-Nr = höchste vorhandene Nr dieser Leistung + 1 (leer -> 1), in derselben
+    // Transaktion wie die INSERTs, damit die Vergabe atomar zum Schreiben ist.
+    let mut next_nr: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(nr), 0) + 1 FROM exam_tasks WHERE exam_id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    let mut created = Vec::with_capacity(validated.len());
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO exam_tasks (exam_id, nr, title, max_points) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(to_err)?;
+        for (title, max_points) in validated {
+            let nr = next_nr;
+            stmt.execute(params![exam_id, nr, title, max_points])
+                .map_err(db_err(DbContext::ExamTask))?;
+            created.push(ExamTask {
+                id: tx.last_insert_rowid(),
+                exam_id,
+                nr,
+                title,
+                max_points,
+            });
+            next_nr += 1;
+        }
+    }
+    // Neue Aufgaben: Für alle Schüler fehlen dadurch Punkte -> berechnete Noten werden NULL.
+    recompute_all_exam_grades(&tx, exam_id)?;
+    // Fehler beim Commit -> Transaction wird verworfen, nichts landet in der DB.
+    tx.commit().map_err(to_err)?;
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn add_exam_tasks_bulk(
+    state: State<'_, AppState>,
+    exam_id: i64,
+    tasks: Vec<NewExamTask>,
+) -> Result<Vec<ExamTask>, String> {
+    let mut conn = lock_conn(&state)?;
+    add_exam_tasks_bulk_impl(&mut conn, exam_id, tasks)
+}
+
 /// Sortiert die Aufgaben einer Leistung neu (Drag-and-Drop): `task_ids` enthält die Task-IDs
 /// in der gewünschten Reihenfolge und muss GENAU alle Aufgaben der Leistung enthalten —
 /// fehlende, fremde oder doppelte IDs werden abgelehnt, ohne dass etwas geschrieben wird.
@@ -8097,6 +8195,82 @@ mod tests {
         let mut direct = seeded_direct_conn();
         let err = add_exam_task_tx(&mut direct, 1, None, 10.0).unwrap_err();
         assert!(err.contains("direkte Leistungen"), "ungeprüfte Meldung: {err}");
+    }
+
+    #[test]
+    fn bulk_add_exam_tasks_creates_all_with_sequential_nr_after_existing() {
+        let mut conn = seeded_points_conn();
+        // Ausgang: Aufgaben nr 1 ('A', 25) und nr 2 ('B', 15) existieren bereits.
+        let tasks = vec![
+            NewExamTask {
+                title: Some("C".to_string()),
+                max_points: 10.0,
+            },
+            NewExamTask {
+                title: Some("   ".to_string()), // trimmt zu None
+                max_points: 5.5,
+            },
+            NewExamTask {
+                title: None,
+                max_points: 20.0,
+            },
+        ];
+        let created = add_exam_tasks_bulk_impl(&mut conn, 1, tasks).unwrap();
+        assert_eq!(created.len(), 3);
+        // Fortlaufend nach der höchsten bestehenden Nr: 3, 4, 5.
+        assert_eq!(created[0].nr, 3);
+        assert_eq!(created[1].nr, 4);
+        assert_eq!(created[2].nr, 5);
+        assert_eq!(created[0].title, Some("C".to_string()));
+        assert_eq!(created[1].title, None);
+        assert_eq!(created[1].max_points, 5.5);
+        assert_eq!(created[2].title, None);
+        // Persistiert mit korrekten Positionen.
+        assert_eq!(task_row(&conn, created[0].id), (3, Some("C".to_string()), 10.0));
+        assert_eq!(task_row(&conn, created[1].id), (4, None, 5.5));
+        assert_eq!(task_row(&conn, created[2].id), (5, None, 20.0));
+    }
+
+    #[test]
+    fn bulk_add_exam_tasks_rejects_empty_list_and_unknown_exam() {
+        let mut conn = seeded_points_conn();
+        assert!(add_exam_tasks_bulk_impl(&mut conn, 1, vec![]).is_err());
+        let tasks = vec![NewExamTask {
+            title: None,
+            max_points: 10.0,
+        }];
+        assert!(add_exam_tasks_bulk_impl(&mut conn, 999, tasks).is_err());
+        // Nichts geschrieben.
+        assert_eq!(
+            scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 1"),
+            2
+        );
+    }
+
+    #[test]
+    fn bulk_add_exam_tasks_invalid_max_points_aborts_without_writing() {
+        let mut conn = seeded_points_conn();
+        for bad in [0.0, -3.0, f64::NAN] {
+            let tasks = vec![
+                NewExamTask {
+                    title: Some("ok".to_string()),
+                    max_points: 10.0,
+                },
+                NewExamTask {
+                    title: None,
+                    max_points: bad,
+                },
+            ];
+            assert!(
+                add_exam_tasks_bulk_impl(&mut conn, 1, tasks).is_err(),
+                "max_points {bad} muss abgelehnt werden"
+            );
+        }
+        // All-or-nothing: trotz gültigem ersten Eintrag landet nichts in der DB.
+        assert_eq!(
+            scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 1"),
+            2
+        );
     }
 
     #[test]

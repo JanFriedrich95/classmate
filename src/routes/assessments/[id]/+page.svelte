@@ -3,6 +3,7 @@
   import { page } from "$app/state";
   import {
     addExamTask,
+    addExamTasksBulk,
     addGrade,
     deleteExamTask,
     deleteGrade,
@@ -50,6 +51,7 @@
     schemeValueForSumThresholds,
   } from "$lib/grading-model.js";
   import { gradeAtPercentOfMax } from "$lib/grade-math.js";
+  import { parseExamTaskList } from "$lib/exam-task-list.js";
   import { scoreColorBarClass, scoreColorClass } from "$lib/score-color.js";
   import {
     appSettings,
@@ -71,6 +73,8 @@
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
+  import { Textarea } from "$lib/components/ui/textarea/index.js";
+  import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import {
     Table,
     TableBody,
@@ -1138,6 +1142,59 @@
     }
   }
 
+  // ---------- Mehrere Aufgaben anlegen (Bulk) ----------
+
+  let bulkTaskDialogOpen = $state(false);
+  let bulkTaskText = $state("");
+  let bulkTaskError = $state<string | null>(null);
+  let bulkTaskImporting = $state(false);
+
+  // Live-Preview der eingefügten Liste (Parser ist eine reine Funktion in $lib).
+  const parsedBulkTasks = $derived(parseExamTaskList(bulkTaskText));
+  const validBulkTasks = $derived(parsedBulkTasks.filter((t) => t.valid));
+  const invalidBulkCount = $derived(parsedBulkTasks.length - validBulkTasks.length);
+  // Summe der Maximalpunkte der gültigen Zeilen (prominent angezeigt).
+  const validBulkSum = $derived(validBulkTasks.reduce((acc, t) => acc + t.maxPoints, 0));
+  // Dezenter Hinweis, wenn die Summe inkl. bestehender Aufgaben nicht auf max_points liegt.
+  const bulkSumMismatch = $derived.by(() => {
+    const mp = assessment?.max_points ?? null;
+    if (mp === null || !Number.isFinite(mp) || mp <= 0) return null;
+    const total = tasksMaxSum + validBulkSum;
+    return Math.abs(total - mp) < 1e-9 ? null : { total, maxPoints: mp };
+  });
+
+  function openBulkTaskDialog() {
+    bulkTaskText = "";
+    bulkTaskError = null;
+    bulkTaskDialogOpen = true;
+  }
+
+  async function handleBulkTaskSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    const current = assessment;
+    if (!current) return;
+    if (validBulkTasks.length === 0) {
+      bulkTaskError = "Keine gültigen Aufgaben in der Liste.";
+      return;
+    }
+    bulkTaskImporting = true;
+    bulkTaskError = null;
+    try {
+      // Nur die gültigen Zeilen werden übernommen; der Command läuft in einer Transaktion.
+      await addExamTasksBulk(
+        current.id,
+        validBulkTasks.map((t) => ({ title: t.title, maxPoints: t.maxPoints })),
+      );
+      bulkTaskDialogOpen = false;
+      bulkTaskText = "";
+      await reload(assessmentId);
+    } catch (e) {
+      bulkTaskError = errorMessage(e);
+    } finally {
+      bulkTaskImporting = false;
+    }
+  }
+
   // ---------- Aufgaben per Drag-and-Drop sortieren ----------
 
   function handleDndConsider(e: CustomEvent<DndEvent<ExamPointOverviewTask>>) {
@@ -1544,9 +1601,27 @@
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Aufgaben</h2>
-      <Button size="sm" onclick={openCreateTaskDialog}>
-        <PlusIcon /> Aufgabe anlegen
-      </Button>
+      <div class="flex items-center gap-2">
+        <Tooltip.Root>
+          <Tooltip.Trigger>
+            {#snippet child({ props })}
+              <Button
+                variant="secondary"
+                size="icon-sm"
+                onclick={openBulkTaskDialog}
+                aria-label="Mehrere Aufgaben anlegen"
+                {...props}
+              >
+                <ListPlusIcon />
+              </Button>
+            {/snippet}
+          </Tooltip.Trigger>
+          <Tooltip.Content side="bottom">Mehrere Aufgaben anlegen</Tooltip.Content>
+        </Tooltip.Root>
+        <Button size="sm" onclick={openCreateTaskDialog}>
+          <PlusIcon /> Aufgabe anlegen
+        </Button>
+      </div>
     </div>
     <div class="p-3">
       {#if reorderError}
@@ -2179,6 +2254,81 @@
       <Dialog.Footer>
         <Button type="button" variant="outline" onclick={() => (taskDialogOpen = false)}>Abbrechen</Button>
         <Button type="submit">{taskDialogMode === "create" ? "Anlegen" : "Speichern"}</Button>
+      </Dialog.Footer>
+    </form>
+  </Dialog.Content>
+</Dialog.Root>
+
+<Dialog.Root bind:open={bulkTaskDialogOpen}>
+  <Dialog.Content class="max-h-[85vh] overflow-y-auto sm:max-w-[42rem]">
+    <Dialog.Header>
+      <Dialog.Title>Mehrere Aufgaben anlegen</Dialog.Title>
+      <Dialog.Description>
+        Eine Aufgabe pro Zeile: Titel und Maximalpunktzahl durch Tab oder Leerzeichen getrennt,
+        z.&nbsp;B. „Aufgabe 1 5“ oder „Textaufgabe&lt;Tab&gt;7“. Zeile nur mit Zahl = Aufgabe ohne
+        Titel. Deutsches Komma erlaubt („12,5“).
+      </Dialog.Description>
+    </Dialog.Header>
+    <form class="flex flex-col gap-3" onsubmit={handleBulkTaskSubmit}>
+      <div class="flex flex-col gap-1.5">
+        <Label for="bulk-task-text" class="text-xs text-muted-foreground">Aufgabenliste</Label>
+        <Textarea
+          id="bulk-task-text"
+          bind:value={bulkTaskText}
+          rows={8}
+          placeholder={"Aufgabe 1 5\nAufgabe 2 10\nTextaufgabe\t7\n12,5"}
+          aria-label="Aufgabenliste"
+          class="max-h-56 font-mono text-xs"
+        />
+      </div>
+      {#if parsedBulkTasks.length > 0}
+        <div class="flex flex-col gap-1.5">
+          <p class="text-xs text-muted-foreground">
+            {validBulkTasks.length}
+            {validBulkTasks.length === 1 ? "Aufgabe wird" : "Aufgaben werden"} angelegt{#if invalidBulkCount > 0}
+              , {invalidBulkCount}
+              {invalidBulkCount === 1 ? "ungültige Zeile wird" : "ungültige Zeilen werden"} übersprungen
+            {/if}. Summe der Maximalpunkte: <strong class="font-medium text-foreground">{formatNumDe(validBulkSum)}</strong>
+          </p>
+          {#if bulkSumMismatch}
+            <p class="text-xs text-muted-foreground">
+              Summe Aufgaben: {formatNumDe(bulkSumMismatch.total)}, max_points der Leistung: {formatNumDe(bulkSumMismatch.maxPoints)}
+            </p>
+          {/if}
+          <div class="max-h-48 overflow-y-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow class="hover:bg-transparent">
+                  <TableHead class="h-8 w-10 px-2 text-xs">Nr</TableHead>
+                  <TableHead class="h-8 px-2 text-xs">Titel</TableHead>
+                  <TableHead class="h-8 px-2 text-right text-xs">Punkte</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {#each parsedBulkTasks as task, i (i)}
+                  <TableRow class={cn(!task.valid && "text-destructive")}>
+                    <TableCell class="px-2 py-1 text-xs tabular-nums text-muted-foreground">{i + 1}</TableCell>
+                    <TableCell class="px-2 py-1 text-sm">
+                      {task.valid ? (task.title ?? "—") : task.line}
+                    </TableCell>
+                    <TableCell class="px-2 py-1 text-right text-sm tabular-nums">
+                      {task.valid ? formatNumDe(task.maxPoints) : "— ungültig"}
+                    </TableCell>
+                  </TableRow>
+                {/each}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+      {/if}
+      {#if bulkTaskError}
+        <p role="alert" class="text-xs text-destructive">{bulkTaskError}</p>
+      {/if}
+      <Dialog.Footer>
+        <Button type="button" variant="outline" onclick={() => (bulkTaskDialogOpen = false)}>Abbrechen</Button>
+        <Button type="submit" disabled={validBulkTasks.length === 0 || bulkTaskImporting}>
+          {bulkTaskImporting ? "Wird angelegt …" : "Übernehmen"}
+        </Button>
       </Dialog.Footer>
     </form>
   </Dialog.Content>

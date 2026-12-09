@@ -16,7 +16,8 @@ use assessment_views::{
     delete_assessment_view, list_assessment_views, rename_assessment_view, save_assessment_view,
 };
 use commands::{
-    add_class, add_exam, add_exam_task, add_grade, add_grading_scheme, add_individual_grade,
+    add_class, add_exam, add_exam_task, add_exam_tasks_bulk, add_grade, add_grading_scheme,
+    add_individual_grade,
     add_student, add_students_bulk, add_subject, class_overview, class_scheme_impact,
     class_score_overview, create_time_category, create_time_entry, export_exam_pdf,
     create_backup, create_exam_kind, dashboard_summary, db_stats, delete_class, delete_entity,
@@ -100,6 +101,7 @@ pub fn run() {
             weight_percent,
             list_exam_tasks,
             add_exam_task,
+            add_exam_tasks_bulk,
             reorder_exam_tasks,
             update_exam_task,
             delete_exam_task,

@@ -852,6 +852,17 @@ export function addExamTask(
   return call<ExamTask>("add_exam_task", { examId, title, maxPoints });
 }
 
+/** Eine Aufgabe für die Bulk-Anlage (Felder sind camelCase, siehe NewExamTask in commands/mod.rs). */
+export interface NewExamTask {
+  title: string | null;
+  maxPoints: number;
+}
+
+/** Legt alle Aufgaben in einer Transaktion an (entweder alle oder keiner). */
+export function addExamTasksBulk(examId: number, tasks: NewExamTask[]): Promise<ExamTask[]> {
+  return call<ExamTask[]>("add_exam_tasks_bulk", { examId, tasks });
+}
+
 export function updateExamTask(
   id: number,
   title: string | null,
