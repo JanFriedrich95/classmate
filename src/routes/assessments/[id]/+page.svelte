@@ -1605,12 +1605,14 @@
         <Tooltip.Root>
           <Tooltip.Trigger>
             {#snippet child({ props })}
+              <!-- Spread zuerst: props enthaelt ein eigenes onclick (Touch-Tooltip),
+                   das sonst den onclick des Buttons ueberschreiben wuerde. -->
               <Button
                 variant="secondary"
                 size="icon-sm"
+                {...props}
                 onclick={openBulkTaskDialog}
                 aria-label="Mehrere Aufgaben anlegen"
-                {...props}
               >
                 <ListPlusIcon />
               </Button>
