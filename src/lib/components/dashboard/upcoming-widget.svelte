@@ -34,6 +34,24 @@
     }),
   );
   const upcomingLater = $derived(exams.filter((e) => dayDiff(e.date, today) > 7));
+
+  // --- Readiness-Badges: nur Leistungen der nächsten 14 Tage ---------------------------
+
+  /** Badge „offen“ nur bis zu diesem Abstand (Tage); spätere Termine bleiben unverändert. */
+  const OPEN_BADGE_DAYS = 14;
+
+  /**
+   * „offen“-Badge: nur für Punkte-Leistungen (input_mode != "direct") innerhalb der
+   * nächsten 14 Tage, die NICHT vorbereitet sind — eine Punkte-Arbeit ist erst
+   * „vorbereitet“, wenn sie max_points hat UND mindestens eine Aufgabe angelegt ist.
+   * Direkt-Noten-Erfassung braucht nie ein Badge; „vorbereitet“ wird nicht als eigenes
+   * Badge angezeigt (nur der problemsche Fall bekommt eines).
+   */
+  function isOpen(exam: DashboardUpcomingExam): boolean {
+    if (exam.input_mode === "direct") return false;
+    if (dayDiff(exam.date, today) > OPEN_BADGE_DAYS) return false;
+    return exam.max_points === null || !exam.has_tasks;
+  }
 </script>
 
 <DashboardWidget
@@ -65,8 +83,17 @@
                 <Card.Content class="gap-1">
                   <div class="flex items-baseline justify-between gap-2">
                     <p class="truncate text-sm font-medium">{examTitle(exam)}</p>
-                    <span class="text-xs font-semibold whitespace-nowrap tabular-nums text-indigo-600 dark:text-indigo-400">
-                      {whenLabel(exam.date, today)}
+                    <span class="flex shrink-0 items-center gap-1.5">
+                      {#if isOpen(exam)}
+                        <span
+                          class="rounded border border-amber-500/50 bg-amber-500/10 px-1 py-px text-[10px] font-medium text-amber-700 dark:text-amber-400"
+                          title="Noch offen: max. Punktzahl oder Aufgaben fehlen"
+                          >offen</span
+                        >
+                      {/if}
+                      <span class="text-xs font-semibold whitespace-nowrap tabular-nums text-indigo-600 dark:text-indigo-400">
+                        {whenLabel(exam.date, today)}
+                      </span>
                     </span>
                   </div>
                   <p class="text-xs text-muted-foreground">
@@ -93,8 +120,17 @@
                 <Card.Content class="gap-1">
                   <div class="flex items-baseline justify-between gap-2">
                     <p class="truncate text-sm font-medium">{examTitle(exam)}</p>
-                    <span class="text-xs whitespace-nowrap tabular-nums text-muted-foreground">
-                      {whenLabel(exam.date, today)}
+                    <span class="flex shrink-0 items-center gap-1.5">
+                      {#if isOpen(exam)}
+                        <span
+                          class="rounded border border-amber-500/50 bg-amber-500/10 px-1 py-px text-[10px] font-medium text-amber-700 dark:text-amber-400"
+                          title="Noch offen: max. Punktzahl oder Aufgaben fehlen"
+                          >offen</span
+                        >
+                      {/if}
+                      <span class="text-xs whitespace-nowrap tabular-nums text-muted-foreground">
+                        {whenLabel(exam.date, today)}
+                      </span>
                     </span>
                   </div>
                   <p class="text-xs text-muted-foreground">
@@ -121,8 +157,17 @@
                 <Card.Content class="gap-1">
                   <div class="flex items-baseline justify-between gap-2">
                     <p class="truncate text-sm font-medium">{examTitle(exam)}</p>
-                    <span class="text-xs whitespace-nowrap tabular-nums text-muted-foreground">
-                      {whenLabel(exam.date, today)}
+                    <span class="flex shrink-0 items-center gap-1.5">
+                      {#if isOpen(exam)}
+                        <span
+                          class="rounded border border-amber-500/50 bg-amber-500/10 px-1 py-px text-[10px] font-medium text-amber-700 dark:text-amber-400"
+                          title="Noch offen: max. Punktzahl oder Aufgaben fehlen"
+                          >offen</span
+                        >
+                      {/if}
+                      <span class="text-xs whitespace-nowrap tabular-nums text-muted-foreground">
+                        {whenLabel(exam.date, today)}
+                      </span>
                     </span>
                   </div>
                   <p class="text-xs text-muted-foreground">

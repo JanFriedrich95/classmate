@@ -17,6 +17,7 @@
   } from "$lib/dashboard-widgets.svelte.js";
   import UpcomingWidget from "$lib/components/dashboard/upcoming-widget.svelte";
   import ClassesWidget from "$lib/components/dashboard/classes-widget.svelte";
+  import GradeBasisWidget from "$lib/components/dashboard/grade-basis-widget.svelte";
   import OverdueWidget from "$lib/components/dashboard/overdue-widget.svelte";
   import RecentGradesWidget from "$lib/components/dashboard/recent-grades-widget.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
@@ -88,6 +89,14 @@
     visibleKeys.some((key) => {
       if (!DASHBOARD_WIDGET_DEFS[key].selfHiding) return true;
       if (key === "upcoming") return (summary?.upcoming_exams.length ?? 0) > 0;
+      if (key === "grade-basis")
+        return (summary?.grade_basis ?? []).some(
+          (g) =>
+            g.exam_grade_count > 0 ||
+            g.muendlich_count > 0 ||
+            g.heft_count > 0 ||
+            g.sonstige_count > 0,
+        );
       if (key === "overdue") return (summary?.incomplete_exams.length ?? 0) > 0;
       if (key === "recent-grades") return (summary?.recent_grades.length ?? 0) > 0;
       return true;
@@ -212,6 +221,13 @@
             {schemes}
             {incompleteByClass}
             {examClassIds}
+            {loading}
+          />
+        {:else if key === "grade-basis"}
+          <GradeBasisWidget
+            basis={summary?.grade_basis ?? []}
+            classes={summary?.classes ?? []}
+            label={summary?.grade_basis_label ?? null}
             {loading}
           />
         {:else if key === "overdue"}

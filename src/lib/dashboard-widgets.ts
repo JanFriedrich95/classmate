@@ -3,7 +3,13 @@
 // State-Singleton liegt in dashboard-widgets.svelte.ts.
 
 /** Widget-Keys des Dashboards (erweiterbar für spätere Widgets). */
-export const DASHBOARD_WIDGET_KEYS = ["upcoming", "classes", "overdue", "recent-grades"] as const;
+export const DASHBOARD_WIDGET_KEYS = [
+  "upcoming",
+  "classes",
+  "grade-basis",
+  "overdue",
+  "recent-grades",
+] as const;
 export type DashboardWidgetKey = (typeof DASHBOARD_WIDGET_KEYS)[number];
 
 /** Persistierte Einstellungen je Widget. */
@@ -28,6 +34,7 @@ export interface DashboardWidgetDef {
 export const DASHBOARD_WIDGET_DEFS: Record<DashboardWidgetKey, DashboardWidgetDef> = {
   upcoming: { title: "Anstehend", selfHiding: true },
   classes: { title: "Klassen", selfHiding: false },
+  "grade-basis": { title: "Mündliche Noten", selfHiding: true },
   overdue: { title: "Korrektur-Rückstand", selfHiding: true },
   "recent-grades": { title: "Zuletzt erfasste Noten", selfHiding: true },
 };
@@ -35,7 +42,7 @@ export const DASHBOARD_WIDGET_DEFS: Record<DashboardWidgetKey, DashboardWidgetDe
 /** Settings-Key in der app_settings-Tabelle (JSON-Wert, siehe getSettings/setSetting). */
 export const DASHBOARD_WIDGETS_SETTINGS_KEY = "dashboard.widgets";
 
-/** Defaults beim ersten Start: alle sichtbar, Reihenfolge upcoming, classes, overdue, recent-grades. */
+/** Defaults beim ersten Start: alle sichtbar, Reihenfolge upcoming, classes, grade-basis, overdue, recent-grades. */
 export function defaultDashboardWidgets(): DashboardWidgetsSettings {
   const settings = {} as DashboardWidgetsSettings;
   DASHBOARD_WIDGET_KEYS.forEach((key, index) => {

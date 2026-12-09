@@ -479,6 +479,12 @@ pub struct DashboardUpcomingExam {
     pub date: String,
     pub kind: String,
     pub title: Option<String>,
+    /// Erfassungsmodus der Leistung (Migration 0008): 'points' | 'direct' | 'average'.
+    pub input_mode: InputMode,
+    /// Gesamtpunktzahl der Leistung (NULL = nicht gesetzt).
+    pub max_points: Option<f64>,
+    /// Hat die Leistung mindestens eine Aufgabe (EXISTS auf exam_tasks)?
+    pub has_tasks: bool,
 }
 
 /// Eine vergangene Leistung mit noch fehlenden Noten inkl. Erfassungs-Zähler.
@@ -538,14 +544,40 @@ pub struct DashboardRecentGrade {
     pub date: String,
 }
 
+/// Notenbasis einer aktiven Klasse für den Dashboard-Hinweisstreifen: KA-Noten
+/// (exam_id NOT NULL) und Einzelnoten (exam_id IS NULL) je Notentyp. Zählen nur Noten
+/// des Halbjahres, das aus `today` abgeleitet wird, wenn das Halbjahres-Feature aktiv
+/// ist; sonst alle Noten (Datumbezug: grades.date, nicht exams.date).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GradeBasis {
+    pub class_id: i64,
+    /// Noten mit exam_id != NULL (Klassenarbeitsnoten).
+    pub exam_grade_count: i64,
+    /// Einzelnoten mit grade_type 'muendlich'.
+    pub muendlich_count: i64,
+    /// Einzelnoten mit grade_type 'heft'.
+    pub heft_count: i64,
+    /// Einzelnoten mit grade_type 'sonstige'.
+    pub sonstige_count: i64,
+    /// Schülerzahl der Klasse (wie in DashboardClass.student_count).
+    pub student_count: i64,
+}
+
 /// EIN read-only Aufruf für das Dashboard: anstehende und unvollständige Leistungen,
-/// Klassen mit Schülerzahl und Klassenschnitt sowie die zuletzt erfassten Noten.
+/// Klassen mit Schülerzahl und Klassenschnitt, die Notenbasis je Klasse sowie die
+/// zuletzt erfassten Noten.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardSummary {
     pub upcoming_exams: Vec<DashboardUpcomingExam>,
     pub incomplete_exams: Vec<DashboardIncompleteExam>,
     pub classes: Vec<DashboardClass>,
     pub recent_grades: Vec<DashboardRecentGrade>,
+    /// Notenbasis je aktiver Klasse (gleiche Reihenfolge wie `classes`).
+    pub grade_basis: Vec<GradeBasis>,
+    /// Anzeige-Label des Zeitfensters der Notenbasis („Halbjahr 1“/„Halbjahr 2“ aus
+    /// `today` abgeleitet) — `None`, wenn das Halbjahres-Feature deaktiviert ist
+    /// (Frontend: „gesamten Bestand“). Ableitung ausschließlich über term_of_date.
+    pub grade_basis_label: Option<String>,
 }
 
 pub(crate) fn to_err(e: rusqlite::Error) -> String {
@@ -5938,7 +5970,7 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
     }
     drop(stmt);
 
-    let classes = class_counts
+    let classes: Vec<DashboardClass> = class_counts
         .into_iter()
         .map(
             |(class_id, name, grading_scheme_id, subject_id, color, student_count)| DashboardClass {
@@ -5956,10 +5988,13 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
         .collect();
 
     // Anstehende Leistungen (Datum heute oder Zukunft), baldeste zuerst. Fachname über
-    // das Fach der Klasse (classes.subject_id, Migration 0010).
+    // das Fach der Klasse (classes.subject_id, Migration 0010). Zusätzlich input_mode,
+    // max_points und has_tasks (EXISTS auf exam_tasks) für die Readiness-Badges im Frontend.
     let mut stmt = conn
         .prepare(
-            "SELECT e.id, e.class_id, c.name, s.name, e.date, e.kind, e.title
+            "SELECT e.id, e.class_id, c.name, s.name, e.date, e.kind, e.title,
+                    e.input_mode, e.max_points,
+                    EXISTS(SELECT 1 FROM exam_tasks t WHERE t.exam_id = e.id)
              FROM exams e
              JOIN classes c ON c.id = e.class_id AND c.archived = 0
              JOIN subjects s ON s.id = c.subject_id
@@ -5969,6 +6004,14 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
         .map_err(to_err)?;
     let upcoming_exams = stmt
         .query_map(params![today], |row| {
+            let input_mode_raw: String = row.get(7)?;
+            let input_mode = InputMode::parse(&input_mode_raw).ok_or_else(|| {
+                rusqlite::Error::InvalidColumnType(
+                    7,
+                    "input_mode".to_string(),
+                    rusqlite::types::Type::Text,
+                )
+            })?;
             Ok(DashboardUpcomingExam {
                 exam_id: row.get(0)?,
                 class_id: row.get(1)?,
@@ -5977,6 +6020,9 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
                 date: row.get(4)?,
                 kind: row.get(5)?,
                 title: row.get(6)?,
+                input_mode,
+                max_points: row.get(8)?,
+                has_tasks: row.get::<_, i64>(9)? != 0,
             })
         })
         .map_err(to_err)?
@@ -6069,11 +6115,79 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
         .map_err(to_err)?;
     drop(stmt);
 
+    // Notenbasis je aktiver Klasse: KA-Noten (exam_id NOT NULL) und Einzelnoten je
+    // grade_type. Halbjahres-Filter: nur wenn das Feature aktiv ist, zählen ausschließlich
+    // Noten des Halbjahres, das aus `today` abgeleitet wird — die Ableitung läuft zentral
+    // über term_of_date (Datumbezug: grades.date, nicht exams.date), kein Inline-Vergleich.
+    let term_settings = terms::load_term_settings(conn)?;
+    let term_filter = if term_settings.enabled {
+        let today_term = term_of_date(&today, &term_settings.boundary);
+        Some((today_term, term_settings.boundary.clone()))
+    } else {
+        None
+    };
+    let grade_basis_label = term_filter
+        .as_ref()
+        .map(|(t, _)| t.label_de().to_string());
+    let mut counts_by_class: HashMap<i64, [i64; 5]> = HashMap::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.class_id, g.exam_id, g.grade_type, g.date
+             FROM grades g
+             JOIN classes c ON c.id = g.class_id AND c.archived = 0",
+        )
+        .map_err(to_err)?;
+    let basis_rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(to_err)?;
+    for row in basis_rows {
+        let (class_id, exam_id, grade_type, date) = row.map_err(to_err)?;
+        if let Some((today_term, boundary)) = &term_filter
+            && term_of_date(&date, boundary) != *today_term
+        {
+            continue;
+        }
+        let counts = counts_by_class.entry(class_id).or_insert([0; 5]);
+        if exam_id.is_some() {
+            counts[0] += 1; // KA-Note
+        } else {
+            match grade_type.as_str() {
+                "muendlich" => counts[1] += 1,
+                "heft" => counts[2] += 1,
+                _ => counts[3] += 1, // 'sonstige' (CHECK-Constraint erlaubt nur die drei Typen)
+            }
+        }
+    }
+    drop(stmt);
+    let grade_basis = classes
+        .iter()
+        .map(|c| {
+            let counts = counts_by_class.get(&c.class_id).copied().unwrap_or([0; 5]);
+            GradeBasis {
+                class_id: c.class_id,
+                exam_grade_count: counts[0],
+                muendlich_count: counts[1],
+                heft_count: counts[2],
+                sonstige_count: counts[3],
+                student_count: c.student_count,
+            }
+        })
+        .collect();
+
     Ok(DashboardSummary {
         upcoming_exams,
         incomplete_exams,
         classes,
         recent_grades,
+        grade_basis,
+        grade_basis_label,
     })
 }
 
@@ -10395,6 +10509,145 @@ mod tests {
         // Zuletzt erfasst: nur die Note der aktiven Klasse.
         assert_eq!(summary.recent_grades.len(), 1);
         assert_eq!(summary.recent_grades[0].class_name, "9b");
+    }
+
+    #[test]
+    fn dashboard_summary_grade_basis_counts_mixed_per_class() {
+        let conn = seeded_dashboard_conn();
+        // Halbjahres-Feature deaktiviert (Default): alle Noten zählen, Label None.
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        assert_eq!(summary.grade_basis_label, None);
+        assert_eq!(summary.grade_basis.len(), 2);
+        // Gleiche Reihenfolge wie classes (10a, 10b).
+        let a = &summary.grade_basis[0];
+        assert_eq!(a.class_id, 1);
+        // 10a: drei KA-Noten (IDs 1, 2, 3), keine Einzelnoten, 2 Schüler.
+        assert_eq!(a.exam_grade_count, 3);
+        assert_eq!(a.muendlich_count, 0);
+        assert_eq!(a.heft_count, 0);
+        assert_eq!(a.sonstige_count, 0);
+        assert_eq!(a.student_count, 2);
+        let b = &summary.grade_basis[1];
+        assert_eq!(b.class_id, 2);
+        // 10b: eine Einzelnote heft (Grace), keine KA-Noten, 1 Schüler.
+        assert_eq!(b.exam_grade_count, 0);
+        assert_eq!(b.muendlich_count, 0);
+        assert_eq!(b.heft_count, 1);
+        assert_eq!(b.sonstige_count, 0);
+        assert_eq!(b.student_count, 1);
+    }
+
+    #[test]
+    fn dashboard_summary_grade_basis_term_window_follows_today() {
+        let mut conn = seeded_dashboard_conn();
+        crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
+
+        // Heute 2024-06-10 -> HJ2 (Default-Grenze 01-31: HJ2 = 01.02.–31.07.).
+        // Zählen nur Noten mit grades.date im HJ2: KA-Note 3 (2024-06-10) und die
+        // Heft-Note von Grace (2024-06-01); die KA1-Noten (2024-01-10, HJ1) nicht.
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 2"));
+        let a = &summary.grade_basis[0];
+        assert_eq!(a.exam_grade_count, 1);
+        assert_eq!(a.heft_count, 0);
+        let b = &summary.grade_basis[1];
+        assert_eq!(b.exam_grade_count, 0);
+        assert_eq!(b.heft_count, 1);
+
+        // Heute 2024-11-15 -> HJ1 (August–Januar). Jetzt zählen nur die KA1-Noten
+        // (2024-01-10, HJ1); KA-Note 3 (2024-06-10) und die Heft-Note (2024-06-01, HJ2) nicht.
+        let summary = dashboard_summary_impl(&conn, "2024-11-15").unwrap();
+        assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 1"));
+        let a = &summary.grade_basis[0];
+        assert_eq!(a.exam_grade_count, 2);
+        let b = &summary.grade_basis[1];
+        assert_eq!(b.heft_count, 0);
+        assert_eq!(b.exam_grade_count, 0);
+
+        // Grenztag: heute 2025-01-31 liegt noch im HJ1, 2025-02-01 im HJ2.
+        let summary = dashboard_summary_impl(&conn, "2025-01-31").unwrap();
+        assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 1"));
+        assert_eq!(summary.grade_basis[0].exam_grade_count, 2);
+        let summary = dashboard_summary_impl(&conn, "2025-02-01").unwrap();
+        assert_eq!(summary.grade_basis_label.as_deref(), Some("Halbjahr 2"));
+        assert_eq!(summary.grade_basis[0].exam_grade_count, 1);
+    }
+
+    #[test]
+    fn dashboard_summary_grade_basis_disabled_counts_all_grades() {
+        let mut conn = seeded_dashboard_conn();
+        // Explizit deaktiviert: kein Datumsfilter — Verhalten wie der Rest der App.
+        crate::terms::save_term_settings(&conn, false, "01-31").unwrap();
+        // Heute im HJ1: ohne Filter zählen trotzdem ALLE Noten (auch HJ2-Datum 2024-06-10).
+        let summary = dashboard_summary_impl(&conn, "2024-11-15").unwrap();
+        assert_eq!(summary.grade_basis_label, None);
+        assert_eq!(summary.grade_basis[0].exam_grade_count, 3);
+        assert_eq!(summary.grade_basis[1].heft_count, 1);
+    }
+
+    #[test]
+    fn dashboard_summary_grade_basis_class_without_grades_is_all_zero() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute("INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES (1, 1, 'Ada', 'Lovelace')",
+            [],
+        )
+        .unwrap();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        assert_eq!(summary.grade_basis.len(), 1);
+        let g = &summary.grade_basis[0];
+        assert_eq!(g.class_id, 1);
+        assert_eq!(g.exam_grade_count, 0);
+        assert_eq!(g.muendlich_count, 0);
+        assert_eq!(g.heft_count, 0);
+        assert_eq!(g.sonstige_count, 0);
+        assert_eq!(g.student_count, 1);
+    }
+
+    #[test]
+    fn dashboard_summary_upcoming_carries_has_tasks_input_mode_and_max_points() {
+        let mut conn = seeded_dashboard_conn();
+        // Leistung 5: input_mode 'direct', keine Aufgaben, kein max_points.
+        // Leistung 6: input_mode 'points', max_points 20, eine Aufgabe.
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, weighting, input_mode, max_points)
+             VALUES (5, 1, '2024-06-12', 'Mündlich', 1.0, 'direct', NULL),
+                    (6, 1, '2024-06-14', 'Klausur', 1.0, 'points', 20.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exam_tasks (exam_id, nr, title, max_points) VALUES (6, 1, 'A1', 10.0)",
+            [],
+        )
+        .unwrap();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        let upcoming: Vec<i64> = summary.upcoming_exams.iter().map(|e| e.exam_id).collect();
+        assert_eq!(upcoming, vec![2, 5, 6, 3]);
+        let direct = &summary.upcoming_exams[1];
+        assert_eq!(direct.exam_id, 5);
+        assert_eq!(direct.input_mode, InputMode::Direct);
+        assert_eq!(direct.max_points, None);
+        assert!(!direct.has_tasks);
+        let with_task = &summary.upcoming_exams[2];
+        assert_eq!(with_task.exam_id, 6);
+        assert_eq!(with_task.input_mode, InputMode::Points);
+        assert_eq!(with_task.max_points, Some(20.0));
+        assert!(with_task.has_tasks);
+        // Seed-Leistungen ohne Aufgaben: has_tasks false, max_points NULL, Modus 'points'.
+        let seeded = &summary.upcoming_exams[0];
+        assert_eq!(seeded.exam_id, 2);
+        assert_eq!(seeded.input_mode, InputMode::Points);
+        assert_eq!(seeded.max_points, None);
+        assert!(!seeded.has_tasks);
     }
 
     #[test]

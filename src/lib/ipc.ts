@@ -1178,6 +1178,12 @@ export interface DashboardUpcomingExam {
   date: string;
   kind: string;
   title: string | null;
+  /** Erfassungsmodus der Leistung (Migration 0008): "points" | "direct" | "average". */
+  input_mode: InputMode;
+  /** Gesamtpunktzahl der Leistung (null = nicht gesetzt). */
+  max_points: number | null;
+  /** Hat die Leistung mindestens eine Aufgabe (EXISTS auf exam_tasks)? */
+  has_tasks: boolean;
 }
 
 /** Eine vergangene Leistung mit noch fehlenden Noten inkl. Erfassungs-Zähler. */
@@ -1230,12 +1236,34 @@ export interface DashboardRecentGrade {
   date: string;
 }
 
+/** Notenbasis einer aktiven Klasse für den Dashboard-Hinweisstreifen. */
+export interface GradeBasis {
+  class_id: number;
+  /** Noten mit exam_id != null (Klassenarbeitsnoten). */
+  exam_grade_count: number;
+  /** Einzelnoten mit grade_type "muendlich". */
+  muendlich_count: number;
+  /** Einzelnoten mit grade_type "heft". */
+  heft_count: number;
+  /** Einzelnoten mit grade_type "sonstige". */
+  sonstige_count: number;
+  /** Schülerzahl der Klasse (wie in DashboardClass.student_count). */
+  student_count: number;
+}
+
 /** EIN read-only Aufruf für das Dashboard: alle Widgets in einem Ergebnis. */
 export interface DashboardSummary {
   upcoming_exams: DashboardUpcomingExam[];
   incomplete_exams: DashboardIncompleteExam[];
   classes: DashboardClass[];
   recent_grades: DashboardRecentGrade[];
+  /** Notenbasis je aktiver Klasse (gleiche Reihenfolge wie `classes`). */
+  grade_basis: GradeBasis[];
+  /**
+   * Anzeige-Label des Zeitfensters der Notenbasis („Halbjahr 1“/„Halbjahr 2“, aus `today`
+   * abgeleitet) — null, wenn das Halbjahres-Feature deaktiviert ist („gesamten Bestand“).
+   */
+  grade_basis_label: string | null;
 }
 
 /**
