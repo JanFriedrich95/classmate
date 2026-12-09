@@ -408,8 +408,7 @@
   <title>ClassMate — Leistungen</title>
 </svelte:head>
 
-<div class="flex flex-wrap items-center justify-between gap-2">
-  <h1 class="text-lg font-semibold tracking-tight">Leistungen</h1>
+<div class="flex flex-wrap items-center justify-end gap-2">
   <Button onclick={() => openCreateDialog()}>
     <PlusIcon /> Leistung anlegen
   </Button>

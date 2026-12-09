@@ -252,10 +252,6 @@
   <title>ClassMate — Zeiterfassung</title>
 </svelte:head>
 
-<div class="flex flex-wrap items-center justify-between gap-2">
-  <h1 class="text-lg font-semibold tracking-tight">Zeiterfassung</h1>
-</div>
-
 {#if error}
   <p role="alert" class="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
     {error}

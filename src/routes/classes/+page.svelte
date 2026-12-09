@@ -23,7 +23,6 @@
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
   import PlusIcon from "@lucide/svelte/icons/plus";
-  import UsersIcon from "@lucide/svelte/icons/users";
 
   /** Statistik je Klasse (Schüler/Leistungen/Schnitt), Schlüssel class.id — aus class_overview. */
   interface ClassStat {
@@ -158,13 +157,9 @@
 <div class="flex flex-col gap-6">
 
 <div class="flex flex-wrap items-center justify-between gap-2">
-  <h1 class="flex items-center gap-1.5 text-lg font-semibold tracking-tight">
-    <UsersIcon class="size-5 text-muted-foreground" />
-    Klassen
-    {#if activeClasses.length > 0}
-      <span class="text-sm font-normal text-muted-foreground tabular-nums">{activeClasses.length}</span>
-    {/if}
-  </h1>
+  {#if activeClasses.length > 0}
+    <span class="text-sm text-muted-foreground tabular-nums">{activeClasses.length}</span>
+  {/if}
   <Button onclick={openCreateDialog}>
     <PlusIcon /> Klasse anlegen
   </Button>

@@ -44,7 +44,7 @@
     <header class="sticky top-0 z-40 border-b bg-background/80 backdrop-blur">
       <div class={cn(containerClass, "flex h-12 items-center justify-between")}>
         {#if title}
-          <span class="text-sm font-medium text-foreground">{title}</span>
+          <h1 class="text-sm font-medium text-foreground">{title}</h1>
         {/if}
         <div class="ml-auto flex items-center gap-2">
           <Sidebar.Trigger

@@ -13,7 +13,6 @@
   import ClassCard from "$lib/components/class-card.svelte";
   import ClassCardMenu from "$lib/components/class-card-menu.svelte";
   import ClassActionDialogs from "$lib/components/class-action-dialogs.svelte";
-  import ArchiveIcon from "@lucide/svelte/icons/archive";
 
   /** Statistik je archivierter Klasse (Schüler/Leistungen/Schnitt), Schlüssel class.id. */
   interface ArchiveStat {
@@ -88,15 +87,9 @@
 
 <div class="flex flex-col gap-6">
 
-<div class="flex flex-wrap items-center justify-between gap-2">
-  <h1 class="flex items-center gap-1.5 text-lg font-semibold tracking-tight">
-    <ArchiveIcon class="size-5 text-muted-foreground" />
-    Archiv
-    {#if archivedClasses.length > 0}
-      <span class="text-sm font-normal text-muted-foreground tabular-nums">{archivedClasses.length}</span>
-    {/if}
-  </h1>
-</div>
+{#if archivedClasses.length > 0}
+  <p class="text-sm text-muted-foreground tabular-nums">{archivedClasses.length}</p>
+{/if}
 
 {#if error ?? classesState.error}
   <p role="alert" class="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">

@@ -148,9 +148,8 @@
   <title>ClassMate — Dashboard</title>
 </svelte:head>
 
-<div class="flex flex-wrap items-center justify-between gap-2">
-  <h1 class="text-lg font-semibold tracking-tight">Dashboard</h1>
-  <p class="text-sm text-muted-foreground tabular-nums">{formatDate(today)}</p>
+<div class="flex flex-wrap items-center gap-2">
+  <p class="ml-auto text-sm text-muted-foreground tabular-nums">{formatDate(today)}</p>
 </div>
 
 {#if error}
