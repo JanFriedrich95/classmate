@@ -341,72 +341,115 @@
 }
 
 /*
- * Farbskala der Zeiterfassungs-Kategorien (/time): sechs Farbtöne, separate Skala
- * für Light- und Dark-Mode. Angewendet über data-cat auf Blöcken, Badges und Chips
- * (.time-cat). Klare 1px-Borders statt Schatten (Jira/Confluence-Stil).
+ * Farbskala der Zeiterfassungs-Kategorien (/time): zehn Farbtöne aus der Palette
+ * (CATEGORY_TONES in src/lib/time-categories.ts, erste sechs = Seed-Kategorien 1..6),
+ * separate Skala für Light- und Dark-Mode. Angewendet über data-cat="<ton>" auf Blöcken,
+ * Badges und Chips (.time-cat); die Zuweisung Ton je Kategorie-ID erfolgt zyklisch nach
+ * Position in der ID-sortierten Kategorieliste. Klare 1px-Borders statt Schatten
+ * (Jira/Confluence-Stil).
  */
 .time-cat {
 	border: 1px solid var(--time-cat-border);
 	background-color: var(--time-cat-bg);
 	color: var(--time-cat-text);
 }
-.time-cat[data-cat="unterricht"] {
+.time-cat[data-cat="blue"] {
 	--time-cat-bg: var(--color-blue-100);
 	--time-cat-border: var(--color-blue-400);
 	--time-cat-text: var(--color-blue-950);
 }
-.time-cat[data-cat="vorbereitung"] {
+.time-cat[data-cat="violet"] {
 	--time-cat-bg: var(--color-violet-100);
 	--time-cat-border: var(--color-violet-400);
 	--time-cat-text: var(--color-violet-950);
 }
-.time-cat[data-cat="nachbereitung"] {
+.time-cat[data-cat="emerald"] {
 	--time-cat-bg: var(--color-emerald-100);
 	--time-cat-border: var(--color-emerald-400);
 	--time-cat-text: var(--color-emerald-950);
 }
-.time-cat[data-cat="korrektur"] {
+.time-cat[data-cat="amber"] {
 	--time-cat-bg: var(--color-amber-100);
 	--time-cat-border: var(--color-amber-400);
 	--time-cat-text: var(--color-amber-950);
 }
-.time-cat[data-cat="konferenz"] {
+.time-cat[data-cat="rose"] {
 	--time-cat-bg: var(--color-rose-100);
 	--time-cat-border: var(--color-rose-400);
 	--time-cat-text: var(--color-rose-950);
 }
-.time-cat[data-cat="sonstiges"] {
+.time-cat[data-cat="cyan"] {
 	--time-cat-bg: var(--color-cyan-100);
 	--time-cat-border: var(--color-cyan-400);
 	--time-cat-text: var(--color-cyan-950);
 }
-.dark .time-cat[data-cat="unterricht"] {
+.time-cat[data-cat="orange"] {
+	--time-cat-bg: var(--color-orange-100);
+	--time-cat-border: var(--color-orange-400);
+	--time-cat-text: var(--color-orange-950);
+}
+.time-cat[data-cat="lime"] {
+	--time-cat-bg: var(--color-lime-100);
+	--time-cat-border: var(--color-lime-400);
+	--time-cat-text: var(--color-lime-950);
+}
+.time-cat[data-cat="green"] {
+	--time-cat-bg: var(--color-green-100);
+	--time-cat-border: var(--color-green-400);
+	--time-cat-text: var(--color-green-950);
+}
+.time-cat[data-cat="pink"] {
+	--time-cat-bg: var(--color-pink-100);
+	--time-cat-border: var(--color-pink-400);
+	--time-cat-text: var(--color-pink-950);
+}
+.dark .time-cat[data-cat="blue"] {
 	--time-cat-bg: var(--color-blue-950);
 	--time-cat-border: var(--color-blue-700);
 	--time-cat-text: var(--color-blue-200);
 }
-.dark .time-cat[data-cat="vorbereitung"] {
+.dark .time-cat[data-cat="violet"] {
 	--time-cat-bg: var(--color-violet-950);
 	--time-cat-border: var(--color-violet-700);
 	--time-cat-text: var(--color-violet-200);
 }
-.dark .time-cat[data-cat="nachbereitung"] {
+.dark .time-cat[data-cat="emerald"] {
 	--time-cat-bg: var(--color-emerald-950);
 	--time-cat-border: var(--color-emerald-700);
 	--time-cat-text: var(--color-emerald-200);
 }
-.dark .time-cat[data-cat="korrektur"] {
+.dark .time-cat[data-cat="amber"] {
 	--time-cat-bg: var(--color-amber-950);
 	--time-cat-border: var(--color-amber-700);
 	--time-cat-text: var(--color-amber-200);
 }
-.dark .time-cat[data-cat="konferenz"] {
+.dark .time-cat[data-cat="rose"] {
 	--time-cat-bg: var(--color-rose-950);
 	--time-cat-border: var(--color-rose-700);
 	--time-cat-text: var(--color-rose-200);
 }
-.dark .time-cat[data-cat="sonstiges"] {
+.dark .time-cat[data-cat="cyan"] {
 	--time-cat-bg: var(--color-cyan-950);
 	--time-cat-border: var(--color-cyan-700);
 	--time-cat-text: var(--color-cyan-200);
+}
+.dark .time-cat[data-cat="orange"] {
+	--time-cat-bg: var(--color-orange-950);
+	--time-cat-border: var(--color-orange-700);
+	--time-cat-text: var(--color-orange-200);
+}
+.dark .time-cat[data-cat="lime"] {
+	--time-cat-bg: var(--color-lime-950);
+	--time-cat-border: var(--color-lime-700);
+	--time-cat-text: var(--color-lime-200);
+}
+.dark .time-cat[data-cat="green"] {
+	--time-cat-bg: var(--color-green-950);
+	--time-cat-border: var(--color-green-700);
+	--time-cat-text: var(--color-green-200);
+}
+.dark .time-cat[data-cat="pink"] {
+	--time-cat-bg: var(--color-pink-950);
+	--time-cat-border: var(--color-pink-700);
+	--time-cat-text: var(--color-pink-200);
 }
