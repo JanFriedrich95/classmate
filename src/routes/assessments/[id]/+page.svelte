@@ -50,7 +50,6 @@
     schemeValueError,
     schemeValueForSumThresholds,
   } from "$lib/grading-model.js";
-  import { gradeAtPercentOfMax } from "$lib/grade-math.js";
   import { parseExamTaskList } from "$lib/exam-task-list.js";
   import { scoreColorBarClass, scoreColorClass } from "$lib/score-color.js";
   import {
@@ -395,20 +394,12 @@
       ? effectiveGradeThresholdsLocal(overview.scheme, overview.grade1_from, overview.grade6_upto)
       : null,
   );
-  // Rein lesende Anzeige „Note bei 50 %“: nur bei input_mode 'points' mit gesetztem
-  // max_points und vorhandener Schwellentabelle; sonst null (keine Anzeige). dieselbe
-  // Formel wie die echte Notenberechnung (gradeAtPercentOfMax, gespiegelt zum Backend).
-  const gradeAt50 = $derived.by(() => {
-    const o = overview;
-    if (!o || assessment?.input_mode !== "points") return null;
-    return gradeAtPercentOfMax({
-      maxPoints: o.max_points,
-      percent: 50,
-      scheme: o.scheme,
-      grade1From: o.grade1_from,
-      grade6Upto: o.grade6_upto,
-    });
-  });
+  // Rein lesende Kennzahl „Note bei 50 % der Punkte“: serverseitig von exam_point_overview
+  // geliefert (grade_at_half_points) und dort über dieselbe Umrechnung wie die echte
+  // Schüler-Note gerechnet (effektive Schwellen + Rundungsregel des Schemas) — keine
+  // Frontend-Duplikat-Formel. null, wenn die Leistung kein max_points hat (z. B.
+  // Direkt-Noten ohne Punktesystem) oder nicht im Punkte-Modus ist -> keine Anzeige.
+  const gradeAt50 = $derived(overview?.grade_at_half_points ?? null);
   /** Klasse des Edit-Dialogs und daraus abgeleitetes Fach (Migration 0010: Fach folgt aus der Klasse). */
   const editClass = $derived(classes.find((c) => c.id === editClassId) ?? null);
   const editSubject = $derived(
@@ -1493,7 +1484,12 @@
           {#each avgRowsSorted as row, i (row.student_id)}
             {@const entries = avgEntriesByStudent.get(row.student_id) ?? []}
             <TableRow
-              class={i > 0 && i % 5 === 0 ? "border-t-2 border-muted-foreground/50" : undefined}
+              class={cn(
+                i > 0 && i % 5 === 0 && "border-t-2 border-muted-foreground/50",
+                // Default-Rand (border-b) an der Trennkante unterdrücken (5. Zeile und
+                // Folgezeile), damit nur die border-t-2-Linie als eine Trennlinie bleibt.
+                (i % 5 === 4 || (i > 0 && i % 5 === 0)) && "border-b-0",
+              )}
             >
               <TableCell class="px-2 py-1 font-medium">
                 <div class="flex items-center gap-1.5">
@@ -1781,6 +1777,10 @@
                   highlightStudentId === row.student_id && "bg-primary/10",
                   // 5er-Gruppierung: nach jedem 5. Schüler (Zeilenindex 5, 10, …) Trennlinie.
                   ri > 0 && ri % 5 === 0 && "border-t-2 border-muted-foreground/50",
+                  // Default-Rand (border-b) der Tabellenzeile an der Trennkante
+                  // unterdrücken (5. Zeile und Folgezeile): sonst zeichnet sich neben der
+                  // border-t-2-Linie eine zweite Linie ab — es bleibt genau eine Trennlinie.
+                  (ri % 5 === 4 || (ri > 0 && ri % 5 === 0)) && "border-b-0",
                   // Hinweis „zuletzt bearbeitet“: Akzent-Füllung + linke Leiste auf den
                   // Zellen (siehe .row-hint in app.css), koexistiert mit hover.
                   lastRowHintId === row.student_id && "row-hint",

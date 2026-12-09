@@ -1827,6 +1827,13 @@
                           // 5er-Gruppierung: nach jedem 5. Schüler (Zeilenindex 5, 10, …)
                           // deutlich sichtbare Trennlinie am oberen Rand der Folgezeile.
                           ri > 0 && ri % 5 === 0 && "border-t-2 border-muted-foreground/50",
+                          // Der Default-Rand (border-b) der Tabellenzeile ist die zweite Linie
+                          // an der Trennkante: Er rendert zellenseitig und wird in der Namensspalte
+                          // durch die sticky Namens-Zelle (opaque bg) verdeckt, daher optisch erst
+                          // rechts vom Namen sichtbar. An der Trennkante (5. Zeile und Folgezeile)
+                          // wird er unterdrückt, damit nur die border-t-2-Linie über die volle
+                          // Zeilenbreite bleibt.
+                          (ri % 5 === 4 || (ri > 0 && ri % 5 === 0)) && "border-b-0",
                         )}
                       >
                         <!-- Namensspalte in der Zeile: sticky left, opaque bg inkl. Hover-Farbe (bei

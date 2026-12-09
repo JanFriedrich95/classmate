@@ -62,7 +62,7 @@
     headerPercent: number | null;
     /** Gesamtnotendurchschnitt, null = keine Note vergeben. */
     gradeAverage: number | null;
-    /** Note bei 50 % der erreichbaren Punkte (rein lesend), null = nicht berechenbar/keine Anzeige. */
+    /** Note bei 50 % der Punkte (serverseitig gerechnet, rein lesend), null = nicht berechenbar/keine Anzeige. */
     gradeAt50?: number | null;
     /** Ø Punkte pro Aufgabe (absolut) und relativ in Prozent. */
     avgPerTask: { avg: number | null; rel: number | null };
@@ -259,7 +259,7 @@
         >
           {formatSchemeValue(schemeKind, gradeAt50)}
         </p>
-        <p class="text-xs text-muted-foreground">Note bei 50 %</p>
+        <p class="text-xs text-muted-foreground">Note bei 50 % der Punkte</p>
       </div>
     {/if}
     <div class="flex min-w-28 flex-col gap-1">
