@@ -7,10 +7,9 @@
    * Zusammensetzungs-Balken (KA · mündlich · Heft · sonstige, Breite proportional
    * zum Anteil an der Gesamtnotenzahl der Klasse) im Zeitfenster des Halbjahres.
    * Keine eigene Sektionskarte mehr: ein schlichter Streifen unterhalb der
-   * Klassenliste. Warnhinweis (einzige Regel): mündliche Noten < Schülerzahl der
-   * Klasse -> kleines amber Badge „mündlich dünn“ am Zeilenende. Rendert NULL, wenn
-   * keine Klasse irgendeine Note im Fenster hat. Über das Anpassen-Menü (Key
-   * „grade-basis") weiterhin ein-/ausblendbar.
+   * Klassenliste. Der Klassenname ist ein Link zur Klassendetailseite. Rendert
+   * NULL, wenn keine Klasse irgendeine Note im Fenster hat. Über das Anpassen-Menü
+   * (Key „grade-basis") weiterhin ein-/ausblendbar.
    */
   let {
     basis,
@@ -57,8 +56,6 @@
     name: string;
     total: number;
     segments: RowSegment[];
-    /** Mündliche Noten < Schülerzahl -> amber Badge am Zeilenende (nur bei Noten). */
-    thinMouth: boolean;
     /** title-Tooltip mit absoluten Zahlen inkl. Null-Anteilen. */
     tooltip: string;
     /** aria-label der Zeile: Zusammensetzung als Text. */
@@ -86,7 +83,6 @@
         name,
         total,
         segments,
-        thinMouth: total > 0 && b.muendlich_count < b.student_count,
         tooltip: `${b.exam_grade_count} KA · ${b.muendlich_count} mündlich · ${b.heft_count} Heft · ${b.sonstige_count} sonstige`,
         ariaLabel: `${name}: ${b.exam_grade_count} Klassenarbeitsnoten, ${b.muendlich_count} mündliche, ${b.heft_count} Heft, ${b.sonstige_count} sonstige`,
       };
@@ -106,7 +102,9 @@
     <p class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
       Notenbasis · {windowLabel}
     </p>
-    <ul class="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+    <ul
+      class="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs lowercase text-muted-foreground"
+    >
       {#each SEGMENTS as seg (seg.key)}
         <li class="flex items-center gap-1">
           <span class="size-2 shrink-0 rounded-full {seg.className}" aria-hidden="true"></span>
@@ -117,7 +115,11 @@
     <ul class="flex flex-col gap-0.5">
       {#each rows as row (row.class_id)}
         <li class="flex items-center gap-2 rounded-sm px-1.5 py-0.5 text-xs" title={row.tooltip}>
-          <span class="w-16 shrink-0 truncate font-medium whitespace-nowrap">{row.name}</span>
+          <a
+            href={`/classes/${row.class_id}`}
+            class="w-16 shrink-0 truncate rounded-sm font-medium whitespace-nowrap hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            title={`${row.name} öffnen`}>{row.name}</a
+          >
           {#if row.total > 0}
             <span
               class="flex h-2.5 min-w-0 flex-1 overflow-hidden rounded-full"
@@ -131,12 +133,6 @@
             <span class="shrink-0 text-muted-foreground tabular-nums">{row.total}</span>
           {:else}
             <span class="min-w-0 flex-1 text-muted-foreground">keine Noten</span>
-          {/if}
-          {#if row.thinMouth}
-            <span
-              class="shrink-0 rounded border border-amber-500/50 bg-amber-500/10 px-1.5 py-px text-[10px] font-medium text-amber-700 dark:text-amber-400"
-              >mündlich dünn</span
-            >
           {/if}
         </li>
       {/each}
