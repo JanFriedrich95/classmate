@@ -4,7 +4,15 @@
  *   pnpm test   (node --test "src/lib/*.test.ts", Type-Stripping ab Node 22.18)
  * Schlägt ein Check fehl, wirft das File einen Fehler -> Exit-Code != 0.
  */
-import { dayDiff, formatHoursDe, relativeDateLabel, whenLabel } from "./dashboard-utils.ts";
+import {
+  dayDiff,
+  daySummarySentence,
+  formatHoursDe,
+  relativeDateLabel,
+  sinceLabel,
+  timeSegments,
+  whenLabel,
+} from "./dashboard-utils.ts";
 
 let failures = 0;
 
@@ -49,6 +57,69 @@ eq("volle Stunden", formatHoursDe(720), "12 h");
 eq("Stunden mit halber Nachkommastelle", formatHoursDe(750), "12,5 h");
 eq("unter einer Stunde", formatHoursDe(45), "0,8 h");
 eq("Minuswert", formatHoursDe(-90), "-1,5 h");
+
+// --- daySummarySentence ---
+eq(
+  "summary beide leer",
+  daySummarySentence(0, 0),
+  "Heute stehen keine Leistungen an. Alle Noten sind erfasst.",
+);
+eq(
+  "summary eine Leistung, keine offenen Noten",
+  daySummarySentence(1, 0),
+  "Heute steht eine Leistung an. Alle Noten sind erfasst.",
+);
+eq(
+  "summary mehrere Leistungen, offene Noten",
+  daySummarySentence(3, 12),
+  "Heute stehen 3 Leistungen an. 12 Noten sind noch offen.",
+);
+eq(
+  "summary keine Leistung, offene Noten",
+  daySummarySentence(0, 5),
+  "Heute stehen keine Leistungen an. 5 Noten sind noch offen.",
+);
+eq(
+  "summary Singular Note",
+  daySummarySentence(1, 1),
+  "Heute steht eine Leistung an. 1 Note ist noch offen.",
+);
+
+// --- sinceLabel ---
+eq("sinceLabel heute", sinceLabel(0), "heute fällig");
+eq("sinceLabel 1 Tag", sinceLabel(1), "seit 1 Tag");
+eq("sinceLabel N Tage", sinceLabel(2), "seit 2 Tagen");
+eq("sinceLabel viele Tage", sinceLabel(14), "seit 14 Tagen");
+
+// --- timeSegments ---
+eq("timeSegments leer", timeSegments([]), []);
+eq(
+  "timeSegments Gesamt 0",
+  timeSegments([
+    { category: "a", minutes: 0 },
+    { category: "b", minutes: 0 },
+  ]),
+  [
+    { category: "a", minutes: 0, percent: 0 },
+    { category: "b", minutes: 0, percent: 0 },
+  ],
+);
+const segs = timeSegments([
+  { category: "Vorbereitung", minutes: 378 },
+  { category: "Sonstiges", minutes: 78 },
+  { category: "Korrektur", minutes: 60 },
+]);
+eq(
+  "timeSegments Summe exakt 100",
+  Math.round(segs.reduce((s, x) => s + x.percent, 0) * 10) / 10,
+  100,
+);
+eq("timeSegments Reihenfolge bleibt", segs.map((s) => s.category), ["Vorbereitung", "Sonstiges", "Korrektur"]);
+eq(
+  "timeSegments gerundete Werte (Rest auf größtes Segment)",
+  segs.map((s) => s.percent),
+  [73.3, 15.1, 11.6],
+);
 
 if (failures > 0) {
   throw new Error(`dashboard-utils: ${failures} Check(s) fehlgeschlagen`);

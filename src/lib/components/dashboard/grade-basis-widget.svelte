@@ -4,11 +4,12 @@
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
 
   /**
-   * Hinweis-Streifen „Mündliche Noten" (span 3, self-hiding — KEINE Voll-Card):
-   * einzeiliger, kompakter Streifen wie die KPI-Zeile, max. eine Zeile je Klasse.
-   * Rendert NULL, wenn grade_basis leer ist oder ALLE Klassen ohne jede Note im
-   * Zeitfenster. Hervorhebung (einzige Regel): mündliche Noten < Schülerzahl der
-   * Klasse -> Zeile dezent amber. Kein Link-Konstrukt (Navigation über Klassenkarten).
+   * Kompakte sekundäre Darstellung der Notenbasis je Klasse („3 KA · 2 mündlich · 1 Heft“,
+   * bzw. „keine Noten“) im Zeitfenster des Halbjahres. Keine eigene Sektionskarte mehr:
+   * ein schlichter Streifen unterhalb der Klassenliste. Hervorhebung (einzige Regel):
+   * mündliche Noten < Schülerzahl der Klasse -> Zeile dezent amber. Rendert NULL, wenn
+   * keine Klasse irgendeine Note im Fenster hat. Über das Anpassen-Menü (Key „grade-basis")
+   * weiterhin ein-/ausblendbar.
    */
   let {
     basis,
@@ -50,20 +51,19 @@
     }),
   );
 
-  /** Self-hiding: leerer Bestand ODER alle Klassen ohne jede Note im Fenster -> NULL. */
+  /** Leerer Bestand ODER alle Klassen ohne jede Note im Fenster -> NULL. */
   const hidden = $derived(rows.length === 0 || rows.every((r) => r.parts.length === 0));
 
   const windowLabel = $derived(label ?? "gesamten Bestand");
 </script>
 
 {#if loading}
-  <Skeleton class="h-16 lg:col-span-3" aria-label="Mündliche Noten lädt" />
+  <Skeleton class="h-10" aria-label="Notenbasis lädt" />
 {:else if !hidden}
-  <!-- Hinweis-Streifen: rund, Border, dezenter Hintergrund — kompakt wie die KPI-Zeile -->
-  <section
-    class="rounded-md border bg-muted/30 px-3 py-2 lg:col-span-3"
-    aria-label="Mündliche Noten"
-  >
+  <div class="rounded-md border bg-background px-3 py-2" aria-label="Notenbasis je Klasse">
+    <p class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+      Notenbasis · {windowLabel}
+    </p>
     <ul class="flex flex-col gap-0.5">
       {#each rows as row (row.class_id)}
         <li
@@ -89,5 +89,5 @@
         </li>
       {/each}
     </ul>
-  </section>
+  </div>
 {/if}

@@ -39,13 +39,10 @@ for (const key of DASHBOARD_WIDGET_KEYS) {
   eq(`Default ${key} sichtbar`, defaults[key].visible, true);
 }
 
-// --- Registry-Contract selfHiding ---
-eq("upcoming self-hiding", DASHBOARD_WIDGET_DEFS.upcoming.selfHiding, true);
-eq("time-week self-hiding", DASHBOARD_WIDGET_DEFS["time-week"].selfHiding, true);
-eq("classes nicht self-hiding", DASHBOARD_WIDGET_DEFS.classes.selfHiding, false);
-eq("grade-basis self-hiding", DASHBOARD_WIDGET_DEFS["grade-basis"].selfHiding, true);
-eq("overdue self-hiding", DASHBOARD_WIDGET_DEFS.overdue.selfHiding, true);
-eq("recent-grades self-hiding", DASHBOARD_WIDGET_DEFS["recent-grades"].selfHiding, true);
+// --- Registry-Contract selfHiding: seit dem Redesign zeigen alle Sektionen Empty States ---
+for (const key of DASHBOARD_WIDGET_KEYS) {
+  eq(`${key} nicht self-hiding`, DASHBOARD_WIDGET_DEFS[key].selfHiding, false);
+}
 
 // --- Parse: ungültige Werte liefern Defaults ---
 eq("parse null", parseDashboardWidgets(null), defaults);

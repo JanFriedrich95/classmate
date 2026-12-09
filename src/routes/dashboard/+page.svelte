@@ -2,15 +2,17 @@
   import {
     dashboardSummary,
     errorMessage,
+    listExamKinds,
     listGradingSchemes,
     listTimeCategories,
     type DashboardSummary,
     type DashboardTimeWeek,
+    type ExamKind,
     type GradingScheme,
     type TimeCategory,
   } from "$lib/ipc";
-  import { formatDateDe as formatDate } from "$lib/date-format.js";
-  import { todayIso } from "$lib/dashboard-utils.js";
+  import { formatDateLongDe } from "$lib/date-format.js";
+  import { dayDiff, daySummarySentence, todayIso } from "$lib/dashboard-utils.js";
   import { classesState } from "$lib/classes-state.svelte.js";
   import { DASHBOARD_WIDGET_DEFS } from "$lib/dashboard-widgets.js";
   import {
@@ -33,6 +35,7 @@
 
   let summary = $state<DashboardSummary | null>(null);
   let schemes = $state<GradingScheme[]>([]);
+  let examKinds = $state<ExamKind[]>([]);
   /** Zeiterfassungs-Kategorien zur Farbauflösung im Wochenwidget (Name -> Farbe). */
   let timeCategories = $state<TimeCategory[]>([]);
   let loading = $state(true);
@@ -49,21 +52,23 @@
     previous_total_minutes: 0,
   };
 
-  // Lädt alle Dashboard-Daten beim Mount in EINEM read-only Aufruf plus die Notenschemata
-  // (für die scheme-abhängige Anzeige der Schnitte/Noten) und die Widget-Registry.
+  // Lädt alle Dashboard-Daten beim Mount in EINEM read-only Aufruf plus Notenschemata,
+  // Leistungsarten (Icons), Zeiterfassungs-Kategorien und die Widget-Registry.
   // State wird erst nach dem ersten await geschrieben, daher läuft der Effekt nur einmal.
   $effect(() => {
     void (async () => {
       try {
-        const [loadedSummary, loadedSchemes, loadedTimeCategories] = await Promise.all([
+        const [loadedSummary, loadedSchemes, loadedExamKinds, loadedTimeCategories] = await Promise.all([
           dashboardSummary(today),
           listGradingSchemes(),
+          listExamKinds(),
           listTimeCategories(),
           classesState.reload(),
           loadDashboardWidgets(),
         ]);
         summary = loadedSummary;
         schemes = loadedSchemes;
+        examKinds = loadedExamKinds;
         timeCategories = loadedTimeCategories;
         error = null;
       } catch (e) {
@@ -74,10 +79,10 @@
     })();
   });
 
-  // Frische Installation ohne Klassen: Einstiegshilfe statt leerer Widgets.
+  // Frische Installation ohne Klassen: Einstiegshilfe statt leerer Sektionen.
   const hasClasses = $derived((summary?.classes.length ?? 0) > 0);
 
-  /** Unvollständige (vergangene) Leistungen gruppiert nach Klassen-ID für die Karten-Badges. */
+  /** Unvollständige (vergangene) Leistungen gruppiert nach Klassen-ID für die Status-Spalte. */
   const incompleteByClass = $derived(
     summary
       ? summary.incomplete_exams.reduce(
@@ -87,71 +92,48 @@
       : new Map<number, number>(),
   );
 
-  /** Klassen-IDs mit irgendeiner Leistung (anstehend oder unvollständig) für die Karten-Hinweise. */
-  const examClassIds = $derived(
-    new Set(
-      [...(summary?.upcoming_exams ?? []), ...(summary?.incomplete_exams ?? [])].map((e) => e.class_id),
-    ),
-  );
+  // --- Kopfbereich: dynamische Tageszusammenfassung aus den tatsächlichen Daten ----------
 
-  /** Sichtbare Widgets in Registry-Reihenfolge — der Grid-Renderer iteriert darüber. */
-  const visibleKeys = $derived(dashboardWidgets.visibleKeysByOrder());
+  /** Leistungen von heute (für die Zusammenfassung und die Sektion „Heute“). */
+  const upcomingTodayCount = $derived(
+    (summary?.upcoming_exams ?? []).filter((e) => dayDiff(e.date, today) === 0).length,
+  );
+  /** Summe der fehlenden Noten über alle offenen Leistungen. */
+  const missingGradesCount = $derived(
+    (summary?.incomplete_exams ?? []).reduce((sum, e) => sum + e.missing, 0),
+  );
+  const daySummary = $derived(daySummarySentence(upcomingTodayCount, missingGradesCount));
 
   /** Alle Widgets (auch versteckte) in Registry-Reihenfolge — für das Anpassen-Menü. */
   const menuKeys = $derived(dashboardWidgets.allKeysByOrder());
-
-  /** Rendert nach self-hiding überhaupt noch ein Widget? (nur relevant bei geladenen Daten) */
-  const anyWidgetRendered = $derived(
-    visibleKeys.some((key) => {
-      if (!DASHBOARD_WIDGET_DEFS[key].selfHiding) return true;
-      if (key === "upcoming") return (summary?.upcoming_exams.length ?? 0) > 0;
-      if (key === "time-week")
-        return ((summary?.time_week.current_total_minutes ?? 0) +
-          (summary?.time_week.previous_total_minutes ?? 0)) > 0;
-      if (key === "grade-basis")
-        return (summary?.grade_basis ?? []).some(
-          (g) =>
-            g.exam_grade_count > 0 ||
-            g.muendlich_count > 0 ||
-            g.heft_count > 0 ||
-            g.sonstige_count > 0,
-        );
-      if (key === "overdue") return (summary?.incomplete_exams.length ?? 0) > 0;
-      if (key === "recent-grades") return (summary?.recent_grades.length ?? 0) > 0;
-      return true;
-    }),
-  );
-
-  // --- Feste KPI-Zeile (keine Widgets, nicht abschaltbar) -------------------------------
-
-  const kpiClassCount = $derived(summary?.classes.length ?? 0);
-  const kpiStudentCount = $derived(
-    (summary?.classes ?? []).reduce((sum, c) => sum + c.student_count, 0),
-  );
-  const kpiUpcomingCount = $derived(summary?.upcoming_exams.length ?? 0);
-  const kpiOpenGrades = $derived(
-    (summary?.incomplete_exams ?? []).reduce((sum, e) => sum + e.missing, 0),
-  );
 </script>
 
 <svelte:head>
   <title>ClassMate — Dashboard</title>
 </svelte:head>
 
-<div class="flex flex-wrap items-center gap-2">
-  <p class="ml-auto text-sm text-muted-foreground tabular-nums">{formatDate(today)}</p>
+<!-- Kopfbereich: Datum, Überschrift, dynamische Tageszusammenfassung — bewusst OHNE
+     KPI-Leiste und ohne Schnellaktions-Buttons. Rechts das bestehende Anpassen-Menü. -->
+<div class="flex items-start justify-between gap-4">
+  <div class="min-w-0">
+    <p class="text-sm text-muted-foreground">{formatDateLongDe(today)}</p>
+    <h2 class="mt-1 text-[27px] leading-8 font-semibold text-foreground">Dein Arbeitstag</h2>
+    {#if summary}
+      <p class="mt-1 text-sm text-muted-foreground">{daySummary}</p>
+    {/if}
+  </div>
   <DropdownMenu.Root>
     <DropdownMenu.Trigger
-      class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
-      aria-label="Widgets anpassen"
-      title="Widgets anpassen"
+      class="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/80"
+      aria-label="Sektionen anpassen"
+      title="Sektionen anpassen"
     >
       <Settings2Icon class="size-4" />
     </DropdownMenu.Trigger>
     <DropdownMenu.Content align="end" class="w-56">
       <!-- Group-Pflicht: bits-ui verlangt für Label (GroupHeading) einen Menu.Group-Kontext -->
       <DropdownMenu.Group>
-        <DropdownMenu.Label>Widgets anpassen</DropdownMenu.Label>
+        <DropdownMenu.Label>Sektionen anpassen</DropdownMenu.Label>
         <DropdownMenu.Separator />
         {#each menuKeys as key (key)}
           {@const def = DASHBOARD_WIDGET_DEFS[key]}
@@ -176,29 +158,6 @@
   </DropdownMenu.Root>
 </div>
 
-{#if summary}
-  <!-- Feste KPI-Zeile über dem Widget-Grid: kompakte Chips, keine Widgets,
-       0-Werte werden bewusst angezeigt (z. B. „Offene Noten 0") -->
-  <div class="flex flex-wrap items-center gap-2" aria-label="Kennzahlen">
-    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
-      <span class="font-semibold tabular-nums">{kpiClassCount}</span>
-      <span class="text-muted-foreground">{kpiClassCount === 1 ? "Klasse" : "Klassen"}</span>
-    </span>
-    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
-      <span class="font-semibold tabular-nums">{kpiStudentCount}</span>
-      <span class="text-muted-foreground">Schüler</span>
-    </span>
-    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
-      <span class="font-semibold tabular-nums">{kpiUpcomingCount}</span>
-      <span class="text-muted-foreground">Anstehend</span>
-    </span>
-    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
-      <span class="font-semibold tabular-nums">{kpiOpenGrades}</span>
-      <span class="text-muted-foreground">Offene Noten</span>
-    </span>
-  </div>
-{/if}
-
 {#if error}
   <p role="alert" class="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
     {error}
@@ -219,64 +178,58 @@
       </Button>
     </Card.Content>
   </Card.Root>
-{:else if loading || summary}
-  {#if summary && !loading && !anyWidgetRendered}
-    <!-- Self-hiding hat alle Widgets ausgeblendet: Empty-State statt leerem Grid -->
-    <div class="rounded-md border border-dashed px-3 py-6 text-center text-sm text-muted-foreground">
-      Keine Inhalte — Widgets über das Anpassen-Menü einblenden
+{:else if summary || loading}
+  <!-- Zweispaltiger, aufgabenorientierter Arbeitsplatz: links ca. 65 % (Heute, Offene
+       Aufgaben, Meine Klassen), rechts ca. 35 % (Zeiterfassung, Zuletzt erfasste Noten)
+       mit dezenter vertikaler Trennlinie auf Desktop. Beide Spalten laufen unabhängig
+       vertikal; auf schmalen Screens stapeln die Sektionen in der definierten Reihenfolge. -->
+  <div class="grid items-start gap-8 lg:grid-cols-[minmax(0,13fr)_minmax(0,7fr)]">
+    <div class="flex min-w-0 flex-col gap-7">
+      {#if dashboardWidgets.isVisible("upcoming")}
+        <UpcomingWidget
+          exams={summary?.upcoming_exams ?? []}
+          {today}
+          {examKinds}
+          {loading}
+        />
+      {/if}
+      {#if dashboardWidgets.isVisible("overdue")}
+        <OverdueWidget exams={summary?.incomplete_exams ?? []} {examKinds} {loading} />
+      {/if}
+      {#if dashboardWidgets.isVisible("classes")}
+        <ClassesWidget
+          classes={summary?.classes ?? []}
+          {schemes}
+          {incompleteByClass}
+          {loading}
+        />
+      {/if}
+      {#if dashboardWidgets.isVisible("grade-basis")}
+        <GradeBasisWidget
+          basis={summary?.grade_basis ?? []}
+          classes={summary?.classes ?? []}
+          label={summary?.grade_basis_label ?? null}
+          {loading}
+        />
+      {/if}
     </div>
-  {:else}
-    <!-- Grid-Renderer: 3 Spalten auf lg, Widgets nach Registry-Reihenfolge,
-         einspaltig gestapelt unter lg. Ausnahme linke Spalte: die span-1-Widgets
-         (Anstehend, Zeiterfassung) stapeln untereinander, damit die linke Spalte
-         Anstehend + Zeitwoche zeigt -->
-    <div class="grid items-start gap-4 lg:grid-cols-3">
-      <div class="flex flex-col gap-4">
-        {#each visibleKeys as key (key)}
-          {#if key === "upcoming"}
-            <UpcomingWidget
-              exams={summary?.upcoming_exams ?? []}
-              incomplete={summary?.incomplete_exams ?? []}
-              {today}
-              {loading}
-            />
-          {:else if key === "time-week"}
-            <TimeWeekWidget
-              week={summary?.time_week ?? EMPTY_TIME_WEEK}
-              categories={timeCategories}
-              {loading}
-            />
-          {/if}
-        {/each}
-      </div>
-      {#each visibleKeys as key (key)}
-        {#if key === "classes"}
-          <ClassesWidget
-            classes={summary?.classes ?? []}
-            {schemes}
-            {incompleteByClass}
-            {examClassIds}
-            {loading}
-          />
-        {:else if key === "grade-basis"}
-          <GradeBasisWidget
-            basis={summary?.grade_basis ?? []}
-            classes={summary?.classes ?? []}
-            label={summary?.grade_basis_label ?? null}
-            {loading}
-          />
-        {:else if key === "overdue"}
-          <OverdueWidget exams={summary?.incomplete_exams ?? []} {loading} />
-        {:else if key === "recent-grades"}
-          <RecentGradesWidget
-            grades={summary?.recent_grades ?? []}
-            {schemes}
-            classes={summary?.classes ?? []}
-            {today}
-            {loading}
-          />
-        {/if}
-      {/each}
+    <div class="flex min-w-0 flex-col gap-7 border-t pt-7 lg:border-t-0 lg:border-l lg:pl-8 lg:pt-0">
+      {#if dashboardWidgets.isVisible("time-week")}
+        <TimeWeekWidget
+          week={summary?.time_week ?? EMPTY_TIME_WEEK}
+          categories={timeCategories}
+          {loading}
+        />
+      {/if}
+      {#if dashboardWidgets.isVisible("recent-grades")}
+        <RecentGradesWidget
+          grades={summary?.recent_grades ?? []}
+          {schemes}
+          classes={summary?.classes ?? []}
+          {today}
+          {loading}
+        />
+      {/if}
     </div>
-  {/if}
+  </div>
 {/if}

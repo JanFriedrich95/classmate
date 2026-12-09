@@ -28,17 +28,19 @@ export interface DashboardWidgetDef {
   /**
    * Registry-Contract: selfHiding=true bedeutet, ein Widget mit leerem Datenbestand
    * rendert NULL (verschwindet komplett, auch kein leerer Rahmen).
+   * Seit dem Redesign (aufgabenorientierter Arbeitsplatz) false: Sektionen zeigen
+   * definierte Empty States („Heute stehen keine Leistungen an.“ etc.).
    */
   selfHiding: boolean;
 }
 
 export const DASHBOARD_WIDGET_DEFS: Record<DashboardWidgetKey, DashboardWidgetDef> = {
-  upcoming: { title: "Anstehend", selfHiding: true },
-  "time-week": { title: "Zeiterfassung", selfHiding: true },
-  classes: { title: "Klassen", selfHiding: false },
-  "grade-basis": { title: "Mündliche Noten", selfHiding: true },
-  overdue: { title: "Korrektur-Rückstand", selfHiding: true },
-  "recent-grades": { title: "Zuletzt erfasste Noten", selfHiding: true },
+  upcoming: { title: "Heute", selfHiding: false },
+  "time-week": { title: "Zeiterfassung", selfHiding: false },
+  classes: { title: "Meine Klassen", selfHiding: false },
+  "grade-basis": { title: "Notenbasis je Klasse", selfHiding: false },
+  overdue: { title: "Offene Aufgaben", selfHiding: false },
+  "recent-grades": { title: "Zuletzt erfasste Noten", selfHiding: false },
 };
 
 /** Settings-Key in der app_settings-Tabelle (JSON-Wert, siehe getSettings/setSetting). */

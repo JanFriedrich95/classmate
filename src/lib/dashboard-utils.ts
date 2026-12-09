@@ -85,3 +85,60 @@ export function examTitle(exam: DashboardUpcomingExam | DashboardIncompleteExam)
 export function formatHoursDe(minutes: number): string {
   return `${formatNumDe(minutes / 60, 1)} h`;
 }
+
+/**
+ * Dynamische Tageszusammenfassung für den Dashboard-Kopfbereich, z. B.
+ * „Heute steht eine Leistung an. 3 Noten sind noch offen.“
+ * Singular/Plural und beide Leerzustände werden abgedeckt.
+ */
+export function daySummarySentence(upcomingTodayCount: number, missingGradesCount: number): string {
+  const exams =
+    upcomingTodayCount === 0
+      ? "Heute stehen keine Leistungen an."
+      : upcomingTodayCount === 1
+        ? "Heute steht eine Leistung an."
+        : `Heute stehen ${upcomingTodayCount} Leistungen an.`;
+  const grades =
+    missingGradesCount === 0
+      ? "Alle Noten sind erfasst."
+      : missingGradesCount === 1
+        ? "1 Note ist noch offen."
+        : `${missingGradesCount} Noten sind noch offen.`;
+  return `${exams} ${grades}`;
+}
+
+/** „heute fällig“ / „seit 1 Tag“ / „seit N Tagen“ für offene Aufgaben. */
+export function sinceLabel(daysSince: number): string {
+  if (daysSince <= 0) return "heute fällig";
+  if (daysSince === 1) return "seit 1 Tag";
+  return `seit ${daysSince} Tagen`;
+}
+
+/** Ein Segment des segmentierten Wochenbalkens der Zeiterfassung. */
+export interface TimeSegment {
+  category: string;
+  minutes: number;
+  /** Anteil am Wochen-Gesamtwert in Prozent (0..100); bei 0 Minuten Gesamtwert -> 0. */
+  percent: number;
+}
+
+/**
+ * Segmentierte Balken-Anteile der Zeiterfassung: Prozent je Kategorie bezogen auf die
+ * Summe der aktuellen Woche. Rundungsreste werden auf das größte Segment aufgeschlagen,
+ * damit die Segmente zusammen genau 100 % ergeben (Balken nie kürzer als voll).
+ */
+export function timeSegments(current: { category: string; minutes: number }[]): TimeSegment[] {
+  const total = current.reduce((sum, c) => sum + c.minutes, 0);
+  if (total <= 0) return current.map((c) => ({ ...c, percent: 0 }));
+  const segments = current.map((c) => ({ ...c, percent: (c.minutes / total) * 100 }));
+  const rounded = segments.map((s) => ({ ...s, percent: Math.floor(s.percent * 10) / 10 }));
+  const rest = Math.round((100 - rounded.reduce((sum, s) => sum + s.percent, 0)) * 10) / 10;
+  if (rest !== 0 && rounded.length > 0) {
+    let largest = 0;
+    rounded.forEach((s, i) => {
+      if (s.percent > rounded[largest].percent) largest = i;
+    });
+    rounded[largest].percent = Math.round((rounded[largest].percent + rest) * 10) / 10;
+  }
+  return rounded;
+}

@@ -1,80 +1,86 @@
 <script lang="ts">
-  import type { DashboardIncompleteExam } from "$lib/ipc";
-  import { examTitle } from "$lib/dashboard-utils.js";
-  import { cn } from "$lib/utils.js";
-  import DashboardWidget from "$lib/components/dashboard-widget.svelte";
-  import HourglassIcon from "@lucide/svelte/icons/hourglass";
-
-  /** Ab diesem Alter (Tage) gilt ein Eintrag als dringend (rote Hervorhebung). */
-  const URGENT_DAYS = 7;
+  import type { DashboardIncompleteExam, ExamKind } from "$lib/ipc";
+  import { examTitle, sinceLabel } from "$lib/dashboard-utils.js";
+  import { examKindIcon } from "$lib/exam-kinds.js";
+  import { Skeleton } from "$lib/components/ui/skeleton/index.js";
+  import DashboardSection from "$lib/components/dashboard/dashboard-section.svelte";
+  import CircleCheckIcon from "@lucide/svelte/icons/circle-check";
 
   /**
-   * Widget „Korrektur-Rückstand" (span 3, self-hiding): unvollständige Leistungen in
-   * der Backend-Sortierung (am längsten offen zuerst), einzeilig je Eintrag —
-   * Klasse · Art/Titel · „x/y Noten" · „seit N Tagen". Ab 7 Tagen offen werden
-   * Klasse/Art-Titel und der Zähler-Chip rot hervorgehoben (genau zwei Zustände).
+   * Sektion „Offene Aufgaben“: vergangene Leistungen mit fehlenden Noten (Backend-Sortierung
+   * bleibt erhalten: am längsten offen zuerst). Pro Eintrag Fortschrittsbalken (erfasst von
+   * gesamt), „seit N Tagen“ und Aktion „Erfassen“/„Fortsetzen“ zur bestehenden Notenerfassung.
    */
   let {
     exams,
+    examKinds,
     loading = false,
   }: {
     exams: DashboardIncompleteExam[];
+    /** Leistungsarten (listExamKinds) zur Icon-Auflösung je Art. */
+    examKinds: ExamKind[];
     loading?: boolean;
   } = $props();
 
-  /** „heute fällig" / „seit 1 Tag" / „seit N Tagen". */
-  function sinceLabel(daysSince: number): string {
-    if (daysSince === 0) return "heute fällig";
-    if (daysSince === 1) return "seit 1 Tag";
-    return `seit ${daysSince} Tagen`;
-  }
+  /** Gesamtzahl der fehlenden Noten über alle offenen Leistungen. */
+  const missingTotal = $derived(exams.reduce((sum, e) => sum + e.missing, 0));
+
+  const meta = $derived(
+    missingTotal === 1 ? "1 fehlende Note" : `${missingTotal} fehlende Noten`,
+  );
 </script>
 
-<DashboardWidget
-  title="Korrektur-Rückstand"
-  icon={HourglassIcon}
-  count={exams.length}
-  span={3}
-  maxHeight="max-h-64"
-  {loading}
-  selfHiding
->
-  <ul class="flex flex-col divide-y divide-border">
-    {#each exams as exam (exam.exam_id)}
-      {@const urgent = exam.days_since >= URGENT_DAYS}
-      <li>
-        <a
-          href={`/assessments/${exam.exam_id}`}
-          class="flex items-baseline gap-2 px-3 py-1.5 text-sm hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-          title={`${examTitle(exam)} — Noten erfassen`}
-        >
-          <span
-            class={cn("truncate font-medium", urgent && "text-destructive")}
-            title={`${exam.class_name} · ${examTitle(exam)}`}
-          >
-            {exam.class_name} · {examTitle(exam)}
-          </span>
-          <span
-            class={cn(
-              "shrink-0 rounded-full border px-1.5 py-0.5 text-xs whitespace-nowrap tabular-nums",
-              urgent
-                ? "border-destructive/50 bg-destructive/10 text-destructive"
-                : "text-muted-foreground",
-            )}
-            title={`${exam.entered} von ${exam.total} Noten erfasst`}
-          >
-            {exam.entered}/{exam.total}
-          </span>
-          <span
-            class={cn(
-              "ml-auto shrink-0 text-xs whitespace-nowrap tabular-nums",
-              urgent ? "font-medium text-destructive" : "text-muted-foreground",
-            )}
-          >
-            {sinceLabel(exam.days_since)}
-          </span>
-        </a>
-      </li>
-    {/each}
-  </ul>
-</DashboardWidget>
+<section aria-labelledby="dashboard-offen">
+  <DashboardSection id="dashboard-offen" title="Offene Aufgaben" {meta}>
+    {#if loading}
+      <Skeleton class="h-24 rounded-md" aria-label="Offene Aufgaben lädt" />
+    {:else if exams.length === 0}
+      <p class="flex items-center gap-2 px-1 py-1 text-sm text-muted-foreground">
+        <CircleCheckIcon class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        Alle Noten sind erfasst.
+      </p>
+    {:else}
+      <div class="overflow-hidden rounded-md border bg-background">
+        <ul class="flex flex-col divide-y divide-border">
+          {#each exams as exam (exam.exam_id)}
+            {@const KindIcon = examKindIcon(exam.kind, examKinds)}
+            {@const percent = exam.total > 0 ? Math.round((exam.entered / exam.total) * 100) : 0}
+            <li>
+              <a
+                href={`/assessments/${exam.exam_id}`}
+                class="flex items-center gap-3 px-3 py-2.5 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+                title={`${examTitle(exam)} — Notenerfassung fortsetzen`}
+              >
+                <KindIcon class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <span class="min-w-0 flex-1">
+                  <span class="block truncate text-sm font-medium">{examTitle(exam)}</span>
+                  <span class="block truncate text-xs text-muted-foreground">
+                    {exam.class_name} · {sinceLabel(exam.days_since)}
+                  </span>
+                </span>
+                <span class="hidden w-24 shrink-0 sm:block" title={`${exam.entered} von ${exam.total} Noten erfasst`}>
+                  <span class="block h-1 overflow-hidden rounded-full bg-muted">
+                    <span
+                      class="block h-full rounded-full bg-primary/70"
+                      style:width={`${percent}%`}
+                      aria-hidden="true"
+                    ></span>
+                  </span>
+                </span>
+                <span
+                  class="shrink-0 text-xs whitespace-nowrap text-muted-foreground tabular-nums"
+                  title={`${exam.entered} von ${exam.total} Noten erfasst`}
+                >
+                  {exam.entered}/{exam.total}
+                </span>
+                <span class="shrink-0 text-xs font-medium text-primary">
+                  {exam.entered === 0 ? "Erfassen" : "Fortsetzen"}
+                </span>
+              </a>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+  </DashboardSection>
+</section>
