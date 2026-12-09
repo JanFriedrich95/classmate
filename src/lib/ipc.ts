@@ -1251,6 +1251,26 @@ export interface GradeBasis {
   student_count: number;
 }
 
+/** Summe der erfassten Minuten je Zeiterfassungs-Kategorie für eine Kalenderwoche. */
+export interface DashboardTimeCategoryMinutes {
+  /**
+   * Name der Kategorie (time_categories.name) — die Farbe fehlt bewusst, die
+   * Farbauflösung läuft im Frontend über die Kategorie-Verwaltung (listTimeCategories).
+   */
+  category: string;
+  minutes: number;
+}
+
+/** Zeiterfassung der aktuellen Kalenderwoche (Mo–So, aus `today` abgeleitet) vs. Vorwoche. */
+export interface DashboardTimeWeek {
+  /** Summen je Kategorie für die aktuelle Woche, nach Minuten absteigend. */
+  current: DashboardTimeCategoryMinutes[];
+  /** Summen je Kategorie für die Vorwoche, nach Minuten absteigend. */
+  previous: DashboardTimeCategoryMinutes[];
+  current_total_minutes: number;
+  previous_total_minutes: number;
+}
+
 /** EIN read-only Aufruf für das Dashboard: alle Widgets in einem Ergebnis. */
 export interface DashboardSummary {
   upcoming_exams: DashboardUpcomingExam[];
@@ -1264,6 +1284,8 @@ export interface DashboardSummary {
    * abgeleitet) — null, wenn das Halbjahres-Feature deaktiviert ist („gesamten Bestand“).
    */
   grade_basis_label: string | null;
+  /** Zeiterfassung: aktuelle Woche vs. Vorwoche (Kalenderwoche Mo–So aus `today`). */
+  time_week: DashboardTimeWeek;
 }
 
 /**

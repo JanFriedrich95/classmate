@@ -3,8 +3,11 @@
     dashboardSummary,
     errorMessage,
     listGradingSchemes,
+    listTimeCategories,
     type DashboardSummary,
+    type DashboardTimeWeek,
     type GradingScheme,
+    type TimeCategory,
   } from "$lib/ipc";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
   import { todayIso } from "$lib/dashboard-utils.js";
@@ -16,6 +19,7 @@
     setDashboardWidgetVisible,
   } from "$lib/dashboard-widgets.svelte.js";
   import UpcomingWidget from "$lib/components/dashboard/upcoming-widget.svelte";
+  import TimeWeekWidget from "$lib/components/dashboard/time-week-widget.svelte";
   import ClassesWidget from "$lib/components/dashboard/classes-widget.svelte";
   import GradeBasisWidget from "$lib/components/dashboard/grade-basis-widget.svelte";
   import OverdueWidget from "$lib/components/dashboard/overdue-widget.svelte";
@@ -29,11 +33,21 @@
 
   let summary = $state<DashboardSummary | null>(null);
   let schemes = $state<GradingScheme[]>([]);
+  /** Zeiterfassungs-Kategorien zur Farbauflösung im Wochenwidget (Name -> Farbe). */
+  let timeCategories = $state<TimeCategory[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
 
   /** Heutiges Datum als ISO-String (JJJJ-MM-TT) in lokaler Zeit — Arg für dashboard_summary. */
   const today = todayIso();
+
+  /** Platzhalter für das Wochenwidget, solange die Summary noch lädt. */
+  const EMPTY_TIME_WEEK: DashboardTimeWeek = {
+    current: [],
+    previous: [],
+    current_total_minutes: 0,
+    previous_total_minutes: 0,
+  };
 
   // Lädt alle Dashboard-Daten beim Mount in EINEM read-only Aufruf plus die Notenschemata
   // (für die scheme-abhängige Anzeige der Schnitte/Noten) und die Widget-Registry.
@@ -41,14 +55,16 @@
   $effect(() => {
     void (async () => {
       try {
-        const [loadedSummary, loadedSchemes] = await Promise.all([
+        const [loadedSummary, loadedSchemes, loadedTimeCategories] = await Promise.all([
           dashboardSummary(today),
           listGradingSchemes(),
+          listTimeCategories(),
           classesState.reload(),
           loadDashboardWidgets(),
         ]);
         summary = loadedSummary;
         schemes = loadedSchemes;
+        timeCategories = loadedTimeCategories;
         error = null;
       } catch (e) {
         error = errorMessage(e);
@@ -89,6 +105,9 @@
     visibleKeys.some((key) => {
       if (!DASHBOARD_WIDGET_DEFS[key].selfHiding) return true;
       if (key === "upcoming") return (summary?.upcoming_exams.length ?? 0) > 0;
+      if (key === "time-week")
+        return ((summary?.time_week.current_total_minutes ?? 0) +
+          (summary?.time_week.previous_total_minutes ?? 0)) > 0;
       if (key === "grade-basis")
         return (summary?.grade_basis ?? []).some(
           (g) =>
@@ -208,17 +227,30 @@
     </div>
   {:else}
     <!-- Grid-Renderer: 3 Spalten auf lg, Widgets nach Registry-Reihenfolge,
-         einspaltig gestapelt unter lg -->
+         einspaltig gestapelt unter lg. Ausnahme linke Spalte: die span-1-Widgets
+         (Anstehend, Zeiterfassung) stapeln untereinander, damit die linke Spalte
+         Anstehend + Zeitwoche zeigt -->
     <div class="grid items-start gap-4 lg:grid-cols-3">
+      <div class="flex flex-col gap-4">
+        {#each visibleKeys as key (key)}
+          {#if key === "upcoming"}
+            <UpcomingWidget
+              exams={summary?.upcoming_exams ?? []}
+              incomplete={summary?.incomplete_exams ?? []}
+              {today}
+              {loading}
+            />
+          {:else if key === "time-week"}
+            <TimeWeekWidget
+              week={summary?.time_week ?? EMPTY_TIME_WEEK}
+              categories={timeCategories}
+              {loading}
+            />
+          {/if}
+        {/each}
+      </div>
       {#each visibleKeys as key (key)}
-        {#if key === "upcoming"}
-          <UpcomingWidget
-            exams={summary?.upcoming_exams ?? []}
-            incomplete={summary?.incomplete_exams ?? []}
-            {today}
-            {loading}
-          />
-        {:else if key === "classes"}
+        {#if key === "classes"}
           <ClassesWidget
             classes={summary?.classes ?? []}
             {schemes}

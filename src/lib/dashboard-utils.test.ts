@@ -4,7 +4,7 @@
  *   pnpm test   (node --test "src/lib/*.test.ts", Type-Stripping ab Node 22.18)
  * Schlägt ein Check fehl, wirft das File einen Fehler -> Exit-Code != 0.
  */
-import { dayDiff, relativeDateLabel, whenLabel } from "./dashboard-utils.ts";
+import { dayDiff, formatHoursDe, relativeDateLabel, whenLabel } from "./dashboard-utils.ts";
 
 let failures = 0;
 
@@ -41,6 +41,14 @@ eq("relative heute", relativeDateLabel("2026-06-15", TODAY), "heute");
 eq("relative gestern", relativeDateLabel("2026-06-14", TODAY), "gestern");
 eq("relative älter", relativeDateLabel("2026-06-13", TODAY), "13.06.");
 eq("relative Zukunft", relativeDateLabel("2026-07-01", TODAY), "01.07.");
+
+// --- formatHoursDe ---
+eq("0 Minuten", formatHoursDe(0), "0 h");
+eq("volle Stunde ohne Nachkommastelle", formatHoursDe(60), "1 h");
+eq("volle Stunden", formatHoursDe(720), "12 h");
+eq("Stunden mit halber Nachkommastelle", formatHoursDe(750), "12,5 h");
+eq("unter einer Stunde", formatHoursDe(45), "0,8 h");
+eq("Minuswert", formatHoursDe(-90), "-1,5 h");
 
 if (failures > 0) {
   throw new Error(`dashboard-utils: ${failures} Check(s) fehlgeschlagen`);

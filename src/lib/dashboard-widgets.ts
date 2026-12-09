@@ -5,6 +5,7 @@
 /** Widget-Keys des Dashboards (erweiterbar für spätere Widgets). */
 export const DASHBOARD_WIDGET_KEYS = [
   "upcoming",
+  "time-week",
   "classes",
   "grade-basis",
   "overdue",
@@ -33,6 +34,7 @@ export interface DashboardWidgetDef {
 
 export const DASHBOARD_WIDGET_DEFS: Record<DashboardWidgetKey, DashboardWidgetDef> = {
   upcoming: { title: "Anstehend", selfHiding: true },
+  "time-week": { title: "Zeiterfassung", selfHiding: true },
   classes: { title: "Klassen", selfHiding: false },
   "grade-basis": { title: "Mündliche Noten", selfHiding: true },
   overdue: { title: "Korrektur-Rückstand", selfHiding: true },
@@ -42,7 +44,7 @@ export const DASHBOARD_WIDGET_DEFS: Record<DashboardWidgetKey, DashboardWidgetDe
 /** Settings-Key in der app_settings-Tabelle (JSON-Wert, siehe getSettings/setSetting). */
 export const DASHBOARD_WIDGETS_SETTINGS_KEY = "dashboard.widgets";
 
-/** Defaults beim ersten Start: alle sichtbar, Reihenfolge upcoming, classes, grade-basis, overdue, recent-grades. */
+/** Defaults beim ersten Start: alle sichtbar, Reihenfolge upcoming, time-week, classes, grade-basis, overdue, recent-grades. */
 export function defaultDashboardWidgets(): DashboardWidgetsSettings {
   const settings = {} as DashboardWidgetsSettings;
   DASHBOARD_WIDGET_KEYS.forEach((key, index) => {

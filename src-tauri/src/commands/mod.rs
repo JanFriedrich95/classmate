@@ -563,6 +563,28 @@ pub struct GradeBasis {
     pub student_count: i64,
 }
 
+/// Summe der erfassten Minuten je Zeiterfassungs-Kategorie für eine Kalenderwoche.
+/// Die Farbe fehlt bewusst — die Farbauflösung macht das Frontend über die
+/// Kategorie-Verwaltung (time_categories per Name, Namen sind UNIQUE).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardTimeCategoryMinutes {
+    /// Name der Kategorie (time_categories.name).
+    pub category: String,
+    pub minutes: i64,
+}
+
+/// Zeiterfassung der aktuellen Kalenderwoche (Montag–Sonntag, aus `today` abgeleitet)
+/// im Vergleich zur Vorwoche.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardTimeWeek {
+    /// Summen je Kategorie für die aktuelle Woche, nach Minuten absteigend.
+    pub current: Vec<DashboardTimeCategoryMinutes>,
+    /// Summen je Kategorie für die Vorwoche, nach Minuten absteigend.
+    pub previous: Vec<DashboardTimeCategoryMinutes>,
+    pub current_total_minutes: i64,
+    pub previous_total_minutes: i64,
+}
+
 /// EIN read-only Aufruf für das Dashboard: anstehende und unvollständige Leistungen,
 /// Klassen mit Schülerzahl und Klassenschnitt, die Notenbasis je Klasse sowie die
 /// zuletzt erfassten Noten.
@@ -578,6 +600,8 @@ pub struct DashboardSummary {
     /// `today` abgeleitet) — `None`, wenn das Halbjahres-Feature deaktiviert ist
     /// (Frontend: „gesamten Bestand“). Ableitung ausschließlich über term_of_date.
     pub grade_basis_label: Option<String>,
+    /// Zeiterfassung: aktuelle Woche vs. Vorwoche (Kalenderwoche Mo–So aus `today`).
+    pub time_week: DashboardTimeWeek,
 }
 
 pub(crate) fn to_err(e: rusqlite::Error) -> String {
@@ -5883,26 +5907,112 @@ fn civil_to_days(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// Zerlegt einen ISO-String (JJJJ-MM-TT) in (Jahr, Monat, Tag); None bei ungültigem Format.
+fn parse_iso_ymd(s: &str) -> Option<(i64, i64, i64)> {
+    let mut it = s.split('-');
+    let y = it.next()?.parse().ok()?;
+    let m = it.next()?.parse().ok()?;
+    let d = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((y, m, d))
+}
+
 /// Ganze Tage zwischen zwei ISO-Datumswerten (to - from) ohne Date-Bibliothek —
 /// dieselbe UTC-Tagesrechnung wie dayDiff im Frontend: (UTC(to) - UTC(from)) / 86_400_000.
 /// Ungültige Eingaben liefern 0 (Datumsfelder werden an anderer Stelle validiert).
 fn days_between_iso(from: &str, to: &str) -> i64 {
-    fn parse_iso(s: &str) -> Option<(i64, i64, i64)> {
-        let mut it = s.split('-');
-        let y = it.next()?.parse().ok()?;
-        let m = it.next()?.parse().ok()?;
-        let d = it.next()?.parse().ok()?;
-        if it.next().is_some() {
-            return None;
-        }
-        Some((y, m, d))
-    }
-    match (parse_iso(from), parse_iso(to)) {
+    match (parse_iso_ymd(from), parse_iso_ymd(to)) {
         (Some((fy, fm, fd)), Some((ty, tm, td))) => {
             civil_to_days(ty, tm, td) - civil_to_days(fy, fm, fd)
         }
         _ => 0,
     }
+}
+
+/// Tage seit 1970-01-01 zurück in ein proleptisch-gregorianisches Datum (Howard Hinnant) —
+/// exakte Inverse zu civil_to_days.
+fn days_to_civil(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// ISO-Datum des Montags der Kalenderwoche (Montag–Sonntag), in der `today` liegt.
+/// Wochentag ohne Date-Bibliothek über die Unix-Epoche: 1970-01-01 war ein Donnerstag,
+/// also dow = (days + 4) mod 7 mit 0 = Sonntag … 6 = Samstag.
+fn week_monday(today: &str) -> Result<String, String> {
+    let (y, m, d) = parse_iso_ymd(today).ok_or_else(|| "Ungültiges Datum.".to_string())?;
+    let days = civil_to_days(y, m, d);
+    let dow = (days + 4).rem_euclid(7); // 0 = So … 6 = Sa
+    let days_since_monday = (dow + 6) % 7; // 0 = Mo … 6 = So
+    let (my, mm, md) = days_to_civil(days - days_since_monday);
+    Ok(format!("{my:04}-{mm:02}-{md:02}"))
+}
+
+/// ISO-Datum `days` Tage nach `from` (auch negativ), reine Tagesarithmetik über civil_to_days.
+fn shift_iso_days(from: &str, days: i64) -> Result<String, String> {
+    let (y, m, d) = parse_iso_ymd(from).ok_or_else(|| "Ungültiges Datum.".to_string())?;
+    let (sy, sm, sd) = days_to_civil(civil_to_days(y, m, d) + days);
+    Ok(format!("{sy:04}-{sm:02}-{sd:02}"))
+}
+
+/// Summe der duration_minutes je Kategorie (time_categories.name) im inklusiven
+/// Datumsfenster [from, to]; nur Kategorien mit > 0 Minuten, absteigend nach Minuten
+/// (bei Gleichstand Name aufsteigend für deterministische Reihenfolge).
+fn time_category_minutes(
+    conn: &Connection,
+    from: &str,
+    to: &str,
+) -> Result<Vec<DashboardTimeCategoryMinutes>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT tc.name, SUM(te.duration_minutes) AS total
+             FROM time_entries te
+             JOIN time_categories tc ON tc.id = te.category_id
+             WHERE te.date >= ?1 AND te.date <= ?2
+             GROUP BY tc.name
+             HAVING total > 0
+             ORDER BY total DESC, tc.name",
+        )
+        .map_err(to_err)?;
+    let rows = stmt
+        .query_map(params![from, to], |row| {
+            Ok(DashboardTimeCategoryMinutes {
+                category: row.get(0)?,
+                minutes: row.get(1)?,
+            })
+        })
+        .map_err(to_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(to_err)?);
+    }
+    Ok(out)
+}
+
+/// Zeiterfassung der aktuellen Kalenderwoche (Mo–So ab `today`) und der Vorwoche.
+fn time_week_impl(conn: &Connection, today: &str) -> Result<DashboardTimeWeek, String> {
+    let monday = week_monday(today)?;
+    let prev_monday = shift_iso_days(&monday, -7)?;
+    let sunday = shift_iso_days(&monday, 6)?;
+    let prev_sunday = shift_iso_days(&monday, -1)?;
+    let current = time_category_minutes(conn, &monday, &sunday)?;
+    let previous = time_category_minutes(conn, &prev_monday, &prev_sunday)?;
+    Ok(DashboardTimeWeek {
+        current_total_minutes: current.iter().map(|c| c.minutes).sum(),
+        previous_total_minutes: previous.iter().map(|c| c.minutes).sum(),
+        current,
+        previous,
+    })
 }
 
 /// Fehlende Noten einer unvollständigen Leistung (total - entered; auch 0 bei total == 0).
@@ -6181,6 +6291,9 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
         })
         .collect();
 
+    // Zeiterfassung: aktuelle Kalenderwoche (Mo–So aus today) vs. Vorwoche.
+    let time_week = time_week_impl(conn, &today)?;
+
     Ok(DashboardSummary {
         upcoming_exams,
         incomplete_exams,
@@ -6188,6 +6301,7 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
         recent_grades,
         grade_basis,
         grade_basis_label,
+        time_week,
     })
 }
 
@@ -9863,6 +9977,114 @@ mod tests {
         assert_eq!(summary.incomplete_exams[0].missing, 3);
         assert_eq!(summary.incomplete_exams[1].missing, 2);
         assert_eq!(summary.incomplete_exams[2].missing, 3);
+    }
+
+    // ---------- Zeiterfassung-Wochenwidget (time_week) ----------
+
+    /// In-Memory-DB mit Migrationen (seedt time_categories 1..6: unterricht, vorbereitung, …).
+    fn time_week_conn() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn
+    }
+
+    fn insert_time_entry(conn: &Connection, date: &str, minutes: i64, category_id: i64) {
+        conn.execute(
+            "INSERT INTO time_entries (date, duration_minutes, category_id) VALUES (?1, ?2, ?3)",
+            params![date, minutes, category_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn week_monday_maps_all_seven_weekdays_to_the_same_monday() {
+        // 2024-06-10 war ein Montag; die Woche läuft bis Sonntag 2024-06-16 —
+        // jeder Wochentag (inkl. Sonntag) muss auf denselben Montag zeigen.
+        for day in 10..=16 {
+            let today = format!("2024-06-{day:02}");
+            assert_eq!(week_monday(&today).unwrap(), "2024-06-10", "today = {today}");
+        }
+        // Vorwoche: Montag 2024-06-03 bis Sonntag 2024-06-09.
+        assert_eq!(week_monday("2024-06-03").unwrap(), "2024-06-03");
+        assert_eq!(week_monday("2024-06-09").unwrap(), "2024-06-03");
+        // Jahreswechsel: 2023-12-31 war ein Sonntag -> Montag 2023-12-25.
+        assert_eq!(week_monday("2023-12-31").unwrap(), "2023-12-25");
+        assert_eq!(week_monday("2024-01-01").unwrap(), "2024-01-01");
+        // Unix-Epoche 1970-01-01 war ein Donnerstag -> Montag 1969-12-29.
+        assert_eq!(week_monday("1970-01-01").unwrap(), "1969-12-29");
+    }
+
+    #[test]
+    fn time_week_aggregates_two_categories_per_week_sorted_desc() {
+        let conn = time_week_conn();
+        // today = Mittwoch 2024-06-12; aktuelle Woche = 06-10..16, Vorwoche = 06-03..09.
+        insert_time_entry(&conn, "2024-06-10", 60, 1); // unterricht, Montag der aktuellen Woche
+        insert_time_entry(&conn, "2024-06-12", 30, 1); // unterricht, heute
+        insert_time_entry(&conn, "2024-06-16", 45, 2); // vorbereitung, Sonntag
+        insert_time_entry(&conn, "2024-06-03", 30, 1); // unterricht, Montag der Vorwoche
+        insert_time_entry(&conn, "2024-06-09", 120, 2); // vorbereitung, Sonntag der Vorwoche
+        let week = time_week_impl(&conn, "2024-06-12").unwrap();
+        // Aktuelle Woche: unterricht 90, vorbereitung 45 (Minuten absteigend).
+        let current: Vec<(&str, i64)> = week
+            .current
+            .iter()
+            .map(|c| (c.category.as_str(), c.minutes))
+            .collect();
+        assert_eq!(current, vec![("unterricht", 90), ("vorbereitung", 45)]);
+        assert_eq!(week.current_total_minutes, 135);
+        // Vorwoche: vorbereitung 120, unterricht 30.
+        let previous: Vec<(&str, i64)> = week
+            .previous
+            .iter()
+            .map(|c| (c.category.as_str(), c.minutes))
+            .collect();
+        assert_eq!(previous, vec![("vorbereitung", 120), ("unterricht", 30)]);
+        assert_eq!(week.previous_total_minutes, 150);
+    }
+
+    #[test]
+    fn time_week_counts_boundaries_and_ignores_entries_outside_the_windows() {
+        let conn = time_week_conn();
+        insert_time_entry(&conn, "2024-06-02", 100, 1); // Sonntag vor der Vorwoche -> ignoriert
+        insert_time_entry(&conn, "2024-06-17", 100, 1); // Montag nach der aktuellen Woche -> ignoriert
+        insert_time_entry(&conn, "2024-06-10", 60, 1); // exakt Wochenanfang -> aktuelle Woche
+        insert_time_entry(&conn, "2024-06-16", 60, 1); // exakt Wochenende -> aktuelle Woche
+        insert_time_entry(&conn, "2024-06-03", 60, 1); // exakt Vorwochen-Montag -> Vorwoche
+        insert_time_entry(&conn, "2024-06-09", 60, 1); // exakt Vorwochen-Sonntag -> Vorwoche
+        let week = time_week_impl(&conn, "2024-06-12").unwrap();
+        assert_eq!(week.current.len(), 1);
+        assert_eq!(week.current[0].category, "unterricht");
+        assert_eq!(week.current[0].minutes, 120);
+        assert_eq!(week.current_total_minutes, 120);
+        assert_eq!(week.previous.len(), 1);
+        assert_eq!(week.previous[0].minutes, 120);
+        assert_eq!(week.previous_total_minutes, 120);
+    }
+
+    #[test]
+    fn time_week_empty_weeks_yield_empty_vectors_and_zero_totals() {
+        let conn = time_week_conn();
+        let week = time_week_impl(&conn, "2024-06-12").unwrap();
+        assert!(week.current.is_empty());
+        assert!(week.previous.is_empty());
+        assert_eq!(week.current_total_minutes, 0);
+        assert_eq!(week.previous_total_minutes, 0);
+    }
+
+    #[test]
+    fn dashboard_summary_carries_time_week() {
+        let conn = time_week_conn();
+        insert_time_entry(&conn, "2024-06-12", 90, 4); // korrektur, aktuelle Woche
+        let summary = dashboard_summary_impl(&conn, "2024-06-12").unwrap();
+        assert_eq!(summary.time_week.current.len(), 1);
+        assert_eq!(summary.time_week.current[0].category, "korrektur");
+        assert_eq!(summary.time_week.current[0].minutes, 90);
+        assert_eq!(summary.time_week.current_total_minutes, 90);
+        assert!(summary.time_week.previous.is_empty());
+        assert_eq!(summary.time_week.previous_total_minutes, 0);
     }
 
     #[test]

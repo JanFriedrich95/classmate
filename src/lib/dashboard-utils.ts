@@ -11,7 +11,7 @@ import type {
 } from "$lib/ipc";
 // Relative Imports (statt $lib), damit das Modul per node --test ohne Alias-Auflösung läuft.
 import { formatDateDe, formatDateShortDe } from "./date-format.ts";
-import { formatSchemeValue } from "./grading-model.ts";
+import { formatNumDe, formatSchemeValue } from "./grading-model.ts";
 
 /** Heutiges Datum als ISO-String (JJJJ-MM-TT) in lokaler Zeit. */
 export function todayIso(): string {
@@ -76,4 +76,12 @@ export function kindLabel(grade: DashboardRecentGrade): string {
 /** „Art — Titel“ bzw. nur die Art, wenn kein Titel vorliegt. */
 export function examTitle(exam: DashboardUpcomingExam | DashboardIncompleteExam): string {
   return exam.title ? `${exam.kind} — ${exam.title}` : exam.kind;
+}
+
+/**
+ * Minuten als Stunden mit deutscher Dezimalformatierung (eine Nachkommastelle,
+ * volle Stunden ohne Nachkommastellen): 750 -> „12,5 h“, 720 -> „12 h“, 45 -> „0,8 h“.
+ */
+export function formatHoursDe(minutes: number): string {
+  return `${formatNumDe(minutes / 60, 1)} h`;
 }
