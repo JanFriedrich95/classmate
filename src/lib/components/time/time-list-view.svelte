@@ -1,7 +1,8 @@
 <script lang="ts">
-  import type { TimeEntry } from "$lib/ipc";
+  import type { TimeCategory, TimeEntry } from "$lib/ipc";
   import { formatDateDe } from "$lib/date-format.js";
-  import { formatDuration, TIME_CATEGORY_LABELS } from "$lib/time-utils.js";
+  import { categoryName, categoryTone } from "$lib/time-categories.js";
+  import { formatDuration } from "$lib/time-utils.js";
   import {
     Table,
     TableBody,
@@ -13,13 +14,15 @@
 
   type Props = {
     entries: TimeEntry[];
+    /** Kategorien in ID-Reihenfolge (Name + Farbton, Migration 0019). */
+    categories: TimeCategory[];
     className: (id: number) => string;
     subjectName: (id: number) => string;
     examLabel: (id: number) => string;
     onEntryClick: (entry: TimeEntry) => void;
   };
 
-  let { entries, className, subjectName, examLabel, onEntryClick }: Props = $props();
+  let { entries, categories, className, subjectName, examLabel, onEntryClick }: Props = $props();
 </script>
 
 {#if entries.length > 0}
@@ -59,9 +62,9 @@
             <TableCell>
               <span
                 class="time-cat inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium"
-                data-cat={entry.category}
+                data-cat={categoryTone(categories, entry.category_id)}
               >
-                {TIME_CATEGORY_LABELS[entry.category]}
+                {categoryName(categories, entry.category_id)}
               </span>
             </TableCell>
             <TableCell class="text-xs">{entry.class_id !== null ? className(entry.class_id) : "—"}</TableCell>

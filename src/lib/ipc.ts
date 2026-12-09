@@ -1440,20 +1440,26 @@ export function setSetting(key: string, value: string): Promise<void> {
   return call<void>("set_setting", { key, value });
 }
 
-// ---------- Zeiterfassung (time_entries, Migration 0018) ----------
+// ---------- Zeiterfassung (time_entries, Migration 0018; Kategorien: 0019) ----------
 
-/** Erlaubte Kategorien eines Zeiteintrags (CHECK-Constraint in Migration 0018). */
-export type TimeEntryCategory =
-  | "unterricht"
-  | "vorbereitung"
-  | "nachbereitung"
-  | "korrektur"
-  | "konferenz"
-  | "sonstiges";
+/**
+ * Eine konfigurierbare Zeiterfassungs-Kategorie (time_categories, Migration 0019).
+ * Liste kommt aus listTimeCategories in ID-Reihenfolge.
+ */
+export interface TimeCategory {
+  id: number;
+  name: string;
+}
+
+/** Eingabe für createTimeCategory / updateTimeCategory (nur der Name; trimmt das Backend). */
+export interface TimeCategoryInput {
+  name: string;
+}
 
 /**
  * Ein Zeiteintrag. `start_time`/`end_time` sind null, wenn der Eintrag keine Uhrzeit hat;
- * `class_id`/`subject_id`/`exam_id` sind optionale Referenzen (null = nicht zugeordnet).
+ * `class_id`/`subject_id`/`exam_id` sind optionale Referenzen (null = nicht zugeordnet);
+ * `category_id` verweist auf time_categories (NOT NULL, Migration 0019).
  */
 export interface TimeEntry {
   id: number;
@@ -1461,7 +1467,7 @@ export interface TimeEntry {
   start_time: string | null;
   end_time: string | null;
   duration_minutes: number;
-  category: TimeEntryCategory;
+  category_id: number;
   class_id: number | null;
   subject_id: number | null;
   exam_id: number | null;
@@ -1473,8 +1479,8 @@ export interface TimeEntry {
  * `id` ist nur bei updateTimeEntry relevant (dort Pflicht).
  * Validierung im Backend: Datum JJJJ-MM-TT; Start-/Endzeit beide oder keins (HH:MM,
  * Mitternachtüberschreitung +24h erlaubt, Fensterdauer muss zu durationMinutes passen);
- * durationMinutes 1..=1440; category aus TimeEntryCategory; classId/subjectId/examId
- * müssen existieren, falls gesetzt.
+ * durationMinutes 1..=1440; categoryId muss in time_categories existieren;
+ * classId/subjectId/examId müssen existieren, falls gesetzt.
  */
 export interface TimeEntryInput {
   id?: number | null;
@@ -1482,7 +1488,7 @@ export interface TimeEntryInput {
   startTime?: string | null;
   endTime?: string | null;
   durationMinutes: number;
-  category: TimeEntryCategory;
+  categoryId: number;
   classId?: number | null;
   subjectId?: number | null;
   examId?: number | null;
@@ -1491,12 +1497,13 @@ export interface TimeEntryInput {
 
 /**
  * Filter für listTimeEntries — alle Felder optional, kombinatorisch per UND verknüpft.
- * `dateFrom`/`dateTo` sind inklusive Grenzen (ISO JJJJ-MM-TT).
+ * `dateFrom`/`dateTo` sind inklusive Grenzen (ISO JJJJ-MM-TT); `categoryId` filtert
+ * über die Kategorie-ID (Migration 0019).
  */
 export interface TimeEntryFilter {
   dateFrom?: string | null;
   dateTo?: string | null;
-  category?: TimeEntryCategory | null;
+  categoryId?: number | null;
   classId?: number | null;
   subjectId?: number | null;
   examId?: number | null;
@@ -1520,4 +1527,29 @@ export function deleteTimeEntry(id: number): Promise<void> {
 /** Listet Zeiteinträge, optional gefiltert; Sortierung: Datum aufsteigend, dann ID. */
 export function listTimeEntries(filter?: TimeEntryFilter | null): Promise<TimeEntry[]> {
   return call<TimeEntry[]>("list_time_entries", { filter: filter ?? {} });
+}
+
+// ---------- Zeiterfassungs-Kategorien (time_categories, Migration 0019) ----------
+
+/** Listet alle Kategorien in ID-Reihenfolge (sichtbare Reihenfolge in Dropdowns/Charts). */
+export function listTimeCategories(): Promise<TimeCategory[]> {
+  return call<TimeCategory[]>("list_time_categories");
+}
+
+/** Legt eine Kategorie an (Name wird getrimmt; UNIQUE-Verstoß als Klartext-Fehler). */
+export function createTimeCategory(input: TimeCategoryInput): Promise<TimeCategory> {
+  return call<TimeCategory>("create_time_category", { name: input.name });
+}
+
+/** Benennt eine Kategorie um (ID + neuer Name; UNIQUE-Verstoß als Klartext-Fehler). */
+export function updateTimeCategory(id: number, input: TimeCategoryInput): Promise<TimeCategory> {
+  return call<TimeCategory>("update_time_category", { id, name: input.name });
+}
+
+/**
+ * Löscht eine Kategorie. Verweigert, wenn noch Zeiteinträge sie verwenden, und wenn sie
+ * die letzte verbleibende Kategorie ist — beides als Klartext-Fehler.
+ */
+export function deleteTimeCategory(id: number): Promise<void> {
+  return call<void>("delete_time_category", { id });
 }

@@ -1,10 +1,10 @@
 <script lang="ts">
   import type { ChartConfiguration } from "chart.js";
-  import { errorMessage, listTimeEntries, type Class, type Subject, type TimeEntry, type TimeEntryFilter } from "$lib/ipc";
+  import { errorMessage, listTimeEntries, type Class, type Subject, type TimeCategory, type TimeEntry, type TimeEntryFilter } from "$lib/ipc";
   import { formatDateDe } from "$lib/date-format.js";
-  import { addDaysIso, formatDuration, mondayOfWeek, monthNameDe, TIME_CATEGORY_LABELS, todayIso } from "$lib/time-utils.js";
+  import { categoryChartColor, categoryName, CATEGORY_TONES, CATEGORY_TONE_HEX } from "$lib/time-categories.js";
+  import { addDaysIso, formatDuration, mondayOfWeek, monthNameDe, todayIso } from "$lib/time-utils.js";
   import {
-    CATEGORY_CHART_COLORS,
     categoryDistribution,
     dailyTotals,
     monthlySeries,
@@ -25,9 +25,11 @@
     filter: TimeEntryFilter;
     classes: Class[];
     subjects: Subject[];
+    /** Kategorien in ID-Reihenfolge (Namen + Chart-Farben, Migration 0019). */
+    categories: TimeCategory[];
   };
 
-  let { entries, filter, classes, subjects }: Props = $props();
+  let { entries, filter, classes, subjects, categories }: Props = $props();
 
   // --- Theme: .dark-Klasse auf <html> beobachten, Chart-Farben aus den CSS-Variablen lesen ---
   let dark = $state(false);
@@ -81,15 +83,15 @@
   const monthTotal = $derived(monthEntries.reduce((sum, e) => sum + e.duration_minutes, 0));
 
   const monthlyConfig = $derived.by<ChartConfiguration>(() => {
-    const series = monthlySeries(monthEntries, months);
+    const series = monthlySeries(monthEntries, months, categories);
     return {
       type: "bar",
       data: {
         labels: monthLabels,
         datasets: series.map((s) => ({
-          label: TIME_CATEGORY_LABELS[s.category],
+          label: categoryName(categories, s.category_id),
           data: s.data,
-          backgroundColor: CATEGORY_CHART_COLORS[s.category],
+          backgroundColor: categoryChartColor(categories, s.category_id),
           borderWidth: 0,
           stack: "minuten",
         })),
@@ -129,15 +131,15 @@
   const rangeTotal = $derived(entries.reduce((sum, e) => sum + e.duration_minutes, 0));
 
   const donutConfig = $derived.by<ChartConfiguration>(() => {
-    const dist = categoryDistribution(entries).filter((d) => d.minutes > 0);
+    const dist = categoryDistribution(entries, categories).filter((d) => d.minutes > 0);
     return {
       type: "doughnut",
       data: {
-        labels: dist.map((d) => TIME_CATEGORY_LABELS[d.category]),
+        labels: dist.map((d) => categoryName(categories, d.category_id)),
         datasets: [
           {
             data: dist.map((d) => d.minutes),
-            backgroundColor: dist.map((d) => CATEGORY_CHART_COLORS[d.category]),
+            backgroundColor: dist.map((d) => categoryChartColor(categories, d.category_id)),
             borderColor: theme.tooltipBg,
             borderWidth: 1,
           },
@@ -176,8 +178,8 @@
           {
             label: "Minuten je Woche",
             data: weeks.map((w) => w.minutes),
-            borderColor: CATEGORY_CHART_COLORS.unterricht,
-            backgroundColor: CATEGORY_CHART_COLORS.unterricht,
+            borderColor: CATEGORY_TONE_HEX[CATEGORY_TONES[0]],
+            backgroundColor: CATEGORY_TONE_HEX[CATEGORY_TONES[0]],
             pointRadius: 3,
             tension: 0.2,
             fill: false,
@@ -355,8 +357,8 @@
     <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Summe je Kalenderwoche">
       <div class="flex flex-wrap items-baseline justify-between gap-2">
         <h2 class="text-sm font-semibold">Summe je Kalenderwoche</h2>
-        {#if filter.category}
-          <span class="text-xs text-muted-foreground">Kategorie: {TIME_CATEGORY_LABELS[filter.category]}</span>
+        {#if filter.categoryId}
+          <span class="text-xs text-muted-foreground">Kategorie: {categoryName(categories, filter.categoryId)}</span>
         {/if}
       </div>
       {#if weeks.length === 0}
@@ -373,8 +375,8 @@
     <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Summe Minuten je Fach">
       <div class="flex flex-wrap items-baseline justify-between gap-2">
         <h2 class="text-sm font-semibold">Summe je Fach</h2>
-        {#if filter.category}
-          <span class="text-xs text-muted-foreground">Kategorie: {TIME_CATEGORY_LABELS[filter.category]}</span>
+        {#if filter.categoryId}
+          <span class="text-xs text-muted-foreground">Kategorie: {categoryName(categories, filter.categoryId)}</span>
         {/if}
       </div>
       {#if bySubject.length === 0}
@@ -389,8 +391,8 @@
     <section class="space-y-2 rounded-md border bg-background p-3" aria-label="Summe Minuten je Klasse">
       <div class="flex flex-wrap items-baseline justify-between gap-2">
         <h2 class="text-sm font-semibold">Summe je Klasse</h2>
-        {#if filter.category}
-          <span class="text-xs text-muted-foreground">Kategorie: {TIME_CATEGORY_LABELS[filter.category]}</span>
+        {#if filter.categoryId}
+          <span class="text-xs text-muted-foreground">Kategorie: {categoryName(categories, filter.categoryId)}</span>
         {/if}
       </div>
       {#if byClass.length === 0}

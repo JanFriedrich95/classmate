@@ -18,20 +18,22 @@ use assessment_views::{
 use commands::{
     add_class, add_exam, add_exam_task, add_grade, add_grading_scheme, add_individual_grade,
     add_student, add_students_bulk, add_subject, class_overview, class_scheme_impact,
-    class_score_overview, create_time_entry, export_exam_pdf,
+    class_score_overview, create_time_category, create_time_entry, export_exam_pdf,
     create_backup, create_exam_kind, dashboard_summary, db_stats, delete_class, delete_entity,
     delete_exam, delete_exam_grade, delete_exam_kind, delete_exam_task, delete_grade,
     delete_grading_scheme,
-    delete_individual_grade, delete_student, delete_subject, delete_time_entry, deletion_preview,
+    delete_individual_grade, delete_student, delete_subject, delete_time_category,
+    delete_time_entry, deletion_preview,
     exam_grade_average,
     exam_point_overview, export_csv, export_score_pdf, list_classes, list_exam_grades,
     list_exam_kinds, list_exam_overview, list_exam_tasks, list_exams, list_grading_schemes,
-    list_individual_grades, list_student_averages, list_students, list_subjects, list_time_entries,
+    list_individual_grades, list_student_averages, list_students, list_subjects,
+    list_time_categories, list_time_entries,
     lock_exam_rows,
     promote_class, reorder_exam_kinds, reorder_exam_tasks, reorder_subjects,
     reset_database, restore_backup, set_class_archived, set_grade, set_grade_note,
     set_task_points, student_score_overview, update_class, update_class_color, update_exam,
-    update_exam_kind, update_exam_task, update_time_entry,
+    update_exam_kind, update_exam_task, update_time_category, update_time_entry,
     update_grading_scheme, update_individual_grade, update_student, update_student_comment,
     update_subject, update_grade, restart_app, weight_percent,
 };
@@ -134,6 +136,10 @@ pub fn run() {
             update_time_entry,
             delete_time_entry,
             list_time_entries,
+            list_time_categories,
+            create_time_category,
+            update_time_category,
+            delete_time_category,
         ])
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;

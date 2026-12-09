@@ -1,8 +1,8 @@
 /**
  * Theme-Anbindung für die Chart.js-Charts auf /time: Achsen-, Grid- und Tooltip-Farben
  * werden zur Laufzeit aus den CSS-Variablen des App-Themes gelesen (Light/Dark über die
- * .dark-Klasse auf <html>), nicht hartkodiert. Die Kategorie-Farben liegen dagegen fest
- * in time-charts.ts (CATEGORY_CHART_COLORS).
+ * .dark-Klasse auf <html>), nicht hartkodiert. Die Kategorie-Farben werden pro Kategorie-ID
+ * aus der Palette in time-categories.ts abgeleitet (categoryChartColor).
  */
 
 export interface ChartThemeColors {

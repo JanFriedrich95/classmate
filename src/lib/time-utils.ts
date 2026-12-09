@@ -7,30 +7,6 @@
  * gibt keine Server-Zeitzone).
  */
 
-import type { TimeEntryCategory } from "./ipc.js";
-
-// ---------- Kategorien ----------
-
-/** Alle erlaubten Kategorien in fester Reihenfolge (Dropdowns, Farbskala). */
-export const TIME_CATEGORIES: TimeEntryCategory[] = [
-  "unterricht",
-  "vorbereitung",
-  "nachbereitung",
-  "korrektur",
-  "konferenz",
-  "sonstiges",
-];
-
-/** Deutsche Anzeige-Labels je Kategorie. */
-export const TIME_CATEGORY_LABELS: Record<TimeEntryCategory, string> = {
-  unterricht: "Unterricht",
-  vorbereitung: "Vorbereitung",
-  nachbereitung: "Nachbereitung",
-  korrektur: "Korrektur",
-  konferenz: "Konferenz",
-  sonstiges: "Sonstiges",
-};
-
 // ---------- Datum ----------
 
 /** Heutiges Datum als ISO JJJJ-MM-TT (lokale Zeit). */

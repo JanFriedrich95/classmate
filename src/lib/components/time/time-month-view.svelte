@@ -1,10 +1,10 @@
 <script lang="ts">
-  import type { TimeEntry, TimeEntryCategory } from "$lib/ipc";
+  import type { TimeCategory, TimeEntry } from "$lib/ipc";
+  import { categoryName, categoryTone } from "$lib/time-categories.js";
   import {
     formatDuration,
     monthGridDays,
     monthOfIso,
-    TIME_CATEGORY_LABELS,
     WEEKDAY_NAMES_DE,
   } from "$lib/time-utils.js";
   import { cn } from "$lib/utils.js";
@@ -13,17 +13,19 @@
     /** Anzuzeigender Monat als JJJJ-MM. */
     month: string;
     entries: TimeEntry[];
+    /** Kategorien in ID-Reihenfolge (Namen + Farbtöne, Migration 0019). */
+    categories: TimeCategory[];
     /** Klick auf eine Tageszelle (Anlege-Dialog mit vorbefülltem Datum). */
     onDayClick: (date: string) => void;
   };
 
-  let { month, entries, onDayClick }: Props = $props();
+  let { month, entries, categories, onDayClick }: Props = $props();
 
   const days = $derived(monthGridDays(month));
 
-  /** Summen je Tag: Gesamtminuten + Minuten je Kategorie. */
+  /** Summen je Tag: Gesamtminuten + Minuten je Kategorie-ID. */
   const byDay = $derived.by(() => {
-    const map = new Map<string, { total: number; perCategory: Map<TimeEntryCategory, number> }>();
+    const map = new Map<string, { total: number; perCategory: Map<number, number> }>();
     for (const entry of entries) {
       let bucket = map.get(entry.date);
       if (!bucket) {
@@ -32,8 +34,8 @@
       }
       bucket.total += entry.duration_minutes;
       bucket.perCategory.set(
-        entry.category,
-        (bucket.perCategory.get(entry.category) ?? 0) + entry.duration_minutes,
+        entry.category_id,
+        (bucket.perCategory.get(entry.category_id) ?? 0) + entry.duration_minutes,
       );
     }
     return map;
@@ -78,11 +80,11 @@
         </span>
         {#if bucket}
           <span class="flex flex-wrap gap-1">
-            {#each [...bucket.perCategory.entries()] as [category, minutes] (category)}
+            {#each [...bucket.perCategory.entries()] as [categoryId, minutes] (categoryId)}
               <span
                 class="time-cat inline-flex items-center gap-1 rounded px-1 py-px text-[10px] font-medium leading-tight"
-                data-cat={category}
-                title={TIME_CATEGORY_LABELS[category]}
+                data-cat={categoryTone(categories, categoryId)}
+                title={categoryName(categories, categoryId)}
               >
                 <span class="size-1.5 rounded-full bg-current opacity-70" aria-hidden="true"></span>
                 {minutes} Min

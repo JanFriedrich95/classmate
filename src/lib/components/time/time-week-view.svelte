@@ -1,6 +1,7 @@
 <script lang="ts">
-  import type { TimeEntry } from "$lib/ipc";
+  import type { TimeCategory, TimeEntry } from "$lib/ipc";
   import { showToast } from "$lib/toast.svelte.js";
+  import { categoryName, categoryTone } from "$lib/time-categories.js";
   import {
     blockGeometry,
     clampMinutes,
@@ -14,7 +15,6 @@
     moveTargetStart,
     resizeEdgeMinutes,
     roundToQuarterHour,
-    TIME_CATEGORY_LABELS,
     timeWindowMinutes,
     todayIso,
     WEEKDAY_NAMES_DE,
@@ -39,6 +39,8 @@
     /** Die 7 ISO-Tage der Woche (Mo–So). Sa/So-Spalten werden nur gerendert, wenn Einträge vorliegen. */
     days: string[];
     entries: TimeEntry[];
+    /** Kategorien in ID-Reihenfolge (Namen + Farbtöne, Migration 0019). */
+    categories: TimeCategory[];
     /** Klick auf einen Block oder Badge (Edit-Dialog). */
     onEntryClick: (entry: TimeEntry) => void;
     /** Klick auf freie Fläche einer Tagesspalte (Anlege-Dialog mit vorbefülltem Fenster). */
@@ -51,7 +53,7 @@
     onEntryMove: (entry: TimeEntry, target: DragTarget) => Promise<boolean>;
   };
 
-  let { days, entries, onEntryClick, onSlotClick, onEntryMove }: Props = $props();
+  let { days, entries, categories, onEntryClick, onSlotClick, onEntryMove }: Props = $props();
 
   /** Höhe einer Stunde in px (als CSS-Variable für Grid und Geometrie). */
   const HOUR_H = 56;
@@ -365,11 +367,11 @@
               <button
                 type="button"
                 class="time-cat rounded px-1.5 py-0.5 text-[11px] font-medium leading-tight hover:brightness-95 focus-visible:ring-2 focus-visible:ring-focus/80"
-                data-cat={entry.category}
+                data-cat={categoryTone(categories, entry.category_id)}
                 onclick={() => onEntryClick(entry)}
-                title={`${TIME_CATEGORY_LABELS[entry.category]} — ${formatDuration(entry.duration_minutes)} (bearbeiten)`}
+                title={`${categoryName(categories, entry.category_id)} — ${formatDuration(entry.duration_minutes)} (bearbeiten)`}
               >
-                {TIME_CATEGORY_LABELS[entry.category]} · {entry.duration_minutes} Min
+                {categoryName(categories, entry.category_id)} · {entry.duration_minutes} Min
               </button>
             {/each}
           </div>
@@ -425,10 +427,10 @@
                 drag?.active && drag.entry.id === entry.id && "opacity-50",
                 busyId === entry.id && "pointer-events-none",
               )}
-              data-cat={entry.category}
+              data-cat={categoryTone(categories, entry.category_id)}
               data-time-block
               role="group"
-              aria-label={`${entry.start_time}–${entry.end_time} · ${TIME_CATEGORY_LABELS[entry.category]} · ${formatDuration(entry.duration_minutes)}`}
+              aria-label={`${entry.start_time}–${entry.end_time} · ${categoryName(categories, entry.category_id)} · ${formatDuration(entry.duration_minutes)}`}
               style="top: {geo.top}%; height: {geo.height}%; left: {insetPx}px; right: {insetPx}px; z-index: {10 + depth}"
               onpointerdown={(event) => handleBlockPointerDown(event, entry)}
             >
@@ -452,7 +454,7 @@
               <span class="block truncate font-semibold tabular-nums">
                 {entry.start_time}–{entry.end_time}
               </span>
-              <span class="block truncate">{TIME_CATEGORY_LABELS[entry.category]}</span>
+              <span class="block truncate">{categoryName(categories, entry.category_id)}</span>
               {#if geo.height > 6}
                 <span class="block truncate text-[10px] opacity-80">{formatDuration(entry.duration_minutes)}</span>
               {/if}

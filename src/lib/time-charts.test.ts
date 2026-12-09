@@ -2,7 +2,7 @@
  * Unit-Tests für die Auswertungs-Aggregationen (time-charts.ts).
  * Laufen mit dem Node-Built-in-Testrunner: pnpm test (node --test "src/lib/*.test.ts").
  */
-import type { TimeEntry, TimeEntryCategory } from "./ipc.js";
+import type { TimeCategory, TimeEntry } from "./ipc.js";
 import {
   categoryDistribution,
   dailyTotals,
@@ -33,8 +33,18 @@ function eq<T>(name: string, actual: T, expected: T): void {
   }
 }
 
+// Die sechs Seed-Kategorien (IDs 1..6, Migration 0019) in ID-Reihenfolge.
+const CATEGORIES: TimeCategory[] = [
+  { id: 1, name: "unterricht" },
+  { id: 2, name: "vorbereitung" },
+  { id: 3, name: "nachbereitung" },
+  { id: 4, name: "korrektur" },
+  { id: 5, name: "konferenz" },
+  { id: 6, name: "sonstiges" },
+];
+
 let nextId = 1;
-function entry(partial: Partial<TimeEntry> & { date: string; duration_minutes: number; category: TimeEntryCategory }): TimeEntry {
+function entry(partial: Partial<TimeEntry> & { date: string; duration_minutes: number; category_id: number }): TimeEntry {
   return {
     id: nextId++,
     start_time: null,
@@ -54,7 +64,7 @@ eq("rollingMonthKeys über Jahresgrenze", rollingMonthKeys("2026-01-10", 3), ["2
 eq("yearMonthKeys Länge", yearMonthKeys(2026).length, 12);
 eq("yearMonthKeys Dezember", yearMonthKeys(2026).at(-1), "2026-12");
 eq("yearsOf enthält Datensatz- und Fallback-Jahr, absteigend", yearsOf(
-  [entry({ date: "2024-05-01", duration_minutes: 30, category: "unterricht" })],
+  [entry({ date: "2024-05-01", duration_minutes: 30, category_id: 1 })],
   2026,
 ), [2026, 2024]);
 
@@ -68,19 +78,19 @@ eq("mondayOfIsoWeek 2022-W52 (Jahresgrenze)", mondayOfIsoWeek(2022, 52), "2022-1
 
 // --- Aggregationen ---
 const entries = [
-  entry({ date: "2026-03-02", duration_minutes: 45, category: "unterricht", subject_id: 1, class_id: 10 }),
-  entry({ date: "2026-03-03", duration_minutes: 30, category: "korrektur", subject_id: 1, class_id: 10 }),
-  entry({ date: "2026-03-09", duration_minutes: 60, category: "unterricht", subject_id: 2, class_id: null }),
-  entry({ date: "2026-02-10", duration_minutes: 90, category: "korrektur", subject_id: 2, class_id: 10 }),
+  entry({ date: "2026-03-02", duration_minutes: 45, category_id: 1, subject_id: 1, class_id: 10 }),
+  entry({ date: "2026-03-03", duration_minutes: 30, category_id: 4, subject_id: 1, class_id: 10 }),
+  entry({ date: "2026-03-09", duration_minutes: 60, category_id: 1, subject_id: 2, class_id: null }),
+  entry({ date: "2026-02-10", duration_minutes: 90, category_id: 4, subject_id: 2, class_id: 10 }),
 ];
 
 const months = ["2026-02", "2026-03"];
-const series = monthlySeries(entries, months);
+const series = monthlySeries(entries, months, CATEGORIES);
 eq("monthlySeries eine Reihe je Kategorie", series.length, 6);
-const unterricht = series.find((s) => s.category === "unterricht");
+const unterricht = series.find((s) => s.category_id === 1);
 eq("monthlySeries Unterricht Februar", unterricht?.data[0], 0);
 eq("monthlySeries Unterricht März", unterricht?.data[1], 105);
-const korrektur = series.find((s) => s.category === "korrektur");
+const korrektur = series.find((s) => s.category_id === 4);
 eq("monthlySeries Korrektur Februar", korrektur?.data[0], 90);
 eq("monthlySeries Korrektur März", korrektur?.data[1], 30);
 
@@ -91,9 +101,9 @@ eq("weeklySeries Summe W07", weeks.find((w) => w.key === "2026-W07")?.minutes, 9
 eq("weeklySeries Summe W11", weeks.find((w) => w.key === "2026-W11")?.minutes, 60);
 eq("weeklySeries leer ohne Einträge", weeklySeries([]), []);
 
-const dist = categoryDistribution(entries);
-eq("categoryDistribution Unterricht gesamt", dist.find((d) => d.category === "unterricht")?.minutes, 105);
-eq("categoryDistribution Korrektur gesamt", dist.find((d) => d.category === "korrektur")?.minutes, 120);
+const dist = categoryDistribution(entries, CATEGORIES);
+eq("categoryDistribution Unterricht gesamt", dist.find((d) => d.category_id === 1)?.minutes, 105);
+eq("categoryDistribution Korrektur gesamt", dist.find((d) => d.category_id === 4)?.minutes, 120);
 eq("categoryDistribution alle Kategorien présentes", dist.length, 6);
 
 const bySubject = sumByDimension(entries, "subject_id");

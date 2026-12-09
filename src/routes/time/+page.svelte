@@ -4,13 +4,14 @@
     listClasses,
     listExams,
     listSubjects,
+    listTimeCategories,
     listTimeEntries,
     updateTimeEntry,
     type Class,
     type Exam,
     type Subject,
+    type TimeCategory,
     type TimeEntry,
-    type TimeEntryCategory,
     type TimeEntryFilter,
   } from "$lib/ipc";
   import { showToast } from "$lib/toast.svelte.js";
@@ -24,8 +25,6 @@
     monthNameDe,
     monthOfIso,
     shiftMonth,
-    TIME_CATEGORIES,
-    TIME_CATEGORY_LABELS,
     todayIso,
     weekDays,
   } from "$lib/time-utils.js";
@@ -69,6 +68,7 @@
   let classes = $state<Class[]>([]);
   let subjects = $state<Subject[]>([]);
   let exams = $state<Exam[]>([]);
+  let categories = $state<TimeCategory[]>([]);
   let error = $state<string | null>(null);
 
   // --- Navigation: angezeigte Woche/Monat liegen am dateFrom (Default: heute) ---
@@ -131,25 +131,27 @@
     return {
       dateFrom: filterDateFrom || null,
       dateTo: filterDateTo || null,
-      category: filterCategory === ALL ? null : (filterCategory as TimeEntryCategory),
+      categoryId: filterCategory === ALL ? null : Number(filterCategory),
       classId: toIdOrNull(filterClassId),
       subjectId: toIdOrNull(filterSubjectId),
       examId: toIdOrNull(filterExamId),
     };
   }
 
-  // Stammdaten einmalig laden (Filter-Selects + Anzeige der Verknüpfungen).
+  // Stammdaten einmalig laden (Filter-Selects + Anzeige der Verknüpfungen + Kategorien).
   $effect(() => {
     void (async () => {
       try {
-        const [loadedClasses, loadedSubjects, loadedExams] = await Promise.all([
+        const [loadedClasses, loadedSubjects, loadedExams, loadedCategories] = await Promise.all([
           listClasses(),
           listSubjects(),
           listExams(),
+          listTimeCategories(),
         ]);
         classes = loadedClasses;
         subjects = loadedSubjects;
         exams = loadedExams;
+        categories = loadedCategories;
       } catch (e) {
         error = errorMessage(e);
       }
@@ -209,7 +211,7 @@
         startTime: target.start,
         endTime: target.end,
         durationMinutes: target.durationMinutes,
-        category: entry.category,
+        categoryId: entry.category_id,
         classId: entry.class_id,
         subjectId: entry.subject_id,
         examId: entry.exam_id,
@@ -274,7 +276,7 @@
     <Label for="filter-category" class="text-xs text-muted-foreground">Kategorie</Label>
     <Select.Root
       type="single"
-      items={[{ value: ALL, label: "Alle" }, ...TIME_CATEGORIES.map((c) => ({ value: c, label: TIME_CATEGORY_LABELS[c] }))]}
+      items={[{ value: ALL, label: "Alle" }, ...categories.map((c) => ({ value: String(c.id), label: c.name }))]}
       bind:value={filterCategory}
     >
       <Select.Trigger id="filter-category" size="sm" class="w-40">
@@ -282,8 +284,8 @@
       </Select.Trigger>
       <Select.Content>
         <Select.Item value={ALL} label="Alle">Alle</Select.Item>
-        {#each TIME_CATEGORIES as category (category)}
-          <Select.Item value={category} label={TIME_CATEGORY_LABELS[category]}>{TIME_CATEGORY_LABELS[category]}</Select.Item>
+        {#each categories as category (category.id)}
+          <Select.Item value={String(category.id)} label={category.name}>{category.name}</Select.Item>
         {/each}
       </Select.Content>
     </Select.Root>
@@ -404,14 +406,15 @@
   </div>
 
   {#if view === "week"}
-    <TimeWeekView {days} {entries} onEntryClick={handleEntryClick} onSlotClick={handleSlotClick} onEntryMove={handleEntryMove} />
+    <TimeWeekView {days} {entries} {categories} onEntryClick={handleEntryClick} onSlotClick={handleSlotClick} onEntryMove={handleEntryMove} />
   {:else if view === "month"}
-    <TimeMonthView {month} {entries} onDayClick={handleDayClick} />
+    <TimeMonthView {month} {entries} {categories} onDayClick={handleDayClick} />
   {:else if view === "stats"}
-    <TimeStatsView {entries} filter={currentFilter()} {classes} {subjects} />
+    <TimeStatsView {entries} filter={currentFilter()} {classes} {subjects} {categories} />
   {:else}
     <TimeListView
       {entries}
+      {categories}
       className={className}
       subjectName={subjectName}
       examLabel={examLabel}
@@ -428,6 +431,7 @@
   {classes}
   {subjects}
   {exams}
+  {categories}
   onChanged={() => void reload()}
 />
 

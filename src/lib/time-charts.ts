@@ -4,25 +4,8 @@
  * geprüft werden können (pnpm test). Die Charts bekommen fertige Datenreihen.
  */
 
-import type { TimeEntry, TimeEntryCategory } from "./ipc.js";
-import { parseIsoDate, shiftMonth, TIME_CATEGORIES } from "./time-utils.ts";
-
-// ---------- Farben ----------
-
-/**
- * Feste Farbskala je Kategorie für die Charts (Tailwind-500-Shades, passend zur
- * .time-cat-Skala in app.css: blue/violet/emerald/amber/rose/cyan). Funktioniert auf
- * hellem und dunklem Hintergrund; Achsen/Grid/Tooltip kommen dagegen theme-abhängig
- * aus den CSS-Variablen (siehe time-chart-theme.ts).
- */
-export const CATEGORY_CHART_COLORS: Record<TimeEntryCategory, string> = {
-  unterricht: "#3b82f6", // blue-500
-  vorbereitung: "#8b5cf6", // violet-500
-  nachbereitung: "#10b981", // emerald-500
-  korrektur: "#f59e0b", // amber-500
-  konferenz: "#f43f5e", // rose-500
-  sonstiges: "#06b6d4", // cyan-500
-};
+import type { TimeCategory, TimeEntry } from "./ipc.js";
+import { parseIsoDate, shiftMonth } from "./time-utils.ts";
 
 // ---------- Monate ----------
 
@@ -46,24 +29,25 @@ export function yearsOf(entries: TimeEntry[], fallbackYear: number): number[] {
 
 /**
  * Gestapelte Monatsreihe: für jeden Monat aus `months` die Minuten je Kategorie.
- * Rückgabe: ein Eintrag je Kategorie (Reihenfolge = TIME_CATEGORIES) mit einem
+ * Rückgabe: ein Eintrag je Kategorie aus `categories` (ID-Reihenfolge) mit einem
  * Datenpunkt pro Monat — direkt als Chart.js-Datasets verwendbar.
  */
 export function monthlySeries(
   entries: TimeEntry[],
   months: string[],
-): { category: TimeEntryCategory; data: number[] }[] {
-  const perMonth = new Map<string, Map<TimeEntryCategory, number>>();
+  categories: TimeCategory[],
+): { category_id: number; data: number[] }[] {
+  const perMonth = new Map<string, Map<number, number>>();
   for (const month of months) perMonth.set(month, new Map());
   for (const entry of entries) {
     const month = entry.date.slice(0, 7);
     const bucket = perMonth.get(month);
     if (!bucket) continue;
-    bucket.set(entry.category, (bucket.get(entry.category) ?? 0) + entry.duration_minutes);
+    bucket.set(entry.category_id, (bucket.get(entry.category_id) ?? 0) + entry.duration_minutes);
   }
-  return TIME_CATEGORIES.map((category) => ({
-    category,
-    data: months.map((month) => perMonth.get(month)?.get(category) ?? 0),
+  return categories.map((category) => ({
+    category_id: category.id,
+    data: months.map((month) => perMonth.get(month)?.get(category.id) ?? 0),
   }));
 }
 
@@ -113,13 +97,16 @@ export function weeklySeries(entries: TimeEntry[]): { key: string; weekStart: st
 
 // ---------- Kategorie-Verteilung ----------
 
-/** Minuten je Kategorie (alle Kategorien enthalten, auch mit 0). */
-export function categoryDistribution(entries: TimeEntry[]): { category: TimeEntryCategory; minutes: number }[] {
-  const totals = new Map<TimeEntryCategory, number>();
+/** Minuten je Kategorie (alle Kategorien aus `categories` enthalten, auch mit 0). */
+export function categoryDistribution(
+  entries: TimeEntry[],
+  categories: TimeCategory[],
+): { category_id: number; minutes: number }[] {
+  const totals = new Map<number, number>();
   for (const entry of entries) {
-    totals.set(entry.category, (totals.get(entry.category) ?? 0) + entry.duration_minutes);
+    totals.set(entry.category_id, (totals.get(entry.category_id) ?? 0) + entry.duration_minutes);
   }
-  return TIME_CATEGORIES.map((category) => ({ category, minutes: totals.get(category) ?? 0 }));
+  return categories.map((category) => ({ category_id: category.id, minutes: totals.get(category.id) ?? 0 }));
 }
 
 // ---------- Aufschlüsselung nach Fach / Klasse ----------

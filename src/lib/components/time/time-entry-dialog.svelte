@@ -7,16 +7,15 @@
     type Class,
     type Exam,
     type Subject,
+    type TimeCategory,
     type TimeEntry,
-    type TimeEntryCategory,
     type TimeEntryInput,
   } from "$lib/ipc";
   import { formatDateDe } from "$lib/date-format.js";
+  import { categoryName } from "$lib/time-categories.js";
   import {
     isValidHhmm,
     timeWindowMinutes,
-    TIME_CATEGORIES,
-    TIME_CATEGORY_LABELS,
   } from "$lib/time-utils.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -45,11 +44,13 @@
     classes: Class[];
     subjects: Subject[];
     exams: Exam[];
+    /** Kategorien in ID-Reihenfolge (Dropdown; Migration 0019). */
+    categories: TimeCategory[];
     /** Nach erfolgreichem Anlegen/Ändern/Löschen (Page lädt die Liste neu). */
     onChanged: () => void;
   };
 
-  let { open = $bindable(), mode, entry, preset, classes, subjects, exams, onChanged }: Props = $props();
+  let { open = $bindable(), mode, entry, preset, classes, subjects, exams, categories, onChanged }: Props = $props();
 
   /** Sentinel der Verknüpfungs-Selects für „nicht zugeordnet“ (Backend: null). */
   const NONE = "none";
@@ -59,7 +60,8 @@
   let formStart = $state("");
   let formEnd = $state("");
   let formDuration = $state<number>(60);
-  let formCategory = $state<TimeEntryCategory>("sonstiges");
+  // Select-Wert (String der Kategorie-ID; leer = kein Default verfügbar).
+  let formCategory = $state<string>("");
   let formClassId = $state<string>(NONE);
   let formSubjectId = $state<string>(NONE);
   let formExamId = $state<string>(NONE);
@@ -89,7 +91,7 @@
       formStart = entry.start_time ?? "";
       formEnd = entry.end_time ?? "";
       formDuration = entry.duration_minutes;
-      formCategory = entry.category;
+      formCategory = String(entry.category_id);
       formClassId = idToValue(entry.class_id);
       formSubjectId = idToValue(entry.subject_id);
       formExamId = idToValue(entry.exam_id);
@@ -99,7 +101,8 @@
       formStart = preset?.startTime ?? "";
       formEnd = preset?.endTime ?? "";
       formDuration = preset?.durationMinutes ?? 60;
-      formCategory = "sonstiges";
+      // Default: letzte Kategorie der ID-Reihenfolge (Seed: „sonstiges“).
+      formCategory = categories.at(-1) ? String(categories.at(-1)!.id) : "";
       formClassId = NONE;
       formSubjectId = NONE;
       formExamId = NONE;
@@ -166,7 +169,7 @@
       startTime: formStart.trim() === "" ? null : formStart,
       endTime: formEnd.trim() === "" ? null : formEnd,
       durationMinutes: formDuration,
-      category: formCategory,
+      categoryId: Number(formCategory),
       classId: valueToId(formClassId),
       subjectId: valueToId(formSubjectId),
       examId: valueToId(formExamId),
@@ -236,16 +239,16 @@
           <Label for="time-category" class="text-xs text-muted-foreground">Kategorie</Label>
           <Select.Root
             type="single"
-            items={TIME_CATEGORIES.map((c) => ({ value: c, label: TIME_CATEGORY_LABELS[c] }))}
+            items={categories.map((c) => ({ value: String(c.id), label: c.name }))}
             bind:value={formCategory}
           >
             <Select.Trigger id="time-category" size="sm" class="w-full">
               <Select.Value />
             </Select.Trigger>
             <Select.Content>
-              {#each TIME_CATEGORIES as category (category)}
-                <Select.Item value={category} label={TIME_CATEGORY_LABELS[category]}>
-                  {TIME_CATEGORY_LABELS[category]}
+              {#each categories as category (category.id)}
+                <Select.Item value={String(category.id)} label={category.name}>
+                  {category.name}
                 </Select.Item>
               {/each}
             </Select.Content>
@@ -368,7 +371,7 @@
       <AlertDialog.Title>Zeiteintrag löschen?</AlertDialog.Title>
       <AlertDialog.Description>
         {#if entry}
-          Der Eintrag vom {formatDateDe(entry.date)} ({TIME_CATEGORY_LABELS[entry.category]},
+          Der Eintrag vom {formatDateDe(entry.date)} ({categoryName(categories, entry.category_id)},
           {entry.duration_minutes} Min.) wird dauerhaft gelöscht.
         {/if}
       </AlertDialog.Description>
