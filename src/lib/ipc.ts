@@ -647,11 +647,12 @@ export type {
   AssessmentView,
   AssessmentViewFilters,
 } from "./assessment-views.js";
-import type { AssessmentView, AssessmentViewFilters } from "./assessment-views.js";
+import { migrateStoredView, type AssessmentView, type AssessmentViewFilters } from "./assessment-views.js";
 
-/** Listet alle gespeicherten Views der Leistungsseite (app_settings-Key „assessment_views“). */
+/** Listet alle gespeicherten Views der Leistungsseite (app_settings-Key „assessment_views“).
+ *  Gespeicherte Altform-Views (Einzelfacet-Werte) werden hier zentral migriert. */
 export function listAssessmentViews(): Promise<AssessmentView[]> {
-  return call<AssessmentView[]>("list_assessment_views");
+  return call<unknown[]>("list_assessment_views").then((raw) => raw.map(migrateStoredView));
 }
 
 /** Speichert einen Filter-/Sortierzustand als neue View (Name Pflicht, eindeutig). */

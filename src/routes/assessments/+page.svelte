@@ -18,9 +18,15 @@
   } from "$lib/ipc";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
-  import { assessmentViews, ALL_FILTER } from "$lib/assessment-views.svelte.js";
-  import { assessmentComparator } from "$lib/assessment-views.js";
+  import { assessmentViews } from "$lib/assessment-views.svelte.js";
+  import {
+    assessmentComparator,
+    facetMatches,
+    matchesSearch,
+    type FilterMode,
+  } from "$lib/assessment-views.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
+  import FacetFilter from "$lib/components/facet-filter.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -39,15 +45,13 @@
   } from "$lib/components/ui/table/index.js";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
+  import XIcon from "@lucide/svelte/icons/x";
   import BookmarkIcon from "@lucide/svelte/icons/bookmark";
   import BookmarkCheckIcon from "@lucide/svelte/icons/bookmark-check";
 
   /** Wählbare Leistungsarten — konfigurierbar (exam_kinds), geladen via listExamKinds. */
   let examKinds = $state<ExamKind[]>([]);
   const assessmentKinds = $derived(examKinds.map((k) => k.name));
-
-  /** Sentinel-Wert der Filter-Selects für „keine Einschränkung“. */
-  const ALL = ALL_FILTER;
 
   function todayIso(): string {
     const now = new Date();
@@ -123,19 +127,62 @@
     return subjects.find((s) => s.id === id)?.name ?? "—";
   }
 
-  // Gefilterte Tabelle; Sortierung über die Sortier-Kennung (assessmentComparator —
-  // dieselbe Kennung, die in einer View gespeichert wird, keine Funktionsreferenz).
+  // Gefilterte Tabelle (clientseitig — serverseitig läuft nur das Archiv-Flag über
+  // list_exams): Facets als Multiselect-Mengen mit include/exclude (facetMatches, leere
+  // Menge = keine Einschränkung), Suche als AND-verknüpfte Substring-Begriffe
+  // (matchesSearch). Sortierung über die Sortier-Kennung (assessmentComparator — dieselbe
+  // Kennung, die in einer View gespeichert wird, keine Funktionsreferenz).
   // filter() liefert eine Kopie, das sort() verändert also nicht den State.
   const visibleAssessments = $derived(
     assessments
-      .filter((e) => assessmentViews.classFilter === ALL || e.class_id === Number(assessmentViews.classFilter))
-      .filter((e) => assessmentViews.subjectFilter === ALL || e.subject_id === Number(assessmentViews.subjectFilter))
-      .filter((e) => assessmentViews.kindFilter === ALL || e.kind === assessmentViews.kindFilter)
-      .filter((e) => {
-        const q = assessmentViews.search.trim().toLowerCase();
-        return q === "" || (e.title ?? "").toLowerCase().includes(q);
-      })
+      .filter((e) => facetMatches(e.class_id, assessmentViews.classIds, assessmentViews.classMode))
+      .filter((e) => facetMatches(e.subject_id, assessmentViews.subjectIds, assessmentViews.subjectMode))
+      .filter((e) => facetMatches(e.kind, assessmentViews.kindIds, assessmentViews.kindMode))
+      .filter((e) => matchesSearch(e.title, assessmentViews.search))
       .sort(assessmentComparator(assessmentViews.sort)),
+  );
+
+  // Aktive Facets als Chips in der Toolbar (leere Auswahl -> kein Chip).
+  function chipText(label: string, names: string, mode: FilterMode): string {
+    return mode === "exclude" ? `${label}: ohne ${names}` : `${label}: ${names}`;
+  }
+
+  const activeFacetChips = $derived(
+    (
+      [
+        {
+          key: "class" as const,
+          label: "Klasse",
+          active: assessmentViews.classIds.length > 0,
+          text: chipText(
+            "Klasse",
+            assessmentViews.classIds.map((id) => className(id)).join(", "),
+            assessmentViews.classMode,
+          ),
+        },
+        {
+          key: "subject" as const,
+          label: "Fach",
+          active: assessmentViews.subjectIds.length > 0,
+          text: chipText(
+            "Fach",
+            assessmentViews.subjectIds.map((id) => subjectName(id)).join(", "),
+            assessmentViews.subjectMode,
+          ),
+        },
+        {
+          key: "kind" as const,
+          label: "Art",
+          active: assessmentViews.kindIds.length > 0,
+          text: chipText("Art", assessmentViews.kindIds.join(", "), assessmentViews.kindMode),
+        },
+      ] as const
+    ).filter((chip) => chip.active),
+  );
+
+  /** true, wenn irgendein Toolbar-Filter aktiv ist (Facet oder Suche). */
+  const hasActiveToolbarFilters = $derived(
+    activeFacetChips.length > 0 || assessmentViews.search.trim() !== "",
   );
 
   // Gespeicherte Views laden (einmalig pro Seitenaufruf; Sidebar lädt denselben Singleton).
@@ -376,60 +423,33 @@
 
 <section class="flex flex-wrap items-end gap-x-3 gap-y-2 rounded-md border bg-background p-3" aria-label="Filter">
   <div class="flex flex-col gap-1.5">
-    <Label for="filter-class" class="text-xs text-muted-foreground">Klasse</Label>
-    <Select.Root
-      type="single"
-      items={[{ value: ALL, label: "Alle" }, ...classes.map((c) => ({ value: String(c.id), label: c.name }))]}
-      bind:value={assessmentViews.classFilter}
-    >
-      <Select.Trigger id="filter-class" size="sm" class="w-40">
-        <Select.Value placeholder="Alle" />
-      </Select.Trigger>
-      <Select.Content>
-        <Select.Item value={ALL} label="Alle">Alle</Select.Item>
-        {#each classes as cls (cls.id)}
-          <Select.Item value={String(cls.id)} label={cls.name}>{cls.name}</Select.Item>
-        {/each}
-      </Select.Content>
-    </Select.Root>
+    <Label class="text-xs text-muted-foreground">Klasse</Label>
+    <FacetFilter
+      label="Klasse"
+      options={classes.map((c) => ({ value: c.id, label: c.name }))}
+      bind:selected={assessmentViews.classIds}
+      bind:mode={assessmentViews.classMode}
+    />
   </div>
 
   <div class="flex flex-col gap-1.5">
-    <Label for="filter-subject" class="text-xs text-muted-foreground">Fach</Label>
-    <Select.Root
-      type="single"
-      items={[{ value: ALL, label: "Alle" }, ...subjects.map((s) => ({ value: String(s.id), label: s.name }))]}
-      bind:value={assessmentViews.subjectFilter}
-    >
-      <Select.Trigger id="filter-subject" size="sm" class="w-40">
-        <Select.Value placeholder="Alle" />
-      </Select.Trigger>
-      <Select.Content>
-        <Select.Item value={ALL} label="Alle">Alle</Select.Item>
-        {#each subjects as subject (subject.id)}
-          <Select.Item value={String(subject.id)} label={subject.name}>{subject.name}</Select.Item>
-        {/each}
-      </Select.Content>
-    </Select.Root>
+    <Label class="text-xs text-muted-foreground">Fach</Label>
+    <FacetFilter
+      label="Fach"
+      options={subjects.map((s) => ({ value: s.id, label: s.name }))}
+      bind:selected={assessmentViews.subjectIds}
+      bind:mode={assessmentViews.subjectMode}
+    />
   </div>
 
   <div class="flex flex-col gap-1.5">
-    <Label for="filter-kind" class="text-xs text-muted-foreground">Art</Label>
-    <Select.Root
-      type="single"
-      items={[{ value: ALL, label: "Alle" }, ...assessmentKinds.map((k) => ({ value: k, label: k }))]}
-      bind:value={assessmentViews.kindFilter}
-    >
-      <Select.Trigger id="filter-kind" size="sm" class="w-40">
-        <Select.Value placeholder="Alle" />
-      </Select.Trigger>
-      <Select.Content>
-        <Select.Item value={ALL} label="Alle">Alle</Select.Item>
-        {#each assessmentKinds as kind (kind)}
-          <Select.Item value={kind} label={kind}>{kind}</Select.Item>
-        {/each}
-      </Select.Content>
-    </Select.Root>
+    <Label class="text-xs text-muted-foreground">Art</Label>
+    <FacetFilter
+      label="Art"
+      options={assessmentKinds.map((k) => ({ value: k, label: k }))}
+      bind:selected={assessmentViews.kindIds}
+      bind:mode={assessmentViews.kindMode}
+    />
   </div>
 
   <div class="flex flex-col gap-1.5">
@@ -437,8 +457,8 @@
     <Input
       id="filter-search"
       bind:value={assessmentViews.search}
-      placeholder="Thema suchen…"
-      aria-label="Thema suchen"
+      placeholder="Mehrere Begriffe: alle müssen stimmen"
+      aria-label="Thema suchen (mehrere Begriffe, alle müssen stimmen)"
       class="h-8 w-52"
     />
   </div>
@@ -514,6 +534,34 @@
       </Popover.Root>
     </div>
   </div>
+
+  {#if hasActiveToolbarFilters}
+    <div class="flex w-full flex-wrap items-center gap-1.5 border-t pt-2">
+      {#each activeFacetChips as chip (chip.key)}
+        <span class="inline-flex items-center gap-1 rounded-md border bg-muted/40 px-2 py-0.5 text-xs">
+          {chip.text}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            class="size-4"
+            onclick={() => assessmentViews.resetFacet(chip.key)}
+            aria-label={`${chip.label}-Filter zurücksetzen`}
+            title={`${chip.label}-Filter zurücksetzen`}
+          >
+            <XIcon />
+          </Button>
+        </span>
+      {/each}
+      <Button
+        variant="ghost"
+        size="sm"
+        class="h-6 px-2 text-xs"
+        onclick={() => assessmentViews.resetFilters()}
+      >
+        Filter zurücksetzen
+      </Button>
+    </div>
+  {/if}
 </section>
 
 <section class="overflow-hidden rounded-md border bg-background" aria-label="Leistungen">

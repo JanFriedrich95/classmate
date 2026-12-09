@@ -8,8 +8,6 @@ import {
   type AssessmentViewFilters,
 } from "./ipc.js";
 import {
-  ALL_FILTER,
-  ASSESSMENT_SORTS,
   DEFAULT_SORT,
   filtersToUiState,
   findActiveView,
@@ -17,6 +15,7 @@ import {
   isDefaultState,
   uiStateToFilters,
   type AssessmentSort,
+  type FilterMode,
 } from "./assessment-views.js";
 
 /**
@@ -25,10 +24,10 @@ import {
  *
  * - `views`: die gespeicherten Views (Backend: app_settings-Key „assessment_views“),
  *   geladen über list_assessment_views; nach jeder Mutation frisch synchronisiert.
- * - der AKTUELLE Filter-/Sortierzustand der Seite /assessments (UI-Form, Select-Werte als
- *   String). Er lebt hier zentral, damit Seite UND Sidebar denselben Zustand sehen:
- *   die Seite bindet ihre Filter direkt an dieses Singleton, die Sidebar liest es für die
- *   Aktiv-Erkennung und setzt es über applyView()/resetToDefault().
+ * - der AKTUELLE Filter-/Sortierzustand der Seite /assessments (UI-Form, pro Facet
+ *   Auswahl-Liste + Modus). Er lebt hier zentral, damit Seite UND Sidebar denselben Zustand
+ *   sehen: die Seite bindet ihre Filter-Popover direkt an dieses Singleton, die Sidebar liest
+ *   es für die Aktiv-Erkennung und setzt es über applyView()/resetToDefault().
  * - `reloadNonce`: wird bei applyView()/resetToDefault() gebumpt; die Seite liest ihn in
  *   ihrem Lade-Effekt und triggert so das Neuladen der Leistungen (list_exams).
  *
@@ -40,10 +39,15 @@ function createAssessmentViewsState() {
   let loaded = $state(false);
   let error = $state<string | null>(null);
 
-  // Aktueller Filter-/Sortierzustand der Seite /assessments.
-  let classFilter = $state(ALL_FILTER);
-  let subjectFilter = $state(ALL_FILTER);
-  let kindFilter = $state(ALL_FILTER);
+  // Aktueller Filter-/Sortierzustand der Seite /assessments: pro Facet (Klasse/Fach/Art)
+  // eine Multiselect-Menge plus Modus ("include"/"exclude"); leere Menge = keine
+  // Einschränkung. Leer + "exclude" ist ungültig und wird kanonisch zu include.
+  let classIds = $state<number[]>([]);
+  let classMode = $state<FilterMode>("include");
+  let subjectIds = $state<number[]>([]);
+  let subjectMode = $state<FilterMode>("include");
+  let kindIds = $state<string[]>([]);
+  let kindMode = $state<FilterMode>("include");
   let search = $state("");
   let includeArchived = $state(false);
   let sort = $state<AssessmentSort>(DEFAULT_SORT);
@@ -52,9 +56,12 @@ function createAssessmentViewsState() {
   /** Kanonischer Filterzustand (View-Form) des aktuellen Seitenzustands. */
   function currentFilters(): AssessmentViewFilters {
     return uiStateToFilters({
-      classFilter,
-      subjectFilter,
-      kindFilter,
+      classIds,
+      classMode,
+      subjectIds,
+      subjectMode,
+      kindIds,
+      kindMode,
       search,
       includeArchived,
     });
@@ -62,10 +69,11 @@ function createAssessmentViewsState() {
 
   /** Die aktive View: erste gespeicherte View, deren Zustand exakt dem aktuellen entspricht. */
   const activeView = $derived(findActiveView(views, currentFilters(), sort));
-  /** true, wenn der aktuelle Zustand dem Default entspricht (alle Filter offen, ohne Archiv). */
+  /** true, wenn der aktuelle Zustand dem Default entspricht (alle Facets leer, ohne Archiv). */
   const isDefault = $derived(isDefaultState(currentFilters(), sort));
 
-  /** Lädt die View-Liste frisch (z. B. beim App-Start / Seitenaufruf). */
+  /** Lädt die View-Liste frisch (z. B. beim App-Start / Seitenaufruf). listAssessmentViews
+   *  migriert gespeicherte Altform-Views zentral (assessment-views.ts). */
   async function reload(): Promise<void> {
     try {
       views = await listAssessmentViews();
@@ -98,9 +106,12 @@ function createAssessmentViewsState() {
   /** Wendet eine View auf den Seitenzustand an und triggert das Neuladen (reloadNonce). */
   function applyView(view: AssessmentView): void {
     const ui = filtersToUiState(view.filters);
-    classFilter = ui.classFilter;
-    subjectFilter = ui.subjectFilter;
-    kindFilter = ui.kindFilter;
+    classIds = ui.classIds;
+    classMode = ui.classMode;
+    subjectIds = ui.subjectIds;
+    subjectMode = ui.subjectMode;
+    kindIds = ui.kindIds;
+    kindMode = ui.kindMode;
     search = ui.search;
     includeArchived = ui.includeArchived;
     sort = isAssessmentSort(view.sort) ? view.sort : DEFAULT_SORT;
@@ -109,13 +120,39 @@ function createAssessmentViewsState() {
 
   /** „Alle Leistungen“: setzt den Zustand auf Default und triggert das Neuladen. */
   function resetToDefault(): void {
-    classFilter = ALL_FILTER;
-    subjectFilter = ALL_FILTER;
-    kindFilter = ALL_FILTER;
+    classIds = [];
+    classMode = "include";
+    subjectIds = [];
+    subjectMode = "include";
+    kindIds = [];
+    kindMode = "include";
     search = "";
     includeArchived = false;
     sort = DEFAULT_SORT;
     reloadNonce++;
+  }
+
+  /** Setzt ein einzelnes Facet zurück (Chip-Reset: leere Menge + include). */
+  function resetFacet(facet: "class" | "subject" | "kind"): void {
+    if (facet === "class") {
+      classIds = [];
+      classMode = "include";
+    } else if (facet === "subject") {
+      subjectIds = [];
+      subjectMode = "include";
+    } else {
+      kindIds = [];
+      kindMode = "include";
+    }
+  }
+
+  /** Setzt alle Facet-Filter und die Suche zurück (globaler „Filter zurücksetzen“);
+   *  Archiv-Flag und Sortierung bleiben unverändert. */
+  function resetFilters(): void {
+    resetFacet("class");
+    resetFacet("subject");
+    resetFacet("kind");
+    search = "";
   }
 
   return {
@@ -128,23 +165,41 @@ function createAssessmentViewsState() {
     get error() {
       return error;
     },
-    get classFilter() {
-      return classFilter;
+    get classIds() {
+      return classIds;
     },
-    set classFilter(value: string) {
-      classFilter = value;
+    set classIds(value: number[]) {
+      classIds = value;
     },
-    get subjectFilter() {
-      return subjectFilter;
+    get classMode() {
+      return classMode;
     },
-    set subjectFilter(value: string) {
-      subjectFilter = value;
+    set classMode(value: FilterMode) {
+      classMode = value;
     },
-    get kindFilter() {
-      return kindFilter;
+    get subjectIds() {
+      return subjectIds;
     },
-    set kindFilter(value: string) {
-      kindFilter = value;
+    set subjectIds(value: number[]) {
+      subjectIds = value;
+    },
+    get subjectMode() {
+      return subjectMode;
+    },
+    set subjectMode(value: FilterMode) {
+      subjectMode = value;
+    },
+    get kindIds() {
+      return kindIds;
+    },
+    set kindIds(value: string[]) {
+      kindIds = value;
+    },
+    get kindMode() {
+      return kindMode;
+    },
+    set kindMode(value: FilterMode) {
+      kindMode = value;
     },
     get search() {
       return search;
@@ -180,10 +235,9 @@ function createAssessmentViewsState() {
     removeView,
     applyView,
     resetToDefault,
+    resetFacet,
+    resetFilters,
   };
 }
 
 export const assessmentViews = createAssessmentViewsState();
-
-// Re-Export der Konstanten, damit Komponenten nicht zwei Module importieren müssen.
-export { ALL_FILTER, ASSESSMENT_SORTS, DEFAULT_SORT };
