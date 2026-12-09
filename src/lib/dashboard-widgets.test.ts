@@ -33,7 +33,7 @@ const defaults = defaultDashboardWidgets();
 eq(
   "Defaults: alle sichtbar in fester Reihenfolge",
   visibleWidgetKeysByOrder(defaults),
-  ["upcoming", "classes", "recent-grades"],
+  ["upcoming", "classes", "overdue", "recent-grades"],
 );
 for (const key of DASHBOARD_WIDGET_KEYS) {
   eq(`Default ${key} sichtbar`, defaults[key].visible, true);
@@ -42,6 +42,7 @@ for (const key of DASHBOARD_WIDGET_KEYS) {
 // --- Registry-Contract selfHiding ---
 eq("upcoming self-hiding", DASHBOARD_WIDGET_DEFS.upcoming.selfHiding, true);
 eq("classes nicht self-hiding", DASHBOARD_WIDGET_DEFS.classes.selfHiding, false);
+eq("overdue self-hiding", DASHBOARD_WIDGET_DEFS.overdue.selfHiding, true);
 eq("recent-grades self-hiding", DASHBOARD_WIDGET_DEFS["recent-grades"].selfHiding, true);
 
 // --- Parse: ungültige Werte liefern Defaults ---
@@ -66,17 +67,18 @@ settings["recent-grades"].visible = false;
 settings.classes.order = 0;
 settings["recent-grades"].order = 1;
 settings.upcoming.order = 2;
+settings.overdue.order = 3;
 const roundTripped = parseDashboardWidgets(serializeDashboardWidgets(settings));
 eq("Round-Trip erhält Zustand", roundTripped, settings);
 eq(
   "Reihenfolge nach order sortiert",
   allWidgetKeysByOrder(roundTripped),
-  ["classes", "recent-grades", "upcoming"],
+  ["classes", "recent-grades", "upcoming", "overdue"],
 );
 eq(
   "sichtbare Keys nach order sortiert",
   visibleWidgetKeysByOrder(roundTripped),
-  ["classes", "upcoming"],
+  ["classes", "upcoming", "overdue"],
 );
 
 // --- Settings-Key stabil ---

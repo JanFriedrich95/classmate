@@ -173,6 +173,8 @@ export interface ExamPointOverview {
   grade6_upto: number | null;
   /** Notenschema der Klasse dieser Leistung (inkl. Schwellen für Anzeige/Notenspiegel). */
   scheme: GradingScheme;
+  /** „Note bei 50 % der Punkte“: Schema-Wert für die Hälfte von `max_points`, serverseitig über dieselbe Umrechnung wie die Schüler-Noten gerechnet. Nur bei input_mode 'points' mit gesetztem max_points, sonst null. */
+  grade_at_half_points: number | null;
   rows: ExamPointOverviewRow[];
 }
 
@@ -1191,6 +1193,10 @@ export interface DashboardIncompleteExam {
   entered: number;
   /** Schüler der Klasse insgesamt. */
   total: number;
+  /** Ganze Tage zwischen date und dem übergebenen today (positiv = Vergangenheit). */
+  days_since: number;
+  /** Fehlende Noten (total - entered). */
+  missing: number;
 }
 
 /** Eine Klasse des Dashboards: Fach inkl. Farben, Schülerzahl und gewichteter Klassenschnitt. */

@@ -17,6 +17,7 @@
   } from "$lib/dashboard-widgets.svelte.js";
   import UpcomingWidget from "$lib/components/dashboard/upcoming-widget.svelte";
   import ClassesWidget from "$lib/components/dashboard/classes-widget.svelte";
+  import OverdueWidget from "$lib/components/dashboard/overdue-widget.svelte";
   import RecentGradesWidget from "$lib/components/dashboard/recent-grades-widget.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
@@ -87,9 +88,21 @@
     visibleKeys.some((key) => {
       if (!DASHBOARD_WIDGET_DEFS[key].selfHiding) return true;
       if (key === "upcoming") return (summary?.upcoming_exams.length ?? 0) > 0;
+      if (key === "overdue") return (summary?.incomplete_exams.length ?? 0) > 0;
       if (key === "recent-grades") return (summary?.recent_grades.length ?? 0) > 0;
       return true;
     }),
+  );
+
+  // --- Feste KPI-Zeile (keine Widgets, nicht abschaltbar) -------------------------------
+
+  const kpiClassCount = $derived(summary?.classes.length ?? 0);
+  const kpiStudentCount = $derived(
+    (summary?.classes ?? []).reduce((sum, c) => sum + c.student_count, 0),
+  );
+  const kpiUpcomingCount = $derived(summary?.upcoming_exams.length ?? 0);
+  const kpiOpenGrades = $derived(
+    (summary?.incomplete_exams ?? []).reduce((sum, e) => sum + e.missing, 0),
   );
 </script>
 
@@ -131,6 +144,29 @@
     </DropdownMenu.Content>
   </DropdownMenu.Root>
 </div>
+
+{#if summary}
+  <!-- Feste KPI-Zeile über dem Widget-Grid: kompakte Chips, keine Widgets,
+       0-Werte werden bewusst angezeigt (z. B. „Offene Noten 0") -->
+  <div class="flex flex-wrap items-center gap-2" aria-label="Kennzahlen">
+    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
+      <span class="font-semibold tabular-nums">{kpiClassCount}</span>
+      <span class="text-muted-foreground">{kpiClassCount === 1 ? "Klasse" : "Klassen"}</span>
+    </span>
+    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
+      <span class="font-semibold tabular-nums">{kpiStudentCount}</span>
+      <span class="text-muted-foreground">Schüler</span>
+    </span>
+    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
+      <span class="font-semibold tabular-nums">{kpiUpcomingCount}</span>
+      <span class="text-muted-foreground">Anstehend</span>
+    </span>
+    <span class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs">
+      <span class="font-semibold tabular-nums">{kpiOpenGrades}</span>
+      <span class="text-muted-foreground">Offene Noten</span>
+    </span>
+  </div>
+{/if}
 
 {#if error}
   <p role="alert" class="rounded-md border border-destructive/50 bg-destructive/10 px-3 py-2 text-sm text-destructive">
@@ -178,6 +214,8 @@
             {examClassIds}
             {loading}
           />
+        {:else if key === "overdue"}
+          <OverdueWidget exams={summary?.incomplete_exams ?? []} {loading} />
         {:else if key === "recent-grades"}
           <RecentGradesWidget
             grades={summary?.recent_grades ?? []}

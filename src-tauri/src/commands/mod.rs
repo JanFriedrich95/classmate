@@ -461,6 +461,11 @@ pub struct ExamPointOverview {
     pub grade6_upto: Option<f64>,
     /// Notenschema der Klasse dieser Leistung (inkl. Schwellen für Anzeige/Notenspiegel).
     pub scheme: GradingScheme,
+    /// „Note bei 50 % der Punkte“: Schema-Wert für die Hälfte von `max_points`, über
+    /// dieselbe Umrechnung wie die Schüler-Noten gerechnet (effektive Schwellen +
+    /// Rundungsregel des Schemas). Nur bei input_mode 'points' mit gesetztem max_points,
+    /// sonst None (Frontend zeigt dann keine Kennzahl bzw. „–“).
+    pub grade_at_half_points: Option<f64>,
     pub rows: Vec<ExamPointOverviewRow>,
 }
 
@@ -490,6 +495,11 @@ pub struct DashboardIncompleteExam {
     pub entered: i64,
     /// Schüler der Klasse insgesamt.
     pub total: i64,
+    /// Ganze Tage zwischen exams.date und dem übergebenen today (today - date,
+    /// positiv = liegt in der Vergangenheit); UTC-Tagesrechnung wie dayDiff im Frontend.
+    pub days_since: i64,
+    /// Fehlende Noten (total - entered).
+    pub missing: i64,
 }
 
 /// Eine Klasse des Dashboards: Schülerzahl, gewichteter Klassenschnitt und
@@ -4714,6 +4724,26 @@ pub(crate) fn exam_point_overview_impl(conn: &Connection, exam_id: i64) -> Resul
             |row| row.get(0),
         )
         .map_err(to_err)?;
+    // „Note bei 50 % der Punkte“ (rein lesende Kennzahl): Nur im Punkte-Modus mit
+    // gesetztem max_points. Die Hälfte von max_points wird über dieselbe Umrechnung
+    // wie die echte Schüler-Note geschickt (scheme_value_for_sum_thresholds ->
+    // percent_from_points + value_from_percent mit effektiven Schwellen und der
+    // Rundungsregel des Schemas), damit das Ergebnis exakt der Notenformel entspricht.
+    // Sonst None — z. B. Direkt-Noten ohne Punktesystem (Frontend: keine Anzeige/„–“).
+    let grade_at_half_points = if input_mode == InputMode::Points {
+        match max_points {
+            Some(mp) if mp.is_finite() && mp > 0.0 => scheme_value_for_sum_thresholds(
+                &scheme,
+                &thresholds,
+                mp / 2.0,
+                max_points,
+                tasks_max_sum,
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let mut stmt = conn
         .prepare(
@@ -4858,6 +4888,7 @@ pub(crate) fn exam_point_overview_impl(conn: &Connection, exam_id: i64) -> Resul
         grade1_from,
         grade6_upto,
         scheme: scheme_dto(&scheme),
+        grade_at_half_points,
         rows,
     })
 }
@@ -5808,6 +5839,45 @@ pub fn dashboard_summary(
     dashboard_summary_impl(&conn, &today)
 }
 
+/// Tage seit 1970-01-01 für ein proleptisch-gregorianisches Datum (Howard Hinnant) —
+/// identisch zur UTC-Millisekunden-Rechnung des Frontends (Date.UTC / 86_400_000).
+fn civil_to_days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = (m + 9) % 12; // [0, 11], März = 0
+    let doy = (153 * mp + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Ganze Tage zwischen zwei ISO-Datumswerten (to - from) ohne Date-Bibliothek —
+/// dieselbe UTC-Tagesrechnung wie dayDiff im Frontend: (UTC(to) - UTC(from)) / 86_400_000.
+/// Ungültige Eingaben liefern 0 (Datumsfelder werden an anderer Stelle validiert).
+fn days_between_iso(from: &str, to: &str) -> i64 {
+    fn parse_iso(s: &str) -> Option<(i64, i64, i64)> {
+        let mut it = s.split('-');
+        let y = it.next()?.parse().ok()?;
+        let m = it.next()?.parse().ok()?;
+        let d = it.next()?.parse().ok()?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some((y, m, d))
+    }
+    match (parse_iso(from), parse_iso(to)) {
+        (Some((fy, fm, fd)), Some((ty, tm, td))) => {
+            civil_to_days(ty, tm, td) - civil_to_days(fy, fm, fd)
+        }
+        _ => 0,
+    }
+}
+
+/// Fehlende Noten einer unvollständigen Leistung (total - entered; auch 0 bei total == 0).
+fn missing_grades(entered: i64, total: i64) -> i64 {
+    total - entered
+}
+
 fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSummary, String> {
     let today = valid_date(today, "Datum")?;
     // Klassen mit Schülerzahl, Notenschema, Fach und Farbe — nur aktive (archivierte
@@ -5916,6 +5986,9 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
 
     // Vergangene Leistungen; nur die mit fehlenden Noten landen im Ergebnis
     // (entered < total). Eine Klasse ohne Schüler hat entered == total == 0.
+    // Sortierung: primär days_since absteigend (am längsten offen zuerst),
+    // sekundär date DESC, id DESC — die Tagesdifferenz wird in Rust gerechnet
+    // (days_between_iso, ohne Date-Bibliothek), daher erst nach dem Fetch sortieren.
     let mut stmt = conn
         .prepare(
             "SELECT e.id, e.class_id, c.name, s.name, e.date, e.kind, e.title,
@@ -5924,22 +5997,26 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
              FROM exams e
              JOIN classes c ON c.id = e.class_id AND c.archived = 0
              JOIN subjects s ON s.id = c.subject_id
-             WHERE e.date < ?1
-             ORDER BY e.date DESC, e.id DESC",
+             WHERE e.date < ?1",
         )
         .map_err(to_err)?;
-    let incomplete_exams = stmt
+    let mut incomplete_exams: Vec<DashboardIncompleteExam> = stmt
         .query_map(params![today], |row| {
+            let date: String = row.get(4)?;
+            let entered: i64 = row.get(7)?;
+            let total: i64 = row.get(8)?;
             Ok(DashboardIncompleteExam {
                 exam_id: row.get(0)?,
                 class_id: row.get(1)?,
                 class_name: row.get(2)?,
                 subject_name: row.get(3)?,
-                date: row.get(4)?,
+                days_since: days_between_iso(&date, &today),
+                missing: missing_grades(entered, total),
+                date,
                 kind: row.get(5)?,
                 title: row.get(6)?,
-                entered: row.get(7)?,
-                total: row.get(8)?,
+                entered,
+                total,
             })
         })
         .map_err(to_err)?
@@ -5949,6 +6026,12 @@ fn dashboard_summary_impl(conn: &Connection, today: &str) -> Result<DashboardSum
         .filter(|e| e.entered < e.total)
         .collect();
     drop(stmt);
+    incomplete_exams.sort_by(|a, b| {
+        b.days_since
+            .cmp(&a.days_since)
+            .then_with(|| b.date.cmp(&a.date))
+            .then_with(|| b.exam_id.cmp(&a.exam_id))
+    });
 
     // Zuletzt erfasste Noten (KA- und Einzelnoten), neueste zuerst, begrenzt auf 10.
     // Fachname über das Fach der Klasse (classes.subject_id, Migration 0010).
@@ -9578,6 +9661,97 @@ mod tests {
     }
 
     #[test]
+    fn days_between_iso_matches_utc_day_math() {
+        // Gleicher Tag.
+        assert_eq!(days_between_iso("2024-06-10", "2024-06-10"), 0);
+        // Ein Tag.
+        assert_eq!(days_between_iso("2024-06-09", "2024-06-10"), 1);
+        assert_eq!(days_between_iso("2024-06-10", "2024-06-11"), 1);
+        // Monatswechsel.
+        assert_eq!(days_between_iso("2024-01-31", "2024-02-01"), 1);
+        assert_eq!(days_between_iso("2024-02-29", "2024-03-01"), 1); // Schaltjahr 2024
+        assert_eq!(days_between_iso("2023-02-28", "2023-03-01"), 1); // kein Schaltjahr
+        // Jahreswechsel.
+        assert_eq!(days_between_iso("2023-12-31", "2024-01-01"), 1);
+        // Längerer Abstand über Schaltag: 2024-02-28 -> 2024-03-01 = 2 Tage.
+        assert_eq!(days_between_iso("2024-02-28", "2024-03-01"), 2);
+        // Größerer Abstand: 2024-01-05 -> 2024-06-10 = 157 Tage.
+        assert_eq!(days_between_iso("2024-01-05", "2024-06-10"), 157);
+        // Zukunft (negativ), gespiegelt zur dayDiff-Logik des Frontends.
+        assert_eq!(days_between_iso("2024-06-10", "2024-06-01"), -9);
+    }
+
+    #[test]
+    fn missing_grades_is_total_minus_entered() {
+        assert_eq!(missing_grades(0, 0), 0); // Klasse ohne Schüler
+        assert_eq!(missing_grades(0, 1), 1);
+        assert_eq!(missing_grades(2, 3), 1);
+        assert_eq!(missing_grades(3, 3), 0);
+    }
+
+    #[test]
+    fn dashboard_summary_incomplete_exams_carry_days_since_and_missing() {
+        let conn = seeded_dashboard_conn();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        assert_eq!(summary.incomplete_exams.len(), 1);
+        let inc = &summary.incomplete_exams[0];
+        assert_eq!(inc.exam_id, 4);
+        assert_eq!(inc.date, "2024-01-05");
+        // 2024-01-05 -> 2024-06-10 = 157 Tage offen.
+        assert_eq!(inc.days_since, 157);
+        // 0 von 1 Noten erfasst -> 1 fehlend.
+        assert_eq!(inc.missing, inc.total - inc.entered);
+        assert_eq!(inc.missing, 1);
+    }
+
+    #[test]
+    fn dashboard_summary_incomplete_exams_sorted_oldest_open_first() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::migrations()
+            .to_latest(&mut conn)
+            .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
+            .unwrap();
+        conn.execute("INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing'), (3, 1, 'Grace', 'Hopper')",
+            [],
+        )
+        .unwrap();
+        // Drei vergangene Leistungen mit offenen Noten: KA 1 und KA 3 am selben Tag
+        // (2024-05-01, 40 Tage offen), KA 2 gestern (1 Tag offen).
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, weighting)
+             VALUES (1, 1, '2024-05-01', 'Klausur', 1.0),
+                    (2, 1, '2024-06-09', 'Test', 1.0),
+                    (3, 1, '2024-05-01', 'Test', 1.0)",
+            [],
+        )
+        .unwrap();
+        // Nur KA 1 hat eine erfasste Note (1/3).
+        conn.execute(
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 2.0, '2024-05-01')",
+            [],
+        )
+        .unwrap();
+        let summary = dashboard_summary_impl(&conn, "2024-06-10").unwrap();
+        // Primär days_since DESC (40, 40, 1), sekundär date DESC, id DESC:
+        // KA 3 und KA 1 teilen sich das Datum -> höherer id zuerst.
+        let ids: Vec<i64> = summary.incomplete_exams.iter().map(|e| e.exam_id).collect();
+        assert_eq!(ids, vec![3, 1, 2]);
+        let days: Vec<i64> = summary.incomplete_exams.iter().map(|e| e.days_since).collect();
+        assert_eq!(days, vec![40, 40, 1]);
+        // missing = total - entered: KA 3 (0/3) und KA 2 (0/3) -> 3, KA 1 (1/3) -> 2.
+        assert_eq!(summary.incomplete_exams[0].missing, 3);
+        assert_eq!(summary.incomplete_exams[1].missing, 2);
+        assert_eq!(summary.incomplete_exams[2].missing, 3);
+    }
+
+    #[test]
     fn db_stats_counts_rows_and_reports_migration_state() {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrations::migrations()
@@ -10408,6 +10582,28 @@ mod tests {
             .unwrap();
         let o = exam_point_overview_impl(&conn, 1).unwrap();
         assert_eq!(o.input_mode, InputMode::Direct);
+    }
+
+    /// „Note bei 50 % der Punkte“ (grade_at_half_points): über dieselbe Umrechnung wie die
+    /// Schüler-Note gerechnet (effektive Schwellen + Rundung des Schemas); nur im
+    /// Punkte-Modus mit gesetztem max_points, sonst None (Frontend: keine Anzeige/„–“).
+    #[test]
+    fn exam_point_overview_grade_at_half_points() {
+        let conn = seeded_points_conn();
+        // 40 Punkte max -> Hälfte = 20 Punkte = 50 % -> Note 3,5 (Seed-Schema „Noten (1-6)“).
+        let o = exam_point_overview_impl(&conn, 1).unwrap();
+        assert_eq!(o.grade_at_half_points, Some(3.5));
+
+        // Ohne max_points -> None.
+        conn.execute("UPDATE exams SET max_points = NULL WHERE id = 1", [])
+            .unwrap();
+        let o = exam_point_overview_impl(&conn, 1).unwrap();
+        assert_eq!(o.grade_at_half_points, None);
+
+        // Direkt-Note ohne Punktesystem -> None.
+        let conn = seeded_direct_conn();
+        let o = exam_point_overview_impl(&conn, 1).unwrap();
+        assert_eq!(o.grade_at_half_points, None);
     }
 
     /// Migration 0013: row_state in der Punkte-Übersicht (locked > complete > incomplete)
