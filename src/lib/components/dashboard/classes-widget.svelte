@@ -66,11 +66,15 @@
               {@const subject = classesState.subjectById(cls.subject_id)}
               {@const scheme = schemeForClass(schemes, classes, cls.class_id)}
               {@const openCount = incompleteByClass.get(cls.class_id) ?? 0}
-              <tr class="relative hover:bg-muted/50">
+              <!-- Jede Zelle trägt denselben Link (href der Zeile): position:relative auf
+                   <tr> ist in WebViews (WebKitGTK/Tauri) unzuverlässig — ein Stretched-Link
+                   via after:inset-0 würde sonst alle Zeilen auf EINEN Link umleiten.
+                   Nur der erste Link ist fokussierbar/sichtbar für Screenreader. -->
+              <tr class="hover:bg-muted/50">
                 <td class="max-w-0 px-3 py-2">
                   <a
                     href={`/classes/${cls.class_id}`}
-                    class="after:absolute after:inset-0 after:rounded-sm after:content-[''] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                    class="block rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                     title={`${cls.name} — Klassendetail öffnen (Schüler anlegen bei leerer Klasse)`}
                   >
                     <span class="block truncate font-medium">{cls.name}</span>
@@ -79,26 +83,56 @@
                     {/if}
                   </a>
                 </td>
-                <td class="px-3 py-2 text-right text-muted-foreground tabular-nums">{cls.student_count}</td>
+                <td class="px-3 py-2 text-right text-muted-foreground tabular-nums">
+                  <a
+                    href={`/classes/${cls.class_id}`}
+                    tabindex="-1"
+                    aria-hidden="true"
+                    class="block rounded-sm focus-visible:outline-none"
+                  >
+                    {cls.student_count}
+                  </a>
+                </td>
                 <td
                   class={cn(
                     "hidden px-3 py-2 text-right font-medium whitespace-nowrap tabular-nums sm:table-cell",
                     averageColor(cls),
                   )}
                 >
-                  {formatGrade(cls.class_average, scheme)}
+                  <a
+                    href={`/classes/${cls.class_id}`}
+                    tabindex="-1"
+                    aria-hidden="true"
+                    class="block rounded-sm focus-visible:outline-none"
+                  >
+                    {formatGrade(cls.class_average, scheme)}
+                  </a>
                 </td>
                 <td class="px-3 py-2 text-right text-xs whitespace-nowrap text-muted-foreground">
-                  {#if cls.student_count === 0}
-                    Keine Schüler
-                  {:else if openCount > 0}
-                    {openCount} offen
-                  {:else}
-                    –
-                  {/if}
+                  <a
+                    href={`/classes/${cls.class_id}`}
+                    tabindex="-1"
+                    aria-hidden="true"
+                    class="block rounded-sm focus-visible:outline-none"
+                  >
+                    {#if cls.student_count === 0}
+                      Keine Schüler
+                    {:else if openCount > 0}
+                      {openCount} offen
+                    {:else}
+                      –
+                    {/if}
+                  </a>
                 </td>
                 <td class="px-2 py-2 text-right text-muted-foreground">
-                  <ChevronRightIcon class="size-4" aria-hidden="true" />
+                  <a
+                    href={`/classes/${cls.class_id}`}
+                    tabindex="-1"
+                    aria-hidden="true"
+                    class="inline-flex rounded-sm focus-visible:outline-none"
+                  >
+                    <ChevronRightIcon class="size-4" aria-hidden="true" />
+                  </a>
                 </td>
               </tr>
             {/each}
