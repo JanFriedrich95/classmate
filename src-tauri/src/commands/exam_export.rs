@@ -804,7 +804,7 @@ fn raster_footer_cells(data: &ExamExportData) -> (String, String) {
 /// Kräftigere horizontale Linie nach jedem 5. Schüler (5er-Gruppierung) — nicht nach der
 /// letzten Zeile (dort trennt ohnehin die Fußzeile bzw. der Tabellenrand).
 fn push_five_group_line(s: &mut String, row_index: usize, row_count: usize) {
-    if (row_index + 1) % 5 == 0 && row_index + 1 < row_count {
+    if (row_index + 1).is_multiple_of(5) && row_index + 1 < row_count {
         s.push_str("  table.hline(stroke: 0.9pt + c-headfg),\n");
     }
 }
