@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { errorMessage, getExamStatistics, type ExamStatistics } from "$lib/ipc";
+  import type { ExamStatistics } from "$lib/ipc";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
+  import { formatDe, formatPercentDe } from "$lib/utils/format.js";
   import InfoIcon from "@lucide/svelte/icons/info";
 
   /**
@@ -9,43 +10,15 @@
    * getExamStatistics(examId) in einem automatisch umbrechenden Grid
    * (4 Spalten auf breitem Fenster, 2 auf schmalem). Reihenfolge konstant.
    * overall_solution_rate wird bewusst nicht dargestellt.
-   * Fehlende Werte erscheinen als „–“; Ladezustand als Skeleton-Karten,
-   * Fehlerzustand als dezenter Hinweistext.
+   * Die Daten kommen als Props von der Route (dort parallel zu task_statistics
+   * geladen — kein eigener Ladezustand hier). Fehlende Werte erscheinen als „–“;
+   * Ladezustand als Skeleton-Karten, Fehlerzustand als dezenter Hinweistext.
    */
-  let { examId }: { examId: number } = $props();
-
-  let stats = $state<ExamStatistics | null>(null);
-  let loading = $state(true);
-  let error = $state<string | null>(null);
-
-  // Staleness-Guard: nur die zuletzt gestartete Ladung darf State schreiben.
-  let loadSeq = 0;
-
-  $effect(() => {
-    void load(examId);
-  });
-
-  async function load(id: number) {
-    const seq = ++loadSeq;
-    loading = true;
-    error = null;
-    try {
-      const loaded = await getExamStatistics(id);
-      if (seq !== loadSeq) return;
-      stats = loaded;
-    } catch (e) {
-      if (seq !== loadSeq) return;
-      stats = null;
-      error = errorMessage(e);
-    } finally {
-      if (seq === loadSeq) loading = false;
-    }
-  }
-
-  /** Dezimalzahl mit fester Dezimalstellenzahl, Komma als Dezimaltrenner (z. B. „3,17“). */
-  function formatDe(n: number, decimals: number): string {
-    return n.toFixed(decimals).replace(".", ",");
-  }
+  let {
+    stats,
+    loading,
+    error,
+  }: { stats: ExamStatistics | null; loading: boolean; error: string | null } = $props();
 
   const DASH = "–";
 
@@ -72,7 +45,7 @@
       },
       {
         label: "Bestehensquote",
-        value: s?.pass_rate != null ? `${Math.round(s.pass_rate * 100)} %` : DASH,
+        value: s?.pass_rate != null ? formatPercentDe(s.pass_rate) : DASH,
         tooltip: "Anteil der Schüler auf oder unter der Bestehensgrenze des Notenschlüssels.",
       },
       {

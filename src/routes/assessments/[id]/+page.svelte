@@ -10,6 +10,8 @@
     errorMessage,
     examGradeAverage,
     examPointOverview,
+    getExamStatistics,
+    getTaskStatistics,
     listClasses,
     listExamGrades,
     listExamOverview,
@@ -31,10 +33,12 @@
     type ExamPointOverview,
     type ExamPointOverviewRow,
     type ExamPointOverviewTask,
+    type ExamStatistics,
     type Grade,
     type GradingScheme,
     type InputMode,
     type Subject,
+    type TaskStatistics,
   } from "$lib/ipc";
   import { dragHandle, dragHandleZone, type DndEvent } from "svelte-dnd-action";
   import { flip } from "svelte/animate";
@@ -59,6 +63,7 @@
     type TaskStatMode,
   } from "$lib/app-settings.svelte.js";
   import { cn } from "$lib/utils.js";
+  import { formatDe, formatPercentDe } from "$lib/utils/format.js";
   import { sortStudents } from "$lib/utils/sortStudents.js";
   import { formatStudentName, type NameDisplayMode } from "$lib/utils/student-name.js";
   import { exportExam, type ScoreExportStatus } from "$lib/exam-export.js";
@@ -118,6 +123,13 @@
   let assessmentMissing = $state(false);
   // Punkte-Übersicht: Aufgaben als Spalten, Schüler als Zeilen (eine Quelle für Raster, Notenspiegel, Statistik).
   let overview = $state<ExamPointOverview | null>(null);
+  // Kennzahlen der Leistung (exam_statistics, geht als Props an die KPI-Karten) und je Aufgabe
+  // (task_statistics, Kennzahl-Spalten der Aufgaben-Tabelle; Zuordnung per Index zur Aufgabenliste).
+  // Werden parallel geladen; eigener Fehlerzustand, damit Raster und Tabelle bei Fehler funktional bleiben.
+  let examStats = $state<ExamStatistics | null>(null);
+  let taskStatistics = $state<TaskStatistics[] | null>(null);
+  let statsLoading = $state(true);
+  let statsError = $state<string | null>(null);
 
   // Durchschnittsleistung (input_mode 'average', Migration 0017): pro Schüler der
   // ungerundete Durchschnitt (list_exam_overview) + alle Einzelnoten (list_exam_grades).
@@ -427,6 +439,9 @@
   });
   const maxBucketCount = $derived(Math.max(1, ...gradeBuckets.map((b) => b.count)));
   const mitgeschrieben = $derived(overview?.rows.filter((r) => r.grade !== null).length ?? 0);
+  // Trennschärfe erst ab etwa 10 erfassten Schülern aussagekräftig — Kriterium ist der
+  // Erfassungsstand der Arbeit (progress.recorded aus getExamStatistics), keine eigene Zähllogik.
+  const fewRecorded = $derived(examStats !== null && examStats.progress.recorded < 10);
 
   // Vom Löschen der Leistung betroffene Datensätze, direkt aus den geladenen Detaildaten
   // (overview) abgeleitet — keine zusätzliche Query nötig. Noten mit exam_id entstehen genau
@@ -670,6 +685,10 @@
       assessmentMissing = true;
       overview = null;
       gradeAverage = null;
+      examStats = null;
+      taskStatistics = null;
+      statsLoading = false;
+      statsError = null;
       return;
     }
     try {
@@ -702,6 +721,10 @@
       if (found === null) {
         overview = null;
         gradeAverage = null;
+        examStats = null;
+        taskStatistics = null;
+        statsLoading = false;
+        statsError = null;
         return;
       }
       syncThresholdDrafts(found);
@@ -729,18 +752,38 @@
       }
       // Jede (Neu-)Ladung startet im View-Mode; der Edit-Mode ist reiner UI-Zustand.
       editMode = false;
-      // Gesamtnotendurchschnitt der Leistung (grades mit dieser exam_id, Backend-Rechnung).
-      gradeAverage = await examGradeAverage(found.id).catch(() => null);
-      // Prozentwirkung der Gewichtung im Kopf (bestehende Gewichtung ersetzt sich selbst).
-      headerPercent = await weightPercent(
-        found.class_id,
-        found.weighting,
-        null,
-        found.weighting,
-      ).catch(() => null);
+      // Statistik-Kennzahlen parallel zu den übrigen Kennzahlen laden (exam_statistics +
+      // task_statistics in EINEM Promise.all — keine sequentiellen Waterfalls). Eigener
+      // Fehlerzustand: bei Fehler bleiben Punkte-Raster und Aufgaben-Tabelle funktional,
+      // die Kennzahl-Spalten zeigen dann „–“ plus Hinweistext.
+      statsLoading = true;
+      statsError = null;
+      const [statsResult, loadedGradeAverage, loadedHeaderPercent] = await Promise.all([
+        Promise.all([getExamStatistics(found.id), getTaskStatistics(found.id)]).then(
+          ([exam, tasks]) => ({ ok: true as const, exam, tasks }),
+          (e) => ({ ok: false as const, message: errorMessage(e) }),
+        ),
+        // Gesamtnotendurchschnitt der Leistung (grades mit dieser exam_id, Backend-Rechnung).
+        examGradeAverage(found.id).catch(() => null),
+        // Prozentwirkung der Gewichtung im Kopf (bestehende Gewichtung ersetzt sich selbst).
+        weightPercent(found.class_id, found.weighting, null, found.weighting).catch(() => null),
+      ]);
+      if (seq !== loadSeq) return;
+      if (statsResult.ok) {
+        examStats = statsResult.exam;
+        taskStatistics = statsResult.tasks;
+      } else {
+        examStats = null;
+        taskStatistics = null;
+        statsError = statsResult.message;
+      }
+      statsLoading = false;
+      gradeAverage = loadedGradeAverage;
+      headerPercent = loadedHeaderPercent;
       error = null;
     } catch (e) {
       if (seq !== loadSeq) return;
+      statsLoading = false;
       error = errorMessage(e);
     }
   }
@@ -1430,8 +1473,9 @@
     exportBusy={exportBusy}
   />
 
-  <!-- KPI-Reihe: sieben Kennzahlen aus exam_statistics zwischen Arbeitstitel und Punkte-Raster. -->
-  <ExamStatisticsCards examId={assessment.id} />
+  <!-- KPI-Reihe: sieben Kennzahlen aus exam_statistics zwischen Arbeitstitel und Punkte-Raster.
+       Die Daten werden in reload() geladen und kommen hier als Props (ein Ladezustand). -->
+  <ExamStatisticsCards stats={examStats} loading={statsLoading} error={statsError} />
 
   {#if isAverage}
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Durchschnittsleistung — mündliche Einzelnoten">
@@ -1613,9 +1657,15 @@
         </Button>
       </div>
     </div>
-    <div class="p-3">
+    <!-- overflow-x-auto: bei schmalem Fenster horizontal scrollen statt Spalten umzubrechen. -->
+    <div class="overflow-x-auto p-3">
       {#if reorderError}
         <p role="alert" class="mb-2 text-xs text-destructive">{reorderError}</p>
+      {/if}
+      {#if statsError}
+        <p class="mb-2 text-xs text-muted-foreground">
+          Aufgaben-Kennzahlen konnten nicht geladen werden.
+        </p>
       {/if}
       {#if tasks.length > 0}
         <Table>
@@ -1628,6 +1678,10 @@
               <TableHead class="h-8 px-2 text-xs">Titel</TableHead>
               <TableHead class="h-8 px-2 text-right text-xs">Max-Punkte</TableHead>
               <TableHead class="h-8 px-2 text-right text-xs">Aktionen</TableHead>
+              <!-- Kennzahl-Spalten aus task_statistics (Zuordnung per Index); statisch, nicht sortierbar. -->
+              <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap">Lösungsquote</TableHead>
+              <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap">Trennschärfe</TableHead>
+              <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap">Gewichtung</TableHead>
             </TableRow>
           </TableHeader>
           <!-- dnd-Zone: direktes <tbody>, weil Svelte-Actions nicht an Komponenten hängen.
@@ -1638,7 +1692,8 @@
             onconsider={handleDndConsider}
             onfinalize={(e) => void handleDndFinalize(e)}
           >
-            {#each dndTasks as task (task.id)}
+            {#each dndTasks as task, i (task.id)}
+              {@const stat = taskStatistics?.[i] ?? null}
               <tr
                 animate:flip={{ duration: 150 }}
                 class="border-b transition-colors hover:bg-muted/50"
@@ -1676,6 +1731,58 @@
                   >
                     <Trash2Icon />
                   </Button>
+                </TableCell>
+                <!-- Lösungsquote: ganzzahlige Prozent; null (keine erfassten Punkte) als „–“ ohne Tooltip. -->
+                <TableCell class="px-2 py-1 text-right tabular-nums whitespace-nowrap">
+                  {#if stat?.solution_rate == null}
+                    <span class="text-muted-foreground">–</span>
+                  {:else}
+                    {formatPercentDe(stat.solution_rate)}
+                  {/if}
+                </TableCell>
+                <!-- Trennschärfe: zwei Dezimalstellen. „–“ mit Tooltip bei null (nicht berechenbar)
+                     sowie in Klassen mit weniger als 10 erfassten Schülern (progress.recorded). -->
+                <TableCell class="px-2 py-1 text-right tabular-nums whitespace-nowrap">
+                  {#if taskStatistics === null}
+                    <span class="text-muted-foreground">–</span>
+                  {:else if fewRecorded}
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        type="button"
+                        aria-label="Erklärung: Trennschärfe erst ab etwa 10 Schülern aussagekräftig"
+                        class="cursor-help rounded-sm text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      >
+                        –
+                      </Tooltip.Trigger>
+                      <Tooltip.Content side="top" class="max-w-xs text-left">
+                        Erst ab etwa 10 Schülern aussagekräftig.
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                  {:else if stat?.discrimination == null}
+                    <Tooltip.Root>
+                      <Tooltip.Trigger
+                        type="button"
+                        aria-label="Erklärung: Trennschärfe nicht berechenbar"
+                        class="cursor-help rounded-sm text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                      >
+                        –
+                      </Tooltip.Trigger>
+                      <Tooltip.Content side="top" class="max-w-xs whitespace-pre-line text-left">
+                        Trennschärfe: zeigt, ob eine Aufgabe gute und schwächere Schüler
+                        unterscheidet. Hier nicht berechenbar (zu wenig unterschiedliche Werte).
+                      </Tooltip.Content>
+                    </Tooltip.Root>
+                  {:else}
+                    {formatDe(stat.discrimination, 2)}
+                  {/if}
+                </TableCell>
+                <!-- Gewichtung: ganzzahlige Prozent; null als „–“ ohne Tooltip. -->
+                <TableCell class="px-2 py-1 text-right tabular-nums whitespace-nowrap">
+                  {#if stat?.weight == null}
+                    <span class="text-muted-foreground">–</span>
+                  {:else}
+                    {formatPercentDe(stat.weight)}
+                  {/if}
                 </TableCell>
               </tr>
             {/each}
