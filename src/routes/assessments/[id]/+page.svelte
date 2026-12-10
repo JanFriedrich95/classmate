@@ -443,8 +443,9 @@
   // Reiner UI-Zustand — bewusst nicht persistiert (kein localStorage).
   let spiegelView = $state("bars");
 
-  // Feste, kompakte Höhe der Notenspiegel-Card — unabhängig von der Höhe des KPI-Grids
-  // daneben (Höhen entkoppelt; konfigurierbar als Konstante).
+  // Mindesthöhe der Notenspiegel-Card: Beide Spalten des oberen Blocks werden gleich hoch
+  // gestreckt (das höhere Panel bestimmt die Höhe); die Card ist nie kleiner als dieser
+  // Wert (konfigurierbar als Konstante).
   const SPIEGEL_CARD_HEIGHT_PX = 300;
 
   // Feste X-Achse BEIDER Darstellungen: Notenstufen 1,0 bis 6,0 in 0,25-Schritten
@@ -1643,15 +1644,15 @@
     </div>
   </section>
   {:else if !isDirect}
-  <!-- Erster Block, zweispaltig: Notenspiegel links (60 %, feste kompakte Card-Höhe,
-       Höhen entkoppelt vom KPI-Grid), KPI-Karten rechts (40 %, zweispaltiges Mini-Grid).
-       Beide Panels oben bündig (items-start), darunter natürlicher Weißraum.
+  <!-- Erster Block, zweispaltig: Notenspiegel links (60 %), KPI-Karten rechts (40 %,
+       zweispaltiges Mini-Grid). Beide Spalten werden gleich hoch gestreckt (items-stretch —
+       das höhere Panel bestimmt die Höhe; Notenspiegel mindestens SPIEGEL_CARD_HEIGHT_PX).
        Bei schmalem Fenster (< lg) untereinander — Notenspiegel zuerst, KPI-Karten danach
        in vollem Umbruch (kein horizontales Scrollen des Blocks). -->
-  <div class="grid items-start gap-4 lg:grid-cols-[6fr_4fr]">
+  <div class="grid items-stretch gap-4 lg:grid-cols-[6fr_4fr]">
     <section
       class="flex flex-col overflow-hidden rounded-md border bg-background"
-      style:height={`${SPIEGEL_CARD_HEIGHT_PX}px`}
+      style:min-height={`${SPIEGEL_CARD_HEIGHT_PX}px`}
       aria-label="Notenspiegel"
     >
       <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">

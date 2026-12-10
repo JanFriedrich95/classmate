@@ -12,6 +12,8 @@
    * die Karte „Erfassungsfortschritt“ (letzte) spannt über beide Spalten.
    * Kompakte Kartenvariante (reduzierte Polsterung, kleinerer Wert-Font), aber
    * Label, Wert, Formatierung, Info-Icons und Tooltips unverändert.
+   * Das Grid füllt die Höhe des umgebenden Blocks (h-full, auto-rows-fr), damit die
+   * KPI-Spalte genauso hoch ist wie die Notenspiegel-Card daneben.
    * Reihenfolge konstant. overall_solution_rate wird bewusst nicht dargestellt.
    * Die Daten kommen als Props von der Route (dort parallel zu task_statistics
    * geladen — kein eigener Ladezustand hier). Fehlende Werte erscheinen als „–“;
@@ -76,7 +78,7 @@
 </script>
 
 {#if loading}
-  <div class="grid grid-cols-2 gap-2" aria-label="Kennzahlen werden geladen">
+  <div class="grid h-full auto-rows-fr grid-cols-2 gap-2" aria-label="Kennzahlen werden geladen">
     {#each Array(7) as _, i (i)}
       <div class={cn("rounded-md border bg-background p-2.5", i === 6 && "col-span-2")}>
         <Skeleton class="h-3 w-2/3" />
@@ -87,7 +89,7 @@
 {:else if error}
   <p class="text-sm text-muted-foreground">Kennzahlen konnten nicht geladen werden.</p>
 {:else}
-  <div class="grid grid-cols-2 gap-2" aria-label="Kennzahlen der Leistung">
+  <div class="grid h-full auto-rows-fr grid-cols-2 gap-2" aria-label="Kennzahlen der Leistung">
     {#each cards as card, i (card.label)}
       <!-- Letzte Karte (Erfassungsfortschritt) über beide Spalten (volle Grid-Breite). -->
       <div class={cn("rounded-md border bg-background p-2.5", i === cards.length - 1 && "col-span-2")}>
