@@ -20,8 +20,10 @@ pub use backup::{
 mod exam_export;
 mod score_export;
 mod score_format;
+mod statistics;
 pub use exam_export::export_exam_pdf;
 pub use score_export::export_score_pdf;
+pub use statistics::{exam_statistics, task_statistics};
 
 const MAX_CLASS_NAME_LEN: usize = 100;
 const MAX_SUBJECT_NAME_LEN: usize = 100;

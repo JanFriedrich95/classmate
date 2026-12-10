@@ -179,6 +179,49 @@ export interface ExamPointOverview {
   rows: ExamPointOverviewRow[];
 }
 
+/** Erfassungsfortschritt einer Leistung: `recorded` = Schüler der Klasse mit stehender Note (grades.value NOT NULL) für diese Arbeit, `total` = Schülerzahl der Klasse. */
+export interface ProgressInfo {
+  recorded: number;
+  total: number;
+}
+
+/**
+ * Kennzahlen einer Leistung für die Detailansicht (Command `exam_statistics`, Backend-Berechnung).
+ * Notenbasis sind die gerundeten Noten (0,25-Schritte) aus grades.value; Schüler ohne Note fließen
+ * in keine Kennzahl ein außer `progress.recorded`. Option-Felder sind null, wenn nicht berechenbar.
+ */
+export interface ExamStatistics {
+  /** Arithmetisches Mittel der gerundeten Noten; null ohne erfasste Note. */
+  grade_average: number | null;
+  /** Median der gerundeten Noten (bei gerader Anzahl Mittel der beiden mittleren); null ohne erfasste Note. */
+  grade_median: number | null;
+  /** Anteil der Schüler, die an der Bestehensgrenze des aktiven Schemas bestehen (0..=1); null ohne erfasste Note. */
+  pass_rate: number | null;
+  /** Standardabweichung der gerundeten Noten als Stichprobenschätzer (n-1); null bei weniger als 2 Noten. */
+  grade_std_dev: number | null;
+  /** Note bei exakt 50 % der Maximalpunktzahl (lineare Notenformel, gerundet auf 0,25); null bei Arbeiten ohne Aufgaben. */
+  grade_at_half_points: number | null;
+  /** Summe der Maximumpunkte aller Aufgaben; null bei Arbeiten ohne Aufgaben. */
+  max_points: number | null;
+  /** Erfassungsfortschritt (recorded/total) — immer gesetzt. */
+  progress: ProgressInfo;
+  /** Summe aller erreichten Punkte / (Aufgaben-Maxima x Schüler mit Punkten) als Verhältnis 0..1; null bei Arbeiten ohne Aufgaben oder ohne erfasste Punkte. */
+  overall_solution_rate: number | null;
+}
+
+/**
+ * Kennzahlen einer Aufgabe einer Leistung (Command `task_statistics`). Die Reihenfolge
+ * des Arrays entspricht der Aufgabenliste (listExamTasks) — Zuordnung per Index.
+ */
+export interface TaskStatistics {
+  /** Erreichte Punkte / (Maximumpunkte der Aufgabe x Schüler mit Punktwert für diese Aufgabe), 0..1; null wenn kein Schüler einen Punktwert hat. */
+  solution_rate: number | null;
+  /** Korrigierte punktbiseriale Korrelation (Aufgabenpunkte vs. Gesamtpunktzahl ohne diese Aufgabe); null bei undefinierten Fällen (Varianz 0, < 2 Paare). */
+  discrimination: number | null;
+  /** Maximumpunkte der Aufgabe / Summe aller Aufgaben-Maxima, 0..1. */
+  weight: number | null;
+}
+
 /** Feste Notentypen für Einzelnoten (CHECK-Constraint in Migration 0004). */
 export type GradeType = "muendlich" | "heft" | "sonstige";
 
@@ -914,6 +957,22 @@ export function lockExamRows(examId: number, studentIds: number[]): Promise<void
  */
 export function examGradeAverage(examId: number): Promise<number | null> {
   return call<number | null>("exam_grade_average", { examId });
+}
+
+/**
+ * Kennzahlen einer Leistung für die Detailansicht (Noten-Statistik, Erfassungsfortschritt,
+ * Punkt-Kennzahlen) — reine Backend-Berechnung, read-only.
+ */
+export function getExamStatistics(examId: number): Promise<ExamStatistics> {
+  return call<ExamStatistics>("exam_statistics", { examId });
+}
+
+/**
+ * Kennzahlen je Aufgabe einer Leistung (Lösungsquote, Trennschärfe, Gewicht) in der
+ * Reihenfolge der Aufgabenliste (listExamTasks). Read-only.
+ */
+export function getTaskStatistics(examId: number): Promise<TaskStatistics[]> {
+  return call<TaskStatistics[]>("task_statistics", { examId });
 }
 
 // ---------- Score-Seite eines Schülers (read-only) ----------
