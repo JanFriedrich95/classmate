@@ -53,6 +53,7 @@
     schemeGradeBoundaries,
     schemeValueError,
     schemeValueForSumThresholds,
+    valueFromPercent,
   } from "$lib/grading-model.js";
   import { parseExamTaskList } from "$lib/exam-task-list.js";
   import { scoreColorBarClass, scoreColorClass } from "$lib/score-color.js";
@@ -70,6 +71,7 @@
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
   import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
+  import GradeDistributionDotPlot from "$lib/components/grade-distribution-dot-plot.svelte";
   import NameFormatToggle from "$lib/components/name-format-toggle.svelte";
   import StudentSearch from "$lib/components/student-search.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
@@ -88,6 +90,7 @@
     TableHeader,
     TableRow,
   } from "$lib/components/ui/table/index.js";
+  import { ToggleGroup, ToggleGroupItem } from "$lib/components/ui/toggle-group/index.js";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
   import CheckIcon from "@lucide/svelte/icons/check";
   import GripVerticalIcon from "@lucide/svelte/icons/grip-vertical";
@@ -442,6 +445,25 @@
   // Trennschärfe erst ab etwa 10 erfassten Schülern aussagekräftig — Kriterium ist der
   // Erfassungsstand der Arbeit (progress.recorded aus getExamStatistics), keine eigene Zähllogik.
   const fewRecorded = $derived(examStats !== null && examStats.progress.recorded < 10);
+
+  // Darstellungsmodus des Notenspiegels: Balkendiagramm (Standard beim Laden) oder Dot-Plot.
+  // Reiner UI-Zustand — bewusst nicht persistiert (kein localStorage).
+  let spiegelView = $state("bars");
+
+  // Bestehensgrenze des aktiven Schemas (Schema-Wert bei 40 %) — identischer Wert wie die
+  // Bestehensquote-Karte (pass_rate aus exam_statistics); Basis für den „nicht bestanden“-Bereich.
+  const passGrade = $derived.by(() => {
+    const o = overview;
+    if (!o) return null;
+    return valueFromPercent(
+      o.scheme.kind,
+      o.scheme.rounding_mode,
+      o.scheme.min_value,
+      o.scheme.max_value,
+      effectiveSchemeThresholds,
+      40,
+    );
+  });
 
   // Vom Löschen der Leistung betroffene Datensätze, direkt aus den geladenen Detaildaten
   // (overview) abgeleitet — keine zusätzliche Query nötig. Noten mit exam_id entstehen genau
@@ -1978,32 +2000,49 @@
 
   <div class="grid items-start gap-4 lg:grid-cols-2">
     <section class="overflow-hidden rounded-md border bg-background" aria-label="Notenspiegel">
-      <div class="border-b px-3 py-2">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
         <h2 class="text-sm font-semibold">Notenspiegel</h2>
+        <ToggleGroup
+          type="single"
+          bind:value={spiegelView}
+          aria-label="Darstellung des Notenspiegels"
+        >
+          <ToggleGroupItem value="bars" size="sm">Balken</ToggleGroupItem>
+          <ToggleGroupItem value="dots" size="sm">Dot-Plot</ToggleGroupItem>
+        </ToggleGroup>
       </div>
       <div class="p-3">
         {#if overview && rows.length > 0}
-          <div class="flex flex-col gap-1">
-            {#each gradeBuckets as bucket (bucket.grade)}
-              <div class="flex items-center gap-2">
-                <span
-                  class={cn(
-                    "w-9 rounded-sm px-0.5 text-right text-xs tabular-nums",
-                    gradeColorClass(bucket.grade) ?? "text-muted-foreground",
-                  )}
-                >
-                  {bucket.label}
-                </span>
-                <div class="h-3 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                  <div
-                    class={cn("h-full rounded-full", gradeBarClass(bucket.grade) ?? "bg-primary")}
-                    style:width={`${(bucket.count / maxBucketCount) * 100}%`}
-                  ></div>
+          {#if spiegelView === "dots"}
+            <GradeDistributionDotPlot
+              buckets={gradeBuckets}
+              gradeAverage={examStats?.grade_average ?? null}
+              passGrade={passGrade}
+              schemeKind={overview.scheme.kind}
+            />
+          {:else}
+            <div class="flex flex-col gap-1">
+              {#each gradeBuckets as bucket (bucket.grade)}
+                <div class="flex items-center gap-2">
+                  <span
+                    class={cn(
+                      "w-9 rounded-sm px-0.5 text-right text-xs tabular-nums",
+                      gradeColorClass(bucket.grade) ?? "text-muted-foreground",
+                    )}
+                  >
+                    {bucket.label}
+                  </span>
+                  <div class="h-3 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                    <div
+                      class={cn("h-full rounded-full", gradeBarClass(bucket.grade) ?? "bg-primary")}
+                      style:width={`${(bucket.count / maxBucketCount) * 100}%`}
+                    ></div>
+                  </div>
+                  <span class="w-6 text-xs tabular-nums">{bucket.count}</span>
                 </div>
-                <span class="w-6 text-xs tabular-nums">{bucket.count}</span>
-              </div>
-            {/each}
-          </div>
+              {/each}
+            </div>
+          {/if}
           <p class="mt-2 text-xs text-muted-foreground">
             Mitgeschrieben: {mitgeschrieben} von {rows.length}
           </p>
