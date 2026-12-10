@@ -1677,11 +1677,11 @@
               <TableHead class="h-8 w-16 px-2 text-xs">Nr</TableHead>
               <TableHead class="h-8 px-2 text-xs">Titel</TableHead>
               <TableHead class="h-8 px-2 text-right text-xs">Max-Punkte</TableHead>
-              <TableHead class="h-8 px-2 text-right text-xs">Aktionen</TableHead>
               <!-- Kennzahl-Spalten aus task_statistics (Zuordnung per Index); statisch, nicht sortierbar. -->
               <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap">Lösungsquote</TableHead>
               <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap">Trennschärfe</TableHead>
               <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap">Gewichtung</TableHead>
+              <TableHead class="h-8 px-2 text-right text-xs">Aktionen</TableHead>
             </TableRow>
           </TableHeader>
           <!-- dnd-Zone: direktes <tbody>, weil Svelte-Actions nicht an Komponenten hängen.
@@ -1709,29 +1709,6 @@
                 <TableCell class="px-2 py-1 tabular-nums">{task.nr}</TableCell>
                 <TableCell class="px-2 py-1">{task.title ?? "—"}</TableCell>
                 <TableCell class="px-2 py-1 text-right tabular-nums">{formatNum(task.max_points)}</TableCell>
-                <TableCell class="px-2 py-1 text-right whitespace-nowrap">
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onclick={() => openEditTaskDialog(task)}
-                    aria-label={`Aufgabe ${task.nr} bearbeiten`}
-                    title="Bearbeiten"
-                  >
-                    <PencilIcon />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onclick={() => {
-                      taskToDelete = task;
-                      deleteTaskError = null;
-                    }}
-                    aria-label={`Aufgabe ${task.nr} löschen`}
-                    title="Löschen"
-                  >
-                    <Trash2Icon />
-                  </Button>
-                </TableCell>
                 <!-- Lösungsquote: ganzzahlige Prozent; null (keine erfassten Punkte) als „–“ ohne Tooltip. -->
                 <TableCell class="px-2 py-1 text-right tabular-nums whitespace-nowrap">
                   {#if stat?.solution_rate == null}
@@ -1783,6 +1760,29 @@
                   {:else}
                     {formatPercentDe(stat.weight)}
                   {/if}
+                </TableCell>
+                <TableCell class="px-2 py-1 text-right whitespace-nowrap">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onclick={() => openEditTaskDialog(task)}
+                    aria-label={`Aufgabe ${task.nr} bearbeiten`}
+                    title="Bearbeiten"
+                  >
+                    <PencilIcon />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onclick={() => {
+                      taskToDelete = task;
+                      deleteTaskError = null;
+                    }}
+                    aria-label={`Aufgabe ${task.nr} löschen`}
+                    title="Löschen"
+                  >
+                    <Trash2Icon />
+                  </Button>
                 </TableCell>
               </tr>
             {/each}
