@@ -64,6 +64,7 @@
   import { exportExam, type ScoreExportStatus } from "$lib/exam-export.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
+  import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
   import NameFormatToggle from "$lib/components/name-format-toggle.svelte";
   import StudentSearch from "$lib/components/student-search.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
@@ -1428,6 +1429,9 @@
     onExportPdf={() => void handleExportPdf()}
     exportBusy={exportBusy}
   />
+
+  <!-- KPI-Reihe: sieben Kennzahlen aus exam_statistics zwischen Arbeitstitel und Punkte-Raster. -->
+  <ExamStatisticsCards examId={assessment.id} />
 
   {#if isAverage}
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Durchschnittsleistung — mündliche Einzelnoten">
