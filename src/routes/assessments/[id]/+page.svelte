@@ -443,6 +443,31 @@
   // Reiner UI-Zustand — bewusst nicht persistiert (kein localStorage).
   let spiegelView = $state("bars");
 
+  // Feste, kompakte Höhe der Notenspiegel-Card — unabhängig von der Höhe des KPI-Grids
+  // daneben (Höhen entkoppelt; konfigurierbar als Konstante).
+  const SPIEGEL_CARD_HEIGHT_PX = 300;
+
+  // Feste X-Achse BEIDER Darstellungen: Notenstufen 1,0 bis 6,0 in 0,25-Schritten
+  // (bewusste Entscheidung — keine dynamischen Achsen, damit der Toggle zwischen Balken
+  // und Dot-Plot keinen Layout-Sprung erzeugt). Zählung je Stufe aus den gradeBuckets.
+  const SPIEGEL_MIN = 1;
+  const SPIEGEL_MAX = 6;
+  const SPIEGEL_STEP = 0.25;
+  const spiegelSteps = $derived(
+    Array.from(
+      { length: Math.round((SPIEGEL_MAX - SPIEGEL_MIN) / SPIEGEL_STEP) + 1 },
+      (_, i) => SPIEGEL_MIN + i * SPIEGEL_STEP,
+    ).map((g) => ({
+      grade: g,
+      count: gradeBuckets.find((b) => Math.abs(b.grade - g) < 1e-9)?.count ?? 0,
+    })),
+  );
+
+  /** X-Achsenlabel einer Notensstufe (z. B. „1,0“, „1,25“, „6,0“). */
+  function spiegelAxisLabel(g: number): string {
+    return g.toFixed(2).replace(".", ",").replace(/0$/, "");
+  }
+
   // Bestehensgrenze des aktiven Schemas (Schema-Wert bei 40 %) — identischer Wert wie die
   // Bestehensquote-Karte (pass_rate aus exam_statistics); Basis für den „nicht bestanden“-Bereich.
   const passGrade = $derived.by(() => {
@@ -1618,12 +1643,17 @@
     </div>
   </section>
   {:else if !isDirect}
-  <!-- Erster Block, zweispaltig: Notenspiegel links (ca. 70 %, Card füllt die Blockhöhe,
-       Diagramm skaliert mit), KPI-Karten rechts (ca. 30 %, kompaktes Mini-Grid).
+  <!-- Erster Block, zweispaltig: Notenspiegel links (60 %, feste kompakte Card-Höhe,
+       Höhen entkoppelt vom KPI-Grid), KPI-Karten rechts (40 %, zweispaltiges Mini-Grid).
+       Beide Panels oben bündig (items-start), darunter natürlicher Weißraum.
        Bei schmalem Fenster (< lg) untereinander — Notenspiegel zuerst, KPI-Karten danach
        in vollem Umbruch (kein horizontales Scrollen des Blocks). -->
-  <div class="grid gap-4 lg:grid-cols-[7fr_3fr]">
-    <section class="flex flex-col overflow-hidden rounded-md border bg-background" aria-label="Notenspiegel">
+  <div class="grid items-start gap-4 lg:grid-cols-[6fr_4fr]">
+    <section
+      class="flex flex-col overflow-hidden rounded-md border bg-background"
+      style:height={`${SPIEGEL_CARD_HEIGHT_PX}px`}
+      aria-label="Notenspiegel"
+    >
       <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
         <h2 class="text-sm font-semibold">Notenspiegel</h2>
         <ToggleGroup
@@ -1635,7 +1665,7 @@
           <ToggleGroupItem value="dots" size="sm">Dot-Plot</ToggleGroupItem>
         </ToggleGroup>
       </div>
-      <div class="flex flex-1 flex-col p-3">
+      <div class="flex min-h-0 flex-1 flex-col p-3">
         {#if overview && rows.length > 0}
           {#if spiegelView === "dots"}
             <GradeDistributionDotPlot
@@ -1645,28 +1675,47 @@
               schemeKind={overview.scheme.kind}
             />
           {:else}
-            <!-- Balken füllen die verfügbare Höhe (flex-1 je Zeile): das Diagramm skaliert
-                 mit der Card-Höhe des Blocks. -->
-            <div class="flex flex-1 flex-col justify-center gap-1">
-              {#each gradeBuckets as bucket (bucket.grade)}
-                <div class="flex flex-1 items-center gap-2">
+            <!-- Balkendiagramm: vertikale, schmale Balken auf der festen X-Achse
+                 1,0–6,0 in 0,25-Schritten (wie der Dot-Plot); Null-Stufen als dezente
+                 Markierung ohne Balken. -->
+            <div class="flex min-h-0 flex-1 flex-col">
+              <div
+                class="flex min-h-0 flex-1 items-end gap-0.5 border-b border-muted-foreground/60"
+                aria-hidden="true"
+              >
+                {#each spiegelSteps as step (step.grade)}
+                  <div
+                    class="flex h-full flex-1 items-end justify-center"
+                    title={`${spiegelAxisLabel(step.grade)}: ${step.count}`}
+                  >
+                    {#if step.count > 0}
+                      <div
+                        class={cn(
+                          "w-full max-w-5 rounded-t-[2px]",
+                          gradeBarClass(step.grade) ?? "bg-primary",
+                        )}
+                        style:height={`${Math.max(8, (step.count / maxBucketCount) * 100)}%`}
+                      ></div>
+                    {:else}
+                      <div class="mb-px h-0.5 w-2/3 rounded-full bg-muted-foreground/30"></div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+              <div class="mt-1 flex gap-0.5" aria-hidden="true">
+                {#each spiegelSteps as step, i (step.grade)}
                   <span
                     class={cn(
-                      "w-9 shrink-0 rounded-sm px-0.5 text-right text-xs tabular-nums",
-                      gradeColorClass(bucket.grade) ?? "text-muted-foreground",
+                      "flex-1 text-center text-[9px] tabular-nums text-muted-foreground",
+                      // Nur jede halbe Note beschriften (1,0 / 1,5 / … / 6,0); die übrigen
+                      // Spalten bleiben als Platzhalter unsichtbar, damit das Raster steht.
+                      i % 2 !== 0 && "invisible",
                     )}
                   >
-                    {bucket.label}
+                    {spiegelAxisLabel(step.grade)}
                   </span>
-                  <div class="h-full min-h-3 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                    <div
-                      class={cn("h-full rounded-full", gradeBarClass(bucket.grade) ?? "bg-primary")}
-                      style:width={`${(bucket.count / maxBucketCount) * 100}%`}
-                    ></div>
-                  </div>
-                  <span class="w-6 shrink-0 text-xs tabular-nums">{bucket.count}</span>
-                </div>
-              {/each}
+                {/each}
+              </div>
             </div>
           {/if}
           <p class="mt-2 text-xs text-muted-foreground">

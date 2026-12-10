@@ -2,13 +2,16 @@
   import type { ExamStatistics } from "$lib/ipc";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
+  import { cn } from "$lib/utils.js";
   import { formatDe, formatPercentDe } from "$lib/utils/format.js";
   import InfoIcon from "@lucide/svelte/icons/info";
 
   /**
    * KPI-Karten für die Leistungs-Detailansicht: sieben Kennzahlen aus
-   * getExamStatistics(examId) in einem kompakten 2-Spalten-Mini-Grid
-   * (vertikal gestapelt bzw. paarweise, bricht bei schmalem Fenster sauber um).
+   * getExamStatistics(examId) in einem kompakten ZWEISPALTIGEN Mini-Grid;
+   * die Karte „Erfassungsfortschritt“ (letzte) spannt über beide Spalten.
+   * Kompakte Kartenvariante (reduzierte Polsterung, kleinerer Wert-Font), aber
+   * Label, Wert, Formatierung, Info-Icons und Tooltips unverändert.
    * Reihenfolge konstant. overall_solution_rate wird bewusst nicht dargestellt.
    * Die Daten kommen als Props von der Route (dort parallel zu task_statistics
    * geladen — kein eigener Ladezustand hier). Fehlende Werte erscheinen als „–“;
@@ -75,9 +78,9 @@
 {#if loading}
   <div class="grid grid-cols-2 gap-2" aria-label="Kennzahlen werden geladen">
     {#each Array(7) as _, i (i)}
-      <div class="rounded-md border bg-background p-3">
+      <div class={cn("rounded-md border bg-background p-2.5", i === 6 && "col-span-2")}>
         <Skeleton class="h-3 w-2/3" />
-        <Skeleton class="mt-2 h-6 w-1/2" />
+        <Skeleton class="mt-1.5 h-5 w-1/2" />
       </div>
     {/each}
   </div>
@@ -85,8 +88,9 @@
   <p class="text-sm text-muted-foreground">Kennzahlen konnten nicht geladen werden.</p>
 {:else}
   <div class="grid grid-cols-2 gap-2" aria-label="Kennzahlen der Leistung">
-    {#each cards as card (card.label)}
-      <div class="rounded-md border bg-background p-3">
+    {#each cards as card, i (card.label)}
+      <!-- Letzte Karte (Erfassungsfortschritt) über beide Spalten (volle Grid-Breite). -->
+      <div class={cn("rounded-md border bg-background p-2.5", i === cards.length - 1 && "col-span-2")}>
         <div class="flex items-center gap-1 text-xs text-muted-foreground">
           <span>{card.label}</span>
           {#if card.tooltip}
@@ -104,11 +108,11 @@
             </Tooltip.Root>
           {/if}
         </div>
-        <div class="mt-1 text-lg font-semibold tabular-nums">{card.value}</div>
+        <div class="mt-0.5 text-base font-semibold tabular-nums">{card.value}</div>
         {#if card.progress}
           {@const p = card.progress}
           <div
-            class="mt-2 h-1 w-full overflow-hidden rounded-full bg-muted"
+            class="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-muted"
             role="progressbar"
             aria-valuenow={p.recorded}
             aria-valuemin={0}
