@@ -70,6 +70,7 @@
   import { exportExam, type ScoreExportStatus } from "$lib/exam-export.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
+  import ExamGradingParams from "$lib/components/exam-grading-params.svelte";
   import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
   import GradeDistributionDotPlot from "$lib/components/grade-distribution-dot-plot.svelte";
   import NameFormatToggle from "$lib/components/name-format-toggle.svelte";
@@ -378,8 +379,6 @@
   const isAverage = $derived(assessment?.input_mode === "average");
   // Schülerzeilen der Durchschnittsleistung, sortiert wie das Punkte-Raster.
   const avgRowsSorted = $derived(sortStudents(avgRows, nameMode));
-  // Für den Kopf: erfasste Schüler (mit mindestens einer Einzelnote) / Gesamtzahl.
-  const avgCapturedCount = $derived(avgRows.filter((r) => r.value !== null).length);
   // Einträge je Schüler für die Listenansicht.
   const avgEntriesByStudent = $derived.by(() => {
     const map = new Map<number, Grade[]>();
@@ -408,12 +407,6 @@
       ? effectiveGradeThresholdsLocal(overview.scheme, overview.grade1_from, overview.grade6_upto)
       : null,
   );
-  // Rein lesende Kennzahl „Note bei 50 % der Punkte“: serverseitig von exam_point_overview
-  // geliefert (grade_at_half_points) und dort über dieselbe Umrechnung wie die echte
-  // Schüler-Note gerechnet (Hälfte der Aufgaben-Summe, effektive Schwellen +
-  // Rundungsregel des Schemas) — keine Frontend-Duplikat-Formel. null bei 'direct'/
-  // 'average' oder ohne Aufgaben (kein Punktesystem) -> keine Anzeige.
-  const gradeAt50 = $derived(overview?.grade_at_half_points ?? null);
   /** Klasse des Edit-Dialogs und daraus abgeleitetes Fach (Migration 0010: Fach folgt aus der Klasse). */
   const editClass = $derived(classes.find((c) => c.id === editClassId) ?? null);
   const editSubject = $derived(
@@ -491,17 +484,7 @@
     });
   });
 
-  // Kennzahlenreihe: Ø Punkte pro Aufgabe (Mittel der Aufgaben-Durchschnitte) inkl. Prozent-Toggle.
-  const avgPerTask = $derived.by(() => {
-    const avgs = taskStats.map((s) => s.avg).filter((a): a is number => a !== null);
-    const rels = taskStats.map((s) => s.rel).filter((r): r is number => r !== null);
-    return {
-      avg: avgs.length > 0 ? avgs.reduce((a, b) => a + b, 0) / avgs.length : null,
-      rel: rels.length > 0 ? rels.reduce((a, b) => a + b, 0) / rels.length : null,
-    };
-  });
-
-  /** Eine Zeile der Notenschlüssel-Tabelle (expandierter Collapsible-Bereich im Kopf). */
+  /** Eine Zeile der Notenschlüssel-Tabelle (expandierter Collapsible-Bereich in der Bewertungsparameter-Card). */
   interface ThresholdTableRow {
     /** Anzeige der Note/des Notenwerts (z. B. „1,0“). */
     label: string;
@@ -1466,40 +1449,23 @@
 {/if}
 
 {#if assessment}
-  <!-- Kopfbereich als eigene Komponente (Zeilen 2-5); Breadcrumb steht direkt darüber. -->
+  <!-- Kopfbereich als eigene Komponente (Titel + Metadaten); Breadcrumb steht direkt darüber. -->
   <ExamHeader
     {assessment}
     classLabel={className(assessment.class_id)}
     classArchived={assessmentClassArchived}
     subjectLabel={subjectName(assessment.subject_id)}
     {headerPercent}
-    {gradeAverage}
-    {gradeAt50}
-    {avgPerTask}
-    {taskStatMode}
-    {tasksMaxSum}
-    capturedCount={isAverage ? avgCapturedCount : mitgeschrieben}
-    totalCount={isAverage ? avgRows.length : rows.length}
-    {thresholdTableRows}
-    {keyExplanation}
-    schemeKind={overview?.scheme.kind ?? "grade"}
-    scheme={overview?.scheme ?? null}
-    bind:grade1Draft={keyGrade1Draft}
-    bind:grade6Draft={keyGrade6Draft}
-    bind:thresholdInvalid={keyThresholdInvalid}
-    {keyError}
-    onThresholdCommit={() => void handleThresholdCommit()}
     onEdit={openEditDialog}
     onDelete={() => (deleteTarget = assessment)}
     onExportPdf={() => void handleExportPdf()}
     exportBusy={exportBusy}
   />
 
-  <!-- KPI-Reihe: sieben Kennzahlen aus exam_statistics zwischen Arbeitstitel und Punkte-Raster.
-       Die Daten werden in reload() geladen und kommen hier als Props (ein Ladezustand). -->
+  {#if isAverage}
+  <!-- KPI-Karten: Daten aus exam_statistics, in reload() geladen (ein Ladezustand). -->
   <ExamStatisticsCards stats={examStats} loading={statsLoading} error={statsError} />
 
-  {#if isAverage}
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Durchschnittsleistung — mündliche Einzelnoten">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Mündliche Einzelnoten</h2>
@@ -1652,6 +1618,85 @@
     </div>
   </section>
   {:else if !isDirect}
+  <!-- Erster Block, zweispaltig: Notenspiegel links (ca. 70 %, Card füllt die Blockhöhe,
+       Diagramm skaliert mit), KPI-Karten rechts (ca. 30 %, kompaktes Mini-Grid).
+       Bei schmalem Fenster (< lg) untereinander — Notenspiegel zuerst, KPI-Karten danach
+       in vollem Umbruch (kein horizontales Scrollen des Blocks). -->
+  <div class="grid gap-4 lg:grid-cols-[7fr_3fr]">
+    <section class="flex flex-col overflow-hidden rounded-md border bg-background" aria-label="Notenspiegel">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+        <h2 class="text-sm font-semibold">Notenspiegel</h2>
+        <ToggleGroup
+          type="single"
+          bind:value={spiegelView}
+          aria-label="Darstellung des Notenspiegels"
+        >
+          <ToggleGroupItem value="bars" size="sm">Balken</ToggleGroupItem>
+          <ToggleGroupItem value="dots" size="sm">Dot-Plot</ToggleGroupItem>
+        </ToggleGroup>
+      </div>
+      <div class="flex flex-1 flex-col p-3">
+        {#if overview && rows.length > 0}
+          {#if spiegelView === "dots"}
+            <GradeDistributionDotPlot
+              buckets={gradeBuckets}
+              gradeAverage={examStats?.grade_average ?? null}
+              passGrade={passGrade}
+              schemeKind={overview.scheme.kind}
+            />
+          {:else}
+            <!-- Balken füllen die verfügbare Höhe (flex-1 je Zeile): das Diagramm skaliert
+                 mit der Card-Höhe des Blocks. -->
+            <div class="flex flex-1 flex-col justify-center gap-1">
+              {#each gradeBuckets as bucket (bucket.grade)}
+                <div class="flex flex-1 items-center gap-2">
+                  <span
+                    class={cn(
+                      "w-9 shrink-0 rounded-sm px-0.5 text-right text-xs tabular-nums",
+                      gradeColorClass(bucket.grade) ?? "text-muted-foreground",
+                    )}
+                  >
+                    {bucket.label}
+                  </span>
+                  <div class="h-full min-h-3 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                    <div
+                      class={cn("h-full rounded-full", gradeBarClass(bucket.grade) ?? "bg-primary")}
+                      style:width={`${(bucket.count / maxBucketCount) * 100}%`}
+                    ></div>
+                  </div>
+                  <span class="w-6 shrink-0 text-xs tabular-nums">{bucket.count}</span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          <p class="mt-2 text-xs text-muted-foreground">
+            Mitgeschrieben: {mitgeschrieben} von {rows.length}
+          </p>
+        {:else}
+          <p class="text-sm text-muted-foreground">Noch keine Noten berechnet.</p>
+        {/if}
+      </div>
+    </section>
+
+    <!-- KPI-Karten: sieben Kennzahlen aus exam_statistics als kompakte Karten im Mini-Grid.
+         Die Daten werden in reload() geladen und kommen hier als Props (ein Ladezustand). -->
+    <ExamStatisticsCards stats={examStats} loading={statsLoading} error={statsError} />
+  </div>
+
+  <!-- Bewertungsparameter-Card mit Notenschlüssel als Collapsible (initial zugeklappt). -->
+  <ExamGradingParams
+    schemeKind={overview?.scheme.kind ?? "grade"}
+    scheme={overview?.scheme ?? null}
+    tasksMaxSum={tasksMaxSum}
+    {thresholdTableRows}
+    {keyExplanation}
+    bind:grade1Draft={keyGrade1Draft}
+    bind:grade6Draft={keyGrade6Draft}
+    bind:thresholdInvalid={keyThresholdInvalid}
+    {keyError}
+    onThresholdCommit={() => void handleThresholdCommit()}
+  />
+
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Aufgaben</h2>
@@ -1998,128 +2043,77 @@
     </div>
   </section>
 
-  <div class="grid items-start gap-4 lg:grid-cols-2">
-    <section class="overflow-hidden rounded-md border bg-background" aria-label="Notenspiegel">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
-        <h2 class="text-sm font-semibold">Notenspiegel</h2>
-        <ToggleGroup
-          type="single"
-          bind:value={spiegelView}
-          aria-label="Darstellung des Notenspiegels"
-        >
-          <ToggleGroupItem value="bars" size="sm">Balken</ToggleGroupItem>
-          <ToggleGroupItem value="dots" size="sm">Dot-Plot</ToggleGroupItem>
-        </ToggleGroup>
+  <!-- Aufgaben-Statistik: bleibt erhalten, weil ihre Spalte „Erfasst“ (Anzahl erfasster
+       Punkte je Aufgabe) von keiner Kennzahl-Spalte der Aufgabentabelle abgedeckt wird. -->
+  <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben-Statistik">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+      <h2 class="text-sm font-semibold">Aufgaben-Statistik</h2>
+      <div
+        class="inline-flex items-center rounded-md border bg-background p-0.5"
+        role="group"
+        aria-label="Darstellung der Aufgaben-Statistik"
+      >
+        {#each taskStatModeOptions as option (option.value)}
+          <button
+            type="button"
+            aria-pressed={taskStatMode === option.value}
+            class={cn(
+              "rounded-[min(var(--radius-md),8px)] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+              taskStatMode === option.value
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+            onclick={() => (appSettings.taskStatMode = option.value)}
+          >
+            {option.label}
+          </button>
+        {/each}
       </div>
-      <div class="p-3">
-        {#if overview && rows.length > 0}
-          {#if spiegelView === "dots"}
-            <GradeDistributionDotPlot
-              buckets={gradeBuckets}
-              gradeAverage={examStats?.grade_average ?? null}
-              passGrade={passGrade}
-              schemeKind={overview.scheme.kind}
-            />
-          {:else}
-            <div class="flex flex-col gap-1">
-              {#each gradeBuckets as bucket (bucket.grade)}
-                <div class="flex items-center gap-2">
-                  <span
-                    class={cn(
-                      "w-9 rounded-sm px-0.5 text-right text-xs tabular-nums",
-                      gradeColorClass(bucket.grade) ?? "text-muted-foreground",
-                    )}
-                  >
-                    {bucket.label}
-                  </span>
-                  <div class="h-3 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                    <div
-                      class={cn("h-full rounded-full", gradeBarClass(bucket.grade) ?? "bg-primary")}
-                      style:width={`${(bucket.count / maxBucketCount) * 100}%`}
-                    ></div>
-                  </div>
-                  <span class="w-6 text-xs tabular-nums">{bucket.count}</span>
-                </div>
-              {/each}
-            </div>
-          {/if}
-          <p class="mt-2 text-xs text-muted-foreground">
-            Mitgeschrieben: {mitgeschrieben} von {rows.length}
-          </p>
-        {:else}
-          <p class="text-sm text-muted-foreground">Noch keine Noten berechnet.</p>
-        {/if}
-      </div>
-    </section>
-
-    <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben-Statistik">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
-        <h2 class="text-sm font-semibold">Aufgaben-Statistik</h2>
-        <div
-          class="inline-flex items-center rounded-md border bg-background p-0.5"
-          role="group"
-          aria-label="Darstellung der Aufgaben-Statistik"
-        >
-          {#each taskStatModeOptions as option (option.value)}
-            <button
-              type="button"
-              aria-pressed={taskStatMode === option.value}
-              class={cn(
-                "rounded-[min(var(--radius-md),8px)] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-                taskStatMode === option.value
-                  ? "bg-primary text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-              onclick={() => (appSettings.taskStatMode = option.value)}
-            >
-              {option.label}
-            </button>
-          {/each}
-        </div>
-      </div>
-      <div class="p-3">
-        {#if taskStats.length > 0}
-          <Table>
-            <TableHeader>
-              <TableRow class="hover:bg-transparent">
-                <TableHead class="h-8 px-2 text-xs">Aufgabe</TableHead>
-                <TableHead class="h-8 px-2 text-right text-xs">
-                  {taskStatMode === "relative" ? "% von max" : "Ø Punkte"}
-                </TableHead>
-                <TableHead class="h-8 px-2 text-right text-xs">Erfasst</TableHead>
-                <TableHead class="h-8 px-2 text-right text-xs">Max</TableHead>
+    </div>
+    <div class="p-3">
+      {#if taskStats.length > 0}
+        <Table>
+          <TableHeader>
+            <TableRow class="hover:bg-transparent">
+              <TableHead class="h-8 px-2 text-xs">Aufgabe</TableHead>
+              <TableHead class="h-8 px-2 text-right text-xs">
+                {taskStatMode === "relative" ? "% von max" : "Ø Punkte"}
+              </TableHead>
+              <TableHead class="h-8 px-2 text-right text-xs">Erfasst</TableHead>
+              <TableHead class="h-8 px-2 text-right text-xs">Max</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {#each taskStats as stat (stat.task.id)}
+              <TableRow>
+                <TableCell class="px-2 py-1 whitespace-nowrap">
+                  {stat.task.nr}{stat.task.title ? ` — ${stat.task.title}` : ""}
+                </TableCell>
+                <TableCell class="px-2 py-1 text-right tabular-nums">
+                  {#if taskStatMode === "relative"}
+                    {stat.rel === null ? "–" : `${Math.round(stat.rel)} %`}
+                  {:else}
+                    {stat.avg === null ? "—" : formatAvg(stat.avg)}
+                  {/if}
+                </TableCell>
+                <TableCell class="px-2 py-1 text-right tabular-nums">
+                  {stat.count}/{rows.length}
+                </TableCell>
+                <TableCell class="px-2 py-1 text-right tabular-nums">
+                  {formatNum(stat.task.max_points)}
+                </TableCell>
               </TableRow>
-            </TableHeader>
-            <TableBody>
-              {#each taskStats as stat (stat.task.id)}
-                <TableRow>
-                  <TableCell class="px-2 py-1 whitespace-nowrap">
-                    {stat.task.nr}{stat.task.title ? ` — ${stat.task.title}` : ""}
-                  </TableCell>
-                  <TableCell class="px-2 py-1 text-right tabular-nums">
-                    {#if taskStatMode === "relative"}
-                      {stat.rel === null ? "–" : `${Math.round(stat.rel)} %`}
-                    {:else}
-                      {stat.avg === null ? "—" : formatAvg(stat.avg)}
-                    {/if}
-                  </TableCell>
-                  <TableCell class="px-2 py-1 text-right tabular-nums">
-                    {stat.count}/{rows.length}
-                  </TableCell>
-                  <TableCell class="px-2 py-1 text-right tabular-nums">
-                    {formatNum(stat.task.max_points)}
-                  </TableCell>
-                </TableRow>
-              {/each}
-            </TableBody>
-          </Table>
-        {:else}
-          <p class="text-sm text-muted-foreground">Noch keine Aufgaben angelegt.</p>
-        {/if}
-      </div>
-    </section>
-  </div>
+            {/each}
+          </TableBody>
+        </Table>
+      {:else}
+        <p class="text-sm text-muted-foreground">Noch keine Aufgaben angelegt.</p>
+      {/if}
+    </div>
+  </section>
   {:else}
+  <!-- KPI-Karten: Daten aus exam_statistics, in reload() geladen (ein Ladezustand). -->
+  <ExamStatisticsCards stats={examStats} loading={statsLoading} error={statsError} />
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Direkte Noteneingabe">
     <div class="border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Direkte Noteneingabe</h2>

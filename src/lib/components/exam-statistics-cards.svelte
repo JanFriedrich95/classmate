@@ -6,10 +6,10 @@
   import InfoIcon from "@lucide/svelte/icons/info";
 
   /**
-   * KPI-Kartenreihe für die Leistungs-Detailansicht: sieben Kennzahlen aus
-   * getExamStatistics(examId) in einem automatisch umbrechenden Grid
-   * (4 Spalten auf breitem Fenster, 2 auf schmalem). Reihenfolge konstant.
-   * overall_solution_rate wird bewusst nicht dargestellt.
+   * KPI-Karten für die Leistungs-Detailansicht: sieben Kennzahlen aus
+   * getExamStatistics(examId) in einem kompakten 2-Spalten-Mini-Grid
+   * (vertikal gestapelt bzw. paarweise, bricht bei schmalem Fenster sauber um).
+   * Reihenfolge konstant. overall_solution_rate wird bewusst nicht dargestellt.
    * Die Daten kommen als Props von der Route (dort parallel zu task_statistics
    * geladen — kein eigener Ladezustand hier). Fehlende Werte erscheinen als „–“;
    * Ladezustand als Skeleton-Karten, Fehlerzustand als dezenter Hinweistext.
@@ -73,7 +73,7 @@
 </script>
 
 {#if loading}
-  <div class="grid grid-cols-2 gap-2 lg:grid-cols-4" aria-label="Kennzahlen werden geladen">
+  <div class="grid grid-cols-2 gap-2" aria-label="Kennzahlen werden geladen">
     {#each Array(7) as _, i (i)}
       <div class="rounded-md border bg-background p-3">
         <Skeleton class="h-3 w-2/3" />
@@ -84,7 +84,7 @@
 {:else if error}
   <p class="text-sm text-muted-foreground">Kennzahlen konnten nicht geladen werden.</p>
 {:else}
-  <div class="grid grid-cols-2 gap-2 lg:grid-cols-4" aria-label="Kennzahlen der Leistung">
+  <div class="grid grid-cols-2 gap-2" aria-label="Kennzahlen der Leistung">
     {#each cards as card (card.label)}
       <div class="rounded-md border bg-background p-3">
         <div class="flex items-center gap-1 text-xs text-muted-foreground">
