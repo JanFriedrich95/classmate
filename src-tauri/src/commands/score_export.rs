@@ -47,7 +47,7 @@ use super::{
     ClassScoreOverview, GradingScheme, StudentScoreOverview, class_score_overview_impl_term,
     lock_conn, student_score_overview_impl_term, to_err, valid_date,
 };
-use crate::grading::InputMode;
+use crate::grading::{InputMode, effective_max_points};
 use crate::state::AppState;
 use crate::terms;
 
@@ -856,17 +856,8 @@ fn exam_points_label(exam: &super::StudentScoreExam) -> Option<String> {
         return None;
     }
     let sum = exam.sum_points.unwrap();
-    let denom = match exam.max_points {
-        Some(mp) if mp.is_finite() && mp > 0.0 => Some(mp),
-        _ => {
-            let s: f64 = exam.tasks.iter().map(|t| t.max_points).sum();
-            if s.is_finite() && s > 0.0 {
-                Some(s)
-            } else {
-                None
-            }
-        }
-    };
+    // Nenner ist immer die Summe der Aufgaben-Maxima (effective_max_points).
+    let denom = effective_max_points(exam.tasks.iter().map(|t| t.max_points).sum::<f64>());
     Some(match denom {
         Some(d) => format!("{} / {}", fmt_num_de(sum, 4), fmt_num_de(d, 4)),
         None => fmt_num_de(sum, 4),

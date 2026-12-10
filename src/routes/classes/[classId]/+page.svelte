@@ -1131,14 +1131,14 @@
    */
   function columnHeaderTitle(col: ClassOverviewColumn): string {
     const title = col.title ? ` — ${col.title}` : "";
+    // Punkte-Leistungen: Die Gesamtpunktzahl ist die Summe der Aufgaben-Maxima und wird
+    // auf der Detailseite gepflegt — exams.max_points wird nicht mehr angezeigt/gelesen.
     const mode =
       col.input_mode === "direct"
         ? "Erfassung: Note direkt im Raster"
         : col.input_mode === "average"
           ? "Erfassung: Durchschnitt mündlicher Einzelnoten (Detailseite der Leistung)"
-          : col.max_points !== null
-            ? `Erfassung: Punkte (max. ${formatNumDe(col.max_points)})`
-            : "Erfassung: Punkte";
+          : "Erfassung: Punkte";
     return [
       `${col.subject_name} · ${col.kind}${title}`,
       formatDate(col.date),

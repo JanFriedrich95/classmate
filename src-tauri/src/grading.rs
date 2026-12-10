@@ -195,6 +195,20 @@ pub fn round_percent(mode: RoundingMode, percent: f64) -> f64 {
     }
 }
 
+/// Effektiver Nenner einer Punkte-Leistung: IMMER die Summe der Maximalpunkte aller
+/// Aufgaben (`tasks_max_sum` = SUM(exam_tasks.max_points)). Das Feld `exams.max_points`
+/// wird als Nenner nicht mehr verwendet (es bleibt als DB-/DTO-Feld erhalten, aber ohne
+/// Lesestelle als Rechenwert) — es gibt keinen Anwendungsfall, in dem die Gesamtpunktzahl
+/// von der Aufgabensumme abweicht. Liefert `Some(sum)` nur bei endlicher Summe > 0
+/// (mindestens eine Aufgabe mit positivem Maximum), sonst `None`.
+pub fn effective_max_points(tasks_max_sum: f64) -> Option<f64> {
+    if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 {
+        Some(tasks_max_sum)
+    } else {
+        None
+    }
+}
+
 /// Prozentwert aus Punktsumme und Nenner. Liefert `None`, wenn die Summe oder der
 /// Nenner nicht endlich ist oder der Nenner <= 0 ist. Werte über 100 % sind erlaubt
 /// (Bonuspunkte: Summe > Nenner) und werden NICHT nach oben gekappt; negative Summen
@@ -577,6 +591,18 @@ mod tests {
         assert_eq!(RoundingMode::parse("ceil"), Some(RoundingMode::Ceil));
         assert_eq!(RoundingMode::parse("none"), Some(RoundingMode::None));
         assert_eq!(RoundingMode::parse("floor"), None);
+    }
+
+    #[test]
+    fn effective_max_points_is_always_the_task_sum() {
+        // Effektiver Nenner ist immer die Aufgaben-Summe, unabhängig von exams.max_points.
+        assert_eq!(effective_max_points(40.0), Some(40.0));
+        assert_eq!(effective_max_points(10.0), Some(10.0));
+        // Keine Aufgaben bzw. ungültige Summe -> None.
+        assert_eq!(effective_max_points(0.0), None);
+        assert_eq!(effective_max_points(-5.0), None);
+        assert_eq!(effective_max_points(f64::NAN), None);
+        assert_eq!(effective_max_points(f64::INFINITY), None);
     }
 
     #[test]

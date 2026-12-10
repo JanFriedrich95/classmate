@@ -102,8 +102,9 @@
     { value: "relative", label: "% von max" },
   ];
 
-  // Notenschlüssel: nur noch max_points (Nenner für den Prozentwert) wird pro Arbeit gesetzt;
-  // die Umrechnung in den Notenwert läuft über das Schema der Klasse (overview.scheme).
+  // Notenschlüssel: pro-Leistungs-Schwellen in Prozent; der Nenner für den Prozentwert ist
+  // immer die Summe der Aufgaben-Maxima — exams.max_points wird nicht mehr gepflegt.
+  // Die Umrechnung in den Notenwert läuft über das Schema der Klasse (overview.scheme).
 
   // Aktive Klassen für die Auswahlfelder (Dropdowns zeigen nie archivierte Klassen) …
   let classes = $state<Class[]>([]);
@@ -351,13 +352,10 @@
   const rows = $derived(sortStudents(overview?.rows ?? [], nameMode));
   // Summe der Aufgaben-Maxima als Vergleichswert zum Notenschlüssel.
   const tasksMaxSum = $derived(tasks.reduce((acc, t) => acc + t.max_points, 0));
-  // Nenner für die Summen-Warnung (Bonuspunkte): max_points, hilfsweise Summe der
-  // Aufgaben-Maxima — gleiche Regel wie bei der Notenberechnung (schemeValueForSumLocal).
-  const pointsDenominator = $derived.by(() => {
-    const mp = overview?.max_points ?? null;
-    if (mp !== null && Number.isFinite(mp) && mp > 0) return mp;
-    return tasksMaxSum > 0 ? tasksMaxSum : null;
-  });
+  // Nenner für die Summen-Warnung (Bonuspunkte): immer die Summe der Aufgaben-Maxima —
+  // gleiche Regel wie bei der Notenberechnung (effektiver Nenner, siehe effective_max_points
+  // im Backend; overview.max_points wird nicht mehr gelesen).
+  const pointsDenominator = $derived(tasksMaxSum > 0 ? tasksMaxSum : null);
   // Ist die Leistung eine direkte Leistung (Note direkt im Raster, Migration 0008)?
   const isDirect = $derived(assessment?.input_mode === "direct");
   // Ist die Leistung eine Durchschnittsleistung (mündliche Einzelnoten, Migration 0017)?
@@ -396,9 +394,9 @@
   );
   // Rein lesende Kennzahl „Note bei 50 % der Punkte“: serverseitig von exam_point_overview
   // geliefert (grade_at_half_points) und dort über dieselbe Umrechnung wie die echte
-  // Schüler-Note gerechnet (effektive Schwellen + Rundungsregel des Schemas) — keine
-  // Frontend-Duplikat-Formel. null, wenn die Leistung kein max_points hat (z. B.
-  // Direkt-Noten ohne Punktesystem) oder nicht im Punkte-Modus ist -> keine Anzeige.
+  // Schüler-Note gerechnet (Hälfte der Aufgaben-Summe, effektive Schwellen +
+  // Rundungsregel des Schemas) — keine Frontend-Duplikat-Formel. null bei 'direct'/
+  // 'average' oder ohne Aufgaben (kein Punktesystem) -> keine Anzeige.
   const gradeAt50 = $derived(overview?.grade_at_half_points ?? null);
   /** Klasse des Edit-Dialogs und daraus abgeleitetes Fach (Migration 0010: Fach folgt aus der Klasse). */
   const editClass = $derived(classes.find((c) => c.id === editClassId) ?? null);
@@ -623,17 +621,12 @@
    * Notenwert aus der Punktsumme — gespiegelt zu scheme_value_for_sum_thresholds in
    * src-tauri/src/commands/mod.rs: Prozentanteil (Summe / Nenner) -> Wert über die
    * EFFEKTIVE Schwellentabelle (overview.scheme + pro-Leistungs-Overrides bei 'grade').
+   * Nenner ist immer die Summe der Aufgaben-Maxima (tasksMaxSum).
    */
   function schemeValueForSumLocal(sum: number): number | null {
     const o = overview;
     if (!o) return null;
-    return schemeValueForSumThresholds(
-      o.scheme,
-      effectiveSchemeThresholds,
-      sum,
-      o.max_points,
-      tasksMaxSum,
-    );
+    return schemeValueForSumThresholds(o.scheme, effectiveSchemeThresholds, sum, tasksMaxSum);
   }
 
   /** Parst eine Punkte-Eingabe: leer -> null (Eintrag entfernen), sonst Zahl; ungültig -> error. */
@@ -651,7 +644,7 @@
     return p !== null && task !== undefined && p > task.max_points;
   }
 
-  /** true, wenn die Punktsumme den Nenner (max_points) überschreitet (Bonuspunkte -> Warnung). */
+  /** true, wenn die Punktsumme die Summe der Aufgaben-Maxima überschreitet (Bonuspunkte -> Warnung). */
   function sumOverMax(row: ExamPointOverviewRow): boolean {
     return row.sum !== null && pointsDenominator !== null && row.sum > pointsDenominator;
   }
@@ -1144,15 +1137,10 @@
   const parsedBulkTasks = $derived(parseExamTaskList(bulkTaskText));
   const validBulkTasks = $derived(parsedBulkTasks.filter((t) => t.valid));
   const invalidBulkCount = $derived(parsedBulkTasks.length - validBulkTasks.length);
-  // Summe der Maximalpunkte der gültigen Zeilen (prominent angezeigt).
+  // Summe der Maximalpunkte der gültigen Zeilen (prominent angezeigt). Früher gab es hier
+  // einen Hinweis, wenn die Summe nicht auf exams.max_points lag — entfernt, da max_points
+  // nicht mehr gepflegt wird: Die Summe der Aufgaben-Maxima IST die Gesamtpunktzahl.
   const validBulkSum = $derived(validBulkTasks.reduce((acc, t) => acc + t.maxPoints, 0));
-  // Dezenter Hinweis, wenn die Summe inkl. bestehender Aufgaben nicht auf max_points liegt.
-  const bulkSumMismatch = $derived.by(() => {
-    const mp = assessment?.max_points ?? null;
-    if (mp === null || !Number.isFinite(mp) || mp <= 0) return null;
-    const total = tasksMaxSum + validBulkSum;
-    return Math.abs(total - mp) < 1e-9 ? null : { total, maxPoints: mp };
-  });
 
   function openBulkTaskDialog() {
     bulkTaskText = "";
@@ -2292,11 +2280,6 @@
               {invalidBulkCount === 1 ? "ungültige Zeile wird" : "ungültige Zeilen werden"} übersprungen
             {/if}. Summe der Maximalpunkte: <strong class="font-medium text-foreground">{formatNumDe(validBulkSum)}</strong>
           </p>
-          {#if bulkSumMismatch}
-            <p class="text-xs text-muted-foreground">
-              Summe Aufgaben: {formatNumDe(bulkSumMismatch.total)}, max_points der Leistung: {formatNumDe(bulkSumMismatch.maxPoints)}
-            </p>
-          {/if}
           <div class="max-h-48 overflow-y-auto rounded-md border">
             <Table>
               <TableHeader>

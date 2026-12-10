@@ -255,7 +255,7 @@
       <div class="flex min-w-28 flex-col gap-1">
         <p
           class="text-2xl font-semibold tabular-nums leading-none"
-          title="Note, die 50 % der erreichbaren Punkte (max_points) über das Notenschema der Klasse ergeben"
+          title="Note, die 50 % der erreichbaren Punkte (Summe der Aufgaben-Maxima) über das Notenschema der Klasse ergeben"
         >
           {formatSchemeValue(schemeKind, gradeAt50)}
         </p>

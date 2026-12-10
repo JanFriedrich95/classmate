@@ -33,12 +33,13 @@
   /**
    * „offen“-Badge: nur für Punkte-Leistungen (input_mode != "direct") innerhalb der
    * nächsten 14 Tage, die NICHT vorbereitet sind — eine Punkte-Arbeit ist erst
-   * „vorbereitet“, wenn sie max_points hat UND mindestens eine Aufgabe angelegt ist.
+   * „vorbereitet“, wenn mindestens eine Aufgabe angelegt ist (exams.max_points wird
+   * nicht mehr gepflegt; die Gesamtpunktzahl ist die Summe der Aufgaben-Maxima).
    */
   function isOpen(exam: DashboardUpcomingExam): boolean {
     if (exam.input_mode === "direct") return false;
     if (dayDiff(exam.date, today) > OPEN_BADGE_DAYS) return false;
-    return exam.max_points === null || !exam.has_tasks;
+    return !exam.has_tasks;
   }
 </script>
 

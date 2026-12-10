@@ -99,7 +99,7 @@ export interface Exam {
   kind: string;
   title: string | null;
   weighting: number;
-  /** Gesamtpunktzahl der Arbeit (Nenner für den Prozentwert im Punktesystem), sonst null. */
+  /** Gesamtpunktzahl der Arbeit — nur noch DTO/DB-Feld, wird nicht mehr als Nenner gelesen (effektiver Nenner ist immer die Summe der Aufgaben-Maxima). */
   max_points: number | null;
   /** Erfassungsmodus (Migration 0008): 'points' = berechnet aus Punkten, 'direct' = Note direkt im Raster. */
   input_mode: InputMode;
@@ -165,6 +165,7 @@ export interface ExamPointOverviewRow {
 export interface ExamPointOverview {
   exam_id: number;
   tasks: ExamPointOverviewTask[];
+  /** Nur noch DTO-Feld (exams.max_points): nicht mehr als Nenner gelesen — effektiver Nenner ist die Summe der Aufgaben-Maxima. */
   max_points: number | null;
   /** Erfassungsmodus (Migration 0008): 'points' = Punkte-Raster, 'direct' = Noteneingabe im Klassenraster. */
   input_mode: InputMode;
@@ -173,7 +174,7 @@ export interface ExamPointOverview {
   grade6_upto: number | null;
   /** Notenschema der Klasse dieser Leistung (inkl. Schwellen für Anzeige/Notenspiegel). */
   scheme: GradingScheme;
-  /** „Note bei 50 % der Punkte“: Schema-Wert für die Hälfte von `max_points`, serverseitig über dieselbe Umrechnung wie die Schüler-Noten gerechnet. Nur bei input_mode 'points' mit gesetztem max_points, sonst null. */
+  /** „Note bei 50 % der Punkte“: Schema-Wert für die Hälfte der Summe der Aufgaben-Maxima, serverseitig über dieselbe Umrechnung wie die Schüler-Noten gerechnet. Nur bei input_mode 'points' mit mindestens einer Aufgabe, sonst null. */
   grade_at_half_points: number | null;
   rows: ExamPointOverviewRow[];
 }
@@ -250,7 +251,7 @@ export interface ClassOverviewColumn {
   weight_percent: number | null;
   /** Titel der Leistung (für Inline-Bearbeitung der Gewichtung via updateExam). */
   title: string | null;
-  /** Gesamtpunktzahl der Arbeit (Punktesystem), sonst null. */
+  /** Gesamtpunktzahl der Arbeit — nur noch DTO-Feld (nicht mehr gepflegt); Nenner ist immer die Summe der Aufgaben-Maxima. */
   max_points: number | null;
   /** Pro-Leistungs-Schwelle „1 ab X %“ (nur 'points' + 'grade'-Schema; null = Schema-Default). */
   grade1_from: number | null;
@@ -930,7 +931,7 @@ export interface StudentScoreExam {
   weighting: number;
   /** Erfassungsmodus: 'direct' = Note direkt erfasst (keine Punkte), 'points' = berechnet. */
   input_mode: InputMode;
-  /** Gesamtpunktzahl der Arbeit (Nenner), sonst null. */
+  /** Gesamtpunktzahl der Arbeit — nur noch DTO-Feld; Nenner ist immer die Summe der Aufgaben-Maxima (tasks). */
   max_points: number | null;
   /** Aufgaben der Leistung (Punktesystem); leer bei rein manueller Notenvergabe. */
   tasks: ExamPointOverviewTask[];
@@ -1023,7 +1024,7 @@ export interface ClassScoreExamColumn {
   weighting: number;
   input_mode: InputMode;
   max_points: number | null;
-  /** Nenner für die Punkte-Anzeige: max_points, hilfsweise Summe der Aufgaben-Maxima. */
+  /** Nenner für die Punkte-Anzeige: immer die Summe der Aufgaben-Maxima, nie exams.max_points. */
   points_denominator: number | null;
   /** Prozentuale Wirkung der Gewichtung im Fach der Klasse (Anteil 0..=1), null wenn nicht berechenbar. */
   weight_percent: number | null;
@@ -1180,7 +1181,7 @@ export interface DashboardUpcomingExam {
   title: string | null;
   /** Erfassungsmodus der Leistung (Migration 0008): "points" | "direct" | "average". */
   input_mode: InputMode;
-  /** Gesamtpunktzahl der Leistung (null = nicht gesetzt). */
+  /** Gesamtpunktzahl der Leistung — nur noch DTO-Feld (nicht mehr gepflegt); für die Readiness zählt allein has_tasks. */
   max_points: number | null;
   /** Hat die Leistung mindestens eine Aufgabe (EXISTS auf exam_tasks)? */
   has_tasks: boolean;

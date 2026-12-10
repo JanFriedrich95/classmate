@@ -7,8 +7,8 @@ use tauri::State;
 
 use crate::grading::{
     InputMode, RoundingMode, SchemeKind, average_grade, effective_grade_thresholds,
-    effective_thresholds, is_valid_scheme_value, percent_from_points, value_from_percent,
-    weight_share, weighted_average,
+    effective_max_points, effective_thresholds, is_valid_scheme_value, percent_from_points,
+    value_from_percent, weight_share, weighted_average,
 };
 use crate::state::AppState;
 use crate::terms::{self, Term, term_of_date};
@@ -239,7 +239,8 @@ pub struct Exam {
     pub kind: String,
     pub title: Option<String>,
     pub weighting: f64,
-    /// Gesamtpunktzahl der Arbeit (Nenner für den Prozentwert im Punktesystem), sonst NULL.
+    /// Gesamtpunktzahl der Arbeit — nur noch DTO/DB-Feld ohne Lesestelle als Nenner:
+    /// Der effektive Nenner ist immer die Summe der Aufgaben-Maxima (effective_max_points).
     pub max_points: Option<f64>,
     /// Erfassungsmodus (Migration 0008): 'points' = berechnete Leistung aus Punkten,
     /// 'direct' = einfache Leistung mit direkter Noteneingabe im Raster.
@@ -340,7 +341,8 @@ pub struct ClassOverviewColumn {
     pub weight_percent: Option<f64>,
     /// Titel der Leistung (für Inline-Bearbeitung der Gewichtung via update_exam).
     pub title: Option<String>,
-    /// Gesamtpunktzahl der Arbeit (Punktesystem), sonst None.
+    /// Gesamtpunktzahl der Arbeit — nur noch DTO-Feld (nicht mehr gepflegt); Nenner ist
+    /// immer die Summe der Aufgaben-Maxima (effective_max_points).
     pub max_points: Option<f64>,
     /// Pro-Leistungs-Schwelle „1 ab X %“ (Prozent), nur bei 'points' + 'grade'-Schema.
     pub grade1_from: Option<f64>,
@@ -451,6 +453,8 @@ pub struct ExamPointOverviewRow {
 pub struct ExamPointOverview {
     pub exam_id: i64,
     pub tasks: Vec<ExamPointOverviewTask>,
+    /// Nur noch DTO-Feld (exams.max_points): wird nicht mehr als Nenner gelesen —
+    /// effektiver Nenner ist immer die Summe der Aufgaben-Maxima (effective_max_points).
     pub max_points: Option<f64>,
     /// Erfassungsmodus (Migration 0008): 'points' = Punkte-Raster, 'direct' = Noteneingabe
     /// im Klassenraster (hier dann ohne Bedeutung für Aufgaben/Punkte).
@@ -461,10 +465,11 @@ pub struct ExamPointOverview {
     pub grade6_upto: Option<f64>,
     /// Notenschema der Klasse dieser Leistung (inkl. Schwellen für Anzeige/Notenspiegel).
     pub scheme: GradingScheme,
-    /// „Note bei 50 % der Punkte“: Schema-Wert für die Hälfte von `max_points`, über
-    /// dieselbe Umrechnung wie die Schüler-Noten gerechnet (effektive Schwellen +
-    /// Rundungsregel des Schemas). Nur bei input_mode 'points' mit gesetztem max_points,
-    /// sonst None (Frontend zeigt dann keine Kennzahl bzw. „–“).
+    /// „Note bei 50 % der Punkte“: Schema-Wert für die Hälfte der Summe der
+    /// Aufgaben-Maxima (effektiver Nenner), über dieselbe Umrechnung wie die
+    /// Schüler-Noten gerechnet (effektive Schwellen + Rundungsregel des Schemas).
+    /// Nur bei input_mode 'points' mit mindestens einer Aufgabe, sonst None
+    /// (Frontend zeigt dann keine Kennzahl bzw. „–“).
     pub grade_at_half_points: Option<f64>,
     pub rows: Vec<ExamPointOverviewRow>,
 }
@@ -481,7 +486,8 @@ pub struct DashboardUpcomingExam {
     pub title: Option<String>,
     /// Erfassungsmodus der Leistung (Migration 0008): 'points' | 'direct' | 'average'.
     pub input_mode: InputMode,
-    /// Gesamtpunktzahl der Leistung (NULL = nicht gesetzt).
+    /// Gesamtpunktzahl der Leistung — nur noch DTO-Feld (nicht mehr gepflegt); für die
+    /// Readiness zählt allein `has_tasks`.
     pub max_points: Option<f64>,
     /// Hat die Leistung mindestens eine Aufgabe (EXISTS auf exam_tasks)?
     pub has_tasks: bool,
@@ -1296,21 +1302,17 @@ fn valid_task_points(points: f64, max_points: f64) -> Result<f64, String> {
 /// expliziter Schwellentabelle — für Leistungen mit pro-Leistungs-Overrides
 /// (`exam_effective_thresholds`); ohne Override ist die Tabelle identisch zu
 /// `scheme.thresholds`. Prozentanteil = Punktsumme / Nenner * 100, dann Schwellentabelle
-/// des Schemas. Nenner ist `exams.max_points`, hilfsweise die Summe der Aufgaben-Maxima.
+/// des Schemas. Nenner ist IMMER die Summe der Aufgaben-Maxima (`effective_max_points`);
+/// das Feld `exams.max_points` wird als Nenner nicht mehr gelesen.
 /// Liefert `None`, wenn kein Nenner bestimmbar ist (dann bleibt eine ggf. vorhandene
 /// manuelle Note unangetastet).
 fn scheme_value_for_sum_thresholds(
     scheme: &LoadedScheme,
     thresholds: &[(f64, f64)],
     sum_points: f64,
-    max_points: Option<f64>,
     tasks_max_sum: f64,
 ) -> Option<f64> {
-    let denominator = match max_points {
-        Some(mp) if mp.is_finite() && mp > 0.0 => mp,
-        _ if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 => tasks_max_sum,
-        _ => return None,
-    };
+    let denominator = effective_max_points(tasks_max_sum)?;
     let percent = percent_from_points(sum_points, denominator)?;
     value_from_percent(
         scheme.kind,
@@ -1330,7 +1332,7 @@ fn scheme_value_for_sum_thresholds(
 /// effektive (reskalierte) Schwellentabelle (`exam_effective_thresholds`).
 /// Fehlen für eine Aufgabe die Punkte, ergibt das keine Note (NULL) und ein ggf.
 /// vorhandener Datensatz wird entfernt. Ohne Aufgaben bzw. ohne bestimmbaren Nenner
-/// (max_points/Summe der Aufgaben-Maxima) bleiben vorhandene Noten unangetastet.
+/// (Summe der Aufgaben-Maxima) bleiben vorhandene Noten unangetastet.
 /// Bei input_mode 'direct' (einfache Leistung, Migration 0008) ist der Recompute ein
 /// No-Op: Die Note wird direkt erfasst (set_grade) und darf nicht aus Punkten überschrieben
 /// oder entfernt werden — ggf. noch vorhandene task_points (nach einem Modus-Wechsel)
@@ -1339,9 +1341,10 @@ fn scheme_value_for_sum_thresholds(
 fn recompute_exam_grade(conn: &Connection, exam_id: i64, student_id: i64) -> Result<(), String> {
     // Klasse der Leistung; das Fach ergibt sich über classes.subject_id (Migration 0010,
     // die Legacy-Spalten exams.subject_id/grades.subject_id entfallen in Migration 0011).
-    let (class_id, date, max_points, input_mode_raw, grade1_from, grade6_upto) = conn
+    // exams.max_points wird nicht mehr gelesen: Nenner ist immer die Aufgaben-Summe.
+    let (class_id, date, input_mode_raw, grade1_from, grade6_upto) = conn
         .query_row(
-            "SELECT e.class_id, e.date, e.max_points, e.input_mode, e.grade1_from, e.grade6_upto
+            "SELECT e.class_id, e.date, e.input_mode, e.grade1_from, e.grade6_upto
              FROM exams e
              WHERE e.id = ?1",
             params![exam_id],
@@ -1349,10 +1352,9 @@ fn recompute_exam_grade(conn: &Connection, exam_id: i64, student_id: i64) -> Res
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<f64>>(2)?,
-                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<f64>>(3)?,
                     row.get::<_, Option<f64>>(4)?,
-                    row.get::<_, Option<f64>>(5)?,
                 ))
             },
         )
@@ -1410,7 +1412,7 @@ fn recompute_exam_grade(conn: &Connection, exam_id: i64, student_id: i64) -> Res
                 |row| row.get(0),
             )
             .map_err(to_err)?;
-        scheme_value_for_sum_thresholds(&scheme, &thresholds, sum, max_points, tasks_max_sum)
+        scheme_value_for_sum_thresholds(&scheme, &thresholds, sum, tasks_max_sum)
     } else {
         None
     };
@@ -3054,8 +3056,10 @@ fn list_exams_impl(
 /// (`classes.subject_id`, eine Klasse = ein Fach) — es gibt kein subject_id-Argument
 /// mehr und keine Fach-Spalte mehr an der Leistung (Migration 0011 entfernt
 /// `exams.subject_id`); das Fach der Klasse landet nur im Rückgabe-DTO.
-/// `max_points` ist der Nenner für den Prozentwert im Punktesystem;
-/// die Umrechnung in den Notenwert läuft über das Notenschema der Klasse (nicht mehr pro Arbeit).
+/// `max_points` wird nur noch als DTO/DB-Feld gespeichert, aber nicht mehr als Nenner
+/// gelesen — der effektive Nenner ist immer die Summe der Aufgaben-Maxima
+/// (effective_max_points); die Umrechnung in den Notenwert läuft über das Notenschema
+/// der Klasse (nicht mehr pro Arbeit).
 /// `input_mode` (Migration 0008): 'points' (Default, berechnet aus Punkten) oder 'direct'
 /// (einfache Leistung — Note wird direkt im Raster erfasst; max_points und die Schwellen
 /// werden dann ignoriert und als NULL gespeichert). `grade1_from`/`grade6_upto` sind die
@@ -3217,8 +3221,8 @@ pub fn update_exam(
         params![class_id, date, id],
     )
     .map_err(db_err(DbContext::Grade))?;
-    // Geänderte Klasse (anderes Schema/Fach), max_points (Nenner), Schwellen-Overrides oder
-    // Modus: berechnete Noten neu bestimmen (bei input_mode 'direct' No-Op je Schüler).
+    // Geänderte Klasse (anderes Schema/Fach), Schwellen-Overrides oder Modus: berechnete
+    // Noten neu bestimmen (Nenner = Aufgaben-Summe; bei input_mode 'direct' No-Op je Schüler).
     recompute_all_exam_grades(&tx, id)?;
     tx.commit().map_err(to_err)?;
     Ok(Exam {
@@ -4576,8 +4580,8 @@ fn update_exam_task_tx(
         params![title, max_points, id],
     )
     .map_err(db_err(DbContext::ExamTask))?;
-    // Geänderte Maximalpunktzahl ändert den Fallback-Nenner tasks_max_sum (bei
-    // exams.max_points = NULL) -> berechnete Noten in derselben Transaktion neu berechnen.
+    // Geänderte Maximalpunktzahl ändert den effektiven Nenner tasks_max_sum (immer die
+    // Aufgaben-Summe) -> berechnete Noten in derselben Transaktion neu berechnen.
     recompute_all_exam_grades(&tx, exam_id)?;
     tx.commit().map_err(to_err)?;
     Ok(ExamTask {
@@ -4785,22 +4789,18 @@ pub(crate) fn exam_point_overview_impl(conn: &Connection, exam_id: i64) -> Resul
         )
         .map_err(to_err)?;
     // „Note bei 50 % der Punkte“ (rein lesende Kennzahl): Nur im Punkte-Modus mit
-    // gesetztem max_points. Die Hälfte von max_points wird über dieselbe Umrechnung
-    // wie die echte Schüler-Note geschickt (scheme_value_for_sum_thresholds ->
+    // mindestens einer Aufgabe (Nenner = Summe der Aufgaben-Maxima, siehe
+    // effective_max_points — exams.max_points wird nicht mehr als Nenner gelesen).
+    // Die Hälfte der Aufgaben-Summe wird über dieselbe Umrechnung wie die echte
+    // Schüler-Note geschickt (scheme_value_for_sum_thresholds ->
     // percent_from_points + value_from_percent mit effektiven Schwellen und der
-    // Rundungsregel des Schemas), damit das Ergebnis exakt der Notenformel entspricht.
-    // Sonst None — z. B. Direkt-Noten ohne Punktesystem (Frontend: keine Anzeige/„–“).
+    // Rundungsregel des Schemas), damit Kachel und Schüler-Noten nie auseinanderlaufen.
+    // Sonst None — z. B. Direkt-/Durchschnittsnoten ohne Punktesystem oder ohne
+    // Aufgaben (Frontend: keine Anzeige/„–“).
     let grade_at_half_points = if input_mode == InputMode::Points {
-        match max_points {
-            Some(mp) if mp.is_finite() && mp > 0.0 => scheme_value_for_sum_thresholds(
-                &scheme,
-                &thresholds,
-                mp / 2.0,
-                max_points,
-                tasks_max_sum,
-            ),
-            _ => None,
-        }
+        effective_max_points(tasks_max_sum).and_then(|denominator| {
+            scheme_value_for_sum_thresholds(&scheme, &thresholds, denominator / 2.0, tasks_max_sum)
+        })
     } else {
         None
     };
@@ -4917,8 +4917,9 @@ pub(crate) fn exam_point_overview_impl(conn: &Connection, exam_id: i64) -> Resul
                 None
             };
             // Note über das Schema der Klasse (mit effektiven Schwellen): Prozentanteil -> Schema-Wert.
+            // Nenner ist immer die Summe der Aufgaben-Maxima (effective_max_points).
             let grade = sum.and_then(|s| {
-                scheme_value_for_sum_thresholds(&scheme, &thresholds, s, max_points, tasks_max_sum)
+                scheme_value_for_sum_thresholds(&scheme, &thresholds, s, tasks_max_sum)
             });
             // Sperrzustand datenbasiert: gesperrt (exam_row_locks) > vollständig > unvollständig.
             let row_state = if locked_ids.contains(&student_id) {
@@ -5029,7 +5030,8 @@ pub struct StudentScoreExam {
     pub weighting: f64,
     /// Erfassungsmodus: 'direct' = Note direkt erfasst (keine Punkte), 'points' = berechnet.
     pub input_mode: InputMode,
-    /// Gesamtpunktzahl der Arbeit (Nenner für den Prozentwert), sonst NULL.
+    /// Gesamtpunktzahl der Arbeit — nur noch DTO-Feld; Nenner für den Prozentwert ist
+    /// immer die Summe der Aufgaben-Maxima (tasks), siehe effective_max_points.
     pub max_points: Option<f64>,
     /// Aufgaben der Leistung (Punktesystem); leer bei rein manueller Notenvergabe.
     pub tasks: Vec<ExamPointOverviewTask>,
@@ -5344,14 +5346,10 @@ pub(crate) fn student_score_overview_impl_term(
         } else {
             None
         };
-        // Prozentwert: Nenner ist max_points, hilfsweise die Summe der Aufgaben-Maxima
-        // (gleiche Regel wie scheme_value_for_sum).
+        // Prozentwert: Nenner ist immer die Summe der Aufgaben-Maxima
+        // (effective_max_points — exams.max_points wird nicht mehr gelesen).
         let tasks_max_sum: f64 = tasks.iter().map(|t| t.max_points).sum();
-        let denominator = match max_points {
-            Some(mp) if mp.is_finite() && mp > 0.0 => Some(mp),
-            _ if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 => Some(tasks_max_sum),
-            _ => None,
-        };
+        let denominator = effective_max_points(tasks_max_sum);
         let percent =
             sum_points.and_then(|sum| denominator.and_then(|d| percent_from_points(sum, d)));
         let (value, note) = exam_grades
@@ -5436,7 +5434,8 @@ pub struct ClassScoreExamColumn {
     /// Erfassungsmodus: 'direct' = Note direkt erfasst, 'points' = aus Punkten berechnet.
     pub input_mode: InputMode,
     pub max_points: Option<f64>,
-    /// Nenner für die Punkte-Anzeige: `max_points`, hilfsweise die Summe der Aufgaben-Maxima.
+    /// Nenner für die Punkte-Anzeige: immer die Summe der Aufgaben-Maxima
+    /// (effective_max_points), nie `exams.max_points`.
     pub points_denominator: Option<f64>,
     /// Prozentuale Wirkung der Gewichtung in der Klasse (Anteil 0..=1), NULL wenn
     /// nicht berechenbar — gleiche Berechnung wie die Spalten der Klassen-Übersicht.
@@ -5724,17 +5723,13 @@ pub(crate) fn class_score_overview_impl_term(
     drop(stmt);
 
     // Punktsumme/Prozent je (Leistung, Schüler) — gleiche Regel wie student_score_overview:
-    // Summe nur, wenn für ALLE Aufgaben Punkte vorliegen; Nenner = max_points, hilfsweise
-    // Summe der Aufgaben-Maxima.
+    // Summe nur, wenn für ALLE Aufgaben Punkte vorliegen; Nenner ist immer die Summe
+    // der Aufgaben-Maxima (effective_max_points — exams.max_points wird nicht mehr gelesen).
     let mut points_summary: HashMap<(i64, i64), (Option<f64>, Option<f64>)> = HashMap::new();
     for exam in &exams {
         let tasks = tasks_by_exam.get(&exam.id).cloned().unwrap_or_default();
         let tasks_max_sum: f64 = tasks.iter().map(|t| t.max_points).sum();
-        let denominator = match exam.max_points {
-            Some(mp) if mp.is_finite() && mp > 0.0 => Some(mp),
-            _ if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 => Some(tasks_max_sum),
-            _ => None,
-        };
+        let denominator = effective_max_points(tasks_max_sum);
         for (student_id, _, _, _) in &student_rows {
             let points: Vec<Option<f64>> = tasks
                 .iter()
@@ -5808,11 +5803,8 @@ pub(crate) fn class_score_overview_impl_term(
     for exam in &exams {
         let tasks = tasks_by_exam.get(&exam.id).cloned().unwrap_or_default();
         let tasks_max_sum: f64 = tasks.iter().map(|t| t.max_points).sum();
-        let denominator = match exam.max_points {
-            Some(mp) if mp.is_finite() && mp > 0.0 => Some(mp),
-            _ if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 => Some(tasks_max_sum),
-            _ => None,
-        };
+        // Nenner für die Punkte-Anzeige: immer die Summe der Aufgaben-Maxima.
+        let denominator = effective_max_points(tasks_max_sum);
         columns.push(ClassScoreExamColumn {
             exam_id: exam.id,
             date: exam.date.clone(),
@@ -7412,52 +7404,52 @@ mod tests {
     #[test]
     fn scheme_value_for_sum_uses_percent_table_grade_kind() {
         let s = noten_scheme();
-        // 40-Punkte-Arbeit (max_points = 40): Prozent -> Note wie bisher linear/0,25.
+        // 40-Punkte-Arbeit (Aufgaben-Summe 40 = effektiver Nenner): Prozent -> Note wie bisher linear/0,25.
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 40.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 40.0, 40.0),
             Some(1.0)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 0.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 0.0, 40.0),
             Some(6.0)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 20.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 20.0, 40.0),
             Some(3.5)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 36.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 36.0, 40.0),
             Some(1.5)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 39.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 39.0, 40.0),
             Some(1.25)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 30.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 30.0, 40.0),
             Some(2.25)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 15.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 15.0, 40.0),
             Some(4.25)
         );
         // Clamping über 100 % hinaus.
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 50.0, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 50.0, 40.0),
             Some(1.0)
         );
-        // Ohne max_points fällt der Nenner auf die Summe der Aufgaben-Maxima zurück.
+        // Nenner ist immer die Summe der Aufgaben-Maxima (20/25 = 80 % -> 2,0).
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 20.0, None, 25.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 20.0, 25.0),
             Some(2.0)
-        ); // 80 % -> 2,0
-        // Weder max_points noch Aufgaben-Maxima -> keine Umrechnung.
+        );
+        // Keine Aufgaben (Summe 0) -> keine Umrechnung.
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, 20.0, None, 0.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, 20.0, 0.0),
             None
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&s, &s.thresholds, f64::NAN, Some(40.0), 40.0),
+            scheme_value_for_sum_thresholds(&s, &s.thresholds, f64::NAN, 40.0),
             None
         );
     }
@@ -7468,33 +7460,33 @@ mod tests {
         let mut kmk = kmk_bw_scheme();
         kmk.rounding_mode = RoundingMode::None;
         assert_eq!(
-            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 26.6, Some(100.0), 100.0),
+            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 26.6, 100.0),
             Some(1.0)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 27.0, Some(100.0), 100.0),
+            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 27.0, 100.0),
             Some(2.0)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 95.0, Some(100.0), 100.0),
+            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 95.0, 100.0),
             Some(15.0)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 94.9, Some(100.0), 100.0),
+            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 94.9, 100.0),
             Some(14.0)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 0.0, Some(100.0), 100.0),
+            scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 0.0, 100.0),
             Some(0.0)
         );
         // BW-Schema (ceil): 26,6 % -> aufgerundet 27 % -> 2 Punkte.
         let bw = kmk_bw_scheme();
         assert_eq!(
-            scheme_value_for_sum_thresholds(&bw, &bw.thresholds, 26.6, Some(100.0), 100.0),
+            scheme_value_for_sum_thresholds(&bw, &bw.thresholds, 26.6, 100.0),
             Some(2.0)
         );
         assert_eq!(
-            scheme_value_for_sum_thresholds(&bw, &bw.thresholds, 26.0, Some(100.0), 100.0),
+            scheme_value_for_sum_thresholds(&bw, &bw.thresholds, 26.0, 100.0),
             Some(1.0)
         );
     }
@@ -11071,23 +11063,56 @@ mod tests {
     }
 
     /// „Note bei 50 % der Punkte“ (grade_at_half_points): über dieselbe Umrechnung wie die
-    /// Schüler-Note gerechnet (effektive Schwellen + Rundung des Schemas); nur im
-    /// Punkte-Modus mit gesetztem max_points, sonst None (Frontend: keine Anzeige/„–“).
+    /// Schüler-Note gerechnet (effektive Schwellen + Rundung des Schemas); im Punkte-Modus
+    /// mit mindestens einer Aufgabe immer über die Hälfte der Aufgaben-Summe (effektiver
+    /// Nenner = tasks_max_sum, exams.max_points wird nicht mehr gelesen), sonst None
+    /// (Frontend: keine Anzeige/„–“).
     #[test]
     fn exam_point_overview_grade_at_half_points() {
         let conn = seeded_points_conn();
-        // 40 Punkte max -> Hälfte = 20 Punkte = 50 % -> Note 3,5 (Seed-Schema „Noten (1-6)“).
+        // 40 Punkte Aufgaben-Summe -> Hälfte = 20 Punkte = 50 % -> Note 3,5 (Seed-Schema „Noten (1-6)“).
         let o = exam_point_overview_impl(&conn, 1).unwrap();
         assert_eq!(o.grade_at_half_points, Some(3.5));
 
-        // Ohne max_points -> None.
+        // (a) exams.max_points NULL, zwei Aufgaben à 5 P -> Some(Hälfte von 10 P = 50 % -> 3,5).
         conn.execute("UPDATE exams SET max_points = NULL WHERE id = 1", [])
+            .unwrap();
+        conn.execute("UPDATE exam_tasks SET max_points = 5.0 WHERE id IN (1, 2)", [])
+            .unwrap();
+        let o = exam_point_overview_impl(&conn, 1).unwrap();
+        assert_eq!(o.grade_at_half_points, Some(3.5));
+
+        // (b) exams.max_points abweichend gesetzt (40), Aufgaben summieren 10 -> Kachel UND
+        // Schüler-Noten nutzen beide den effektiven Nenner 10 (kein Splitting mehr):
+        // Kachel = Note bei 5/10 = 50 % -> 3,5; Alan mit 10/10 = 100 % -> 1,0 (statt 10/40 = 25 % -> 4,75).
+        conn.execute("UPDATE exams SET max_points = 40.0 WHERE id = 1", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE task_points SET points = 5.0 WHERE task_id IN (1, 2) AND student_id = 2",
+            [],
+        )
+        .unwrap();
+        let o = exam_point_overview_impl(&conn, 1).unwrap();
+        assert_eq!(o.grade_at_half_points, Some(3.5));
+        let alan = o.rows.iter().find(|r| r.student_id == 2).unwrap();
+        assert_eq!(alan.sum, Some(10.0));
+        assert_eq!(alan.grade, Some(1.0));
+        // Dasselbe gilt für den gespeicherten Noten-Recompute (gleicher Helper, gleicher Nenner).
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 2), Some(1.0));
+
+        // (c) Keine Aufgaben -> None (keine Anzeige).
+        let conn = seeded_direct_conn();
+        conn.execute("UPDATE exams SET input_mode = 'points' WHERE id = 1", [])
             .unwrap();
         let o = exam_point_overview_impl(&conn, 1).unwrap();
         assert_eq!(o.grade_at_half_points, None);
 
-        // Direkt-Note ohne Punktesystem -> None.
+        // (d) 'direct' und 'average' -> None (kein Punktesystem -> Kennzahl sinnlos).
         let conn = seeded_direct_conn();
+        let o = exam_point_overview_impl(&conn, 1).unwrap();
+        assert_eq!(o.grade_at_half_points, None);
+        let conn = seeded_average_conn();
         let o = exam_point_overview_impl(&conn, 1).unwrap();
         assert_eq!(o.grade_at_half_points, None);
     }

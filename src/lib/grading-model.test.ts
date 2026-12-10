@@ -92,27 +92,27 @@ const gradeScheme: SchemePick = {
   max_value: 6,
 };
 
-// 27/25 Punkte -> 108 % -> 15 Notenpunkte (Bestnote).
+// 27/25 Punkte -> 108 % -> 15 Notenpunkte (Bestnote); Nenner ist die Aufgaben-Summe.
 eqNum(
-  "Summe 27 bei max 25 (points-Schema) -> 15",
-  schemeValueForSumThresholds(pointsScheme, KMK, 27, 25, 25),
+  "Summe 27 bei Aufgaben-Summe 25 (points-Schema) -> 15",
+  schemeValueForSumThresholds(pointsScheme, KMK, 27, 25),
   15,
 );
 // 42/40 -> 105 % -> Note 1 (Bestnote).
 eqNum(
-  "Summe 42 bei max 40 (grade-Schema) -> 1",
-  schemeValueForSumThresholds(gradeScheme, NOTEN, 42, 40, 40),
+  "Summe 42 bei Aufgaben-Summe 40 (grade-Schema) -> 1",
+  schemeValueForSumThresholds(gradeScheme, NOTEN, 42, 40),
   1,
 );
 // Normale Summe unverändert: 15/40 -> 37,5 % -> Note 4,25 (grade) bzw. 0 Punkte bei KMK < 45 %.
 eqNum(
-  "Summe 15 bei max 40 (grade-Schema) -> 4,25",
-  schemeValueForSumThresholds(gradeScheme, NOTEN, 15, 40, 40),
+  "Summe 15 bei Aufgaben-Summe 40 (grade-Schema) -> 4,25",
+  schemeValueForSumThresholds(gradeScheme, NOTEN, 15, 40),
   4.25,
 );
 eqNum(
-  "Summe 15 bei max 40 (points-Schema) -> 0",
-  schemeValueForSumThresholds(pointsScheme, KMK, 15, 40, 40),
+  "Summe 15 bei Aufgaben-Summe 40 (points-Schema) -> 0",
+  schemeValueForSumThresholds(pointsScheme, KMK, 15, 40),
   0,
 );
 

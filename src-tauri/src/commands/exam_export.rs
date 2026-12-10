@@ -56,7 +56,7 @@ use super::{
     exam_grade_average_impl, exam_point_overview_impl, lock_conn, to_err, valid_date,
     weight_percent_impl,
 };
-use crate::grading::{InputMode, SchemeKind, average_grade, percent_from_points};
+use crate::grading::{InputMode, SchemeKind, average_grade, effective_max_points, percent_from_points};
 use crate::state::AppState;
 
 // ---------- Command ----------
@@ -145,7 +145,6 @@ pub(crate) struct ExamExportData {
     pub weighting: f64,
     /// Prozentwirkung der Gewichtung im Klassenkontext (wie Kopf der Detailansicht).
     pub weight_percent: Option<f64>,
-    pub max_points: Option<f64>,
     pub input_mode: InputMode,
     pub class_name: String,
     pub class_archived: bool,
@@ -240,12 +239,9 @@ fn exam_export_data_impl(
         .map(|t| t.max_points)
         .sum::<f64>();
     // Nenner für den Prozentwert — gleiche Regel wie scheme_value_for_sum_thresholds:
-    // exams.max_points, hilfsweise die Summe der Aufgaben-Maxima.
-    let denominator = match ov.max_points {
-        Some(mp) if mp.is_finite() && mp > 0.0 => Some(mp),
-        _ if tasks_max_sum.is_finite() && tasks_max_sum > 0.0 => Some(tasks_max_sum),
-        _ => None,
-    };
+    // immer die Summe der Aufgaben-Maxima (effective_max_points); exams.max_points
+    // wird nicht mehr als Nenner gelesen.
+    let denominator = effective_max_points(tasks_max_sum);
     // Bei 'direct' stehen die Noten in grades (dasselbe Muster wie list_exam_overview);
     // bei 'average' kollabieren die Einzelnoten je Schüler live zum gerundeten
     // Durchschnitt; bei 'points' liefert die Übersicht die berechnete Note direkt.
@@ -360,7 +356,6 @@ fn exam_export_data_impl(
         title,
         weighting,
         weight_percent,
-        max_points: ov.max_points,
         input_mode: ov.input_mode,
         class_name,
         class_archived,
@@ -494,12 +489,10 @@ fn build_kennzahlen(data: &ExamExportData, s: &mut String) {
         .grade_average
         .map(fmt_avg_de)
         .unwrap_or_else(|| "–".to_string());
-    let reachable = match data.max_points {
-        Some(mp) if mp.is_finite() && mp > 0.0 => format!("{} P", fmt_num_de(mp, 4)),
-        _ if data.tasks_max_sum.is_finite() && data.tasks_max_sum > 0.0 => {
-            format!("{} P", fmt_num_de(data.tasks_max_sum, 4))
-        }
-        _ => "–".to_string(),
+    // Erreichbare Punkte = immer die Summe der Aufgaben-Maxima (effective_max_points).
+    let reachable = match effective_max_points(data.tasks_max_sum) {
+        Some(sum) => format!("{} P", fmt_num_de(sum, 4)),
+        None => "–".to_string(),
     };
     s.push_str("#table(\n  columns: (1fr, 1fr, 1fr),\n");
     for (value, label) in [
@@ -548,9 +541,10 @@ fn build_grade_overview(data: &ExamExportData, color_grades: bool, s: &mut Strin
             .filter(|r| r.grade.is_some_and(|g| (g - v).abs() < 1e-9))
             .count() as i64
     };
-    let reachable = match data.max_points {
-        Some(mp) if mp.is_finite() && mp > 0.0 => fmt_num_de(mp, 4),
-        _ => fmt_num_de(data.tasks_max_sum, 4),
+    // Erreichbare Punkte = immer die Summe der Aufgaben-Maxima (effective_max_points).
+    let reachable = match effective_max_points(data.tasks_max_sum) {
+        Some(sum) => fmt_num_de(sum, 4),
+        None => "–".to_string(),
     };
     s.push_str("== Notenschlüssel\n");
     s.push_str(&format!(

@@ -65,15 +65,16 @@ export function valueFromPercent(
 
 /**
  * Notenwert aus der Punktsumme über das Schema: Prozentanteil = Summe / Nenner * 100.
- * Nenner ist `maxPoints`, hilfsweise `tasksMaxSum`; null, wenn keiner bestimmbar ist.
+ * Nenner ist IMMER die Summe der Aufgaben-Maxima (`tasksMaxSum`, gespiegelt zu
+ * `effective_max_points` im Backend — `exams.max_points` wird nicht mehr gelesen);
+ * null, wenn die Summe nicht endlich und > 0 ist.
  */
 export function schemeValueForSum(
   scheme: Pick<GradingScheme, "kind" | "rounding_mode" | "min_value" | "max_value" | "thresholds">,
   sumPoints: number,
-  maxPoints: number | null,
   tasksMaxSum: number,
 ): number | null {
-  return schemeValueForSumThresholds(scheme, scheme.thresholds, sumPoints, maxPoints, tasksMaxSum);
+  return schemeValueForSumThresholds(scheme, scheme.thresholds, sumPoints, tasksMaxSum);
 }
 
 /**
@@ -85,15 +86,10 @@ export function schemeValueForSumThresholds(
   scheme: Pick<GradingScheme, "kind" | "rounding_mode" | "min_value" | "max_value">,
   thresholds: { value: number; min_percent: number }[],
   sumPoints: number,
-  maxPoints: number | null,
   tasksMaxSum: number,
 ): number | null {
   const denominator =
-    maxPoints !== null && Number.isFinite(maxPoints) && maxPoints > 0
-      ? maxPoints
-      : Number.isFinite(tasksMaxSum) && tasksMaxSum > 0
-        ? tasksMaxSum
-        : null;
+    Number.isFinite(tasksMaxSum) && tasksMaxSum > 0 ? tasksMaxSum : null;
   if (denominator === null) return null;
   const percent = percentFromPoints(sumPoints, denominator);
   if (percent === null) return null;

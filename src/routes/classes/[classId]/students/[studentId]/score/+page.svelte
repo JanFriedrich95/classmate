@@ -119,11 +119,8 @@
     return `${formatNumDe(value, 1)} %`;
   }
 
-  /** Nenner für den Prozentwert einer Leistung: max_points, hilfsweise Summe der Aufgaben-Maxima. */
+  /** Nenner für den Prozentwert einer Leistung: immer die Summe der Aufgaben-Maxima (exams.max_points wird nicht mehr gelesen). */
   function examDenominator(exam: StudentScoreExam): number | null {
-    if (exam.max_points !== null && Number.isFinite(exam.max_points) && exam.max_points > 0) {
-      return exam.max_points;
-    }
     const sum = exam.tasks.reduce((acc, t) => acc + t.max_points, 0);
     return sum > 0 ? sum : null;
   }
