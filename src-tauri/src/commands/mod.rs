@@ -119,6 +119,8 @@ pub struct GradingScheme {
     pub step: f64,
     /// 'none' oder 'ceil' (Prozentwert vor der Schwellenabfrage aufrunden, BW).
     pub rounding_mode: RoundingMode,
+    /// Optionale Bestehensgrenze auf der Skala (Migration 0020); NULL = keine Grenze.
+    pub passing_value: Option<f64>,
     /// Schwellenzeilen (value, min_percent), aufsteigend nach value.
     pub thresholds: Vec<SchemeThreshold>,
 }
@@ -141,6 +143,8 @@ pub struct NewGradingScheme {
     pub max_value: f64,
     pub step: f64,
     pub rounding_mode: RoundingMode,
+    /// Optionale Bestehensgrenze auf der Skala (Migration 0020); None = keine Grenze.
+    pub passing_value: Option<f64>,
     pub thresholds: Vec<NewSchemeThreshold>,
 }
 
@@ -171,6 +175,7 @@ pub(crate) struct LoadedScheme {
     pub(crate) max_value: f64,
     pub(crate) step: f64,
     pub(crate) rounding_mode: RoundingMode,
+    pub(crate) passing_value: Option<f64>,
     pub(crate) thresholds: Vec<(f64, f64)>,
 }
 
@@ -758,9 +763,9 @@ fn scheme_exists(conn: &Connection, id: i64) -> Result<bool, String> {
 
 /// Lädt ein Notenschema inkl. Schwellenzeilen (value, min_percent) aus der DB.
 fn load_scheme(conn: &Connection, scheme_id: i64) -> Result<LoadedScheme, String> {
-    let (name, kind, min_value, max_value, step, rounding_mode) = conn
+    let (name, kind, min_value, max_value, step, rounding_mode, passing_value) = conn
         .query_row(
-            "SELECT name, kind, min_value, max_value, step, rounding_mode
+            "SELECT name, kind, min_value, max_value, step, rounding_mode, passing_value
              FROM grading_schemes WHERE id = ?1",
             params![scheme_id],
             |row| {
@@ -771,6 +776,7 @@ fn load_scheme(conn: &Connection, scheme_id: i64) -> Result<LoadedScheme, String
                     row.get::<_, f64>(3)?,
                     row.get::<_, f64>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
                 ))
             },
         )
@@ -802,6 +808,7 @@ fn load_scheme(conn: &Connection, scheme_id: i64) -> Result<LoadedScheme, String
         max_value,
         step,
         rounding_mode,
+        passing_value,
         thresholds,
     })
 }
@@ -828,6 +835,7 @@ pub(crate) fn scheme_dto(s: &LoadedScheme) -> GradingScheme {
         max_value: s.max_value,
         step: s.step,
         rounding_mode: s.rounding_mode,
+        passing_value: s.passing_value,
         thresholds: s
             .thresholds
             .iter()
@@ -1071,18 +1079,20 @@ fn valid_grade_value(scheme: &LoadedScheme, value: f64) -> Result<f64, String> {
     Ok(value)
 }
 
-/// Validiert die Skalen-Parameter und Schwellenzeilen eines Notenschemas (add/update).
+/// Validiert die Skalen-Parameter, die optionale Bestehensgrenze und die Schwellenzeilen
+/// eines Notenschemas (add/update).
 /// Regeln: min < max, step > 0 und (max - min) glatt durch step teilbar; Werte endlich,
 /// innerhalb der Skala und auf dem Raster; min_percent in 0..=100; Werte eindeutig;
 /// mindestens eine Zeile für min_value und max_value; min_percent streng monoton in
 /// der Richtung des kind ('points': mit steigendem Wert steigend, 'grade': fallend —
-/// keine Überlappung).
+/// keine Überlappung). Ist `passing_value` gesetzt, muss die Grenze auf der Skala liegen.
 fn valid_scheme_input(
     name: &str,
     kind: SchemeKind,
     min_value: f64,
     max_value: f64,
     step: f64,
+    passing_value: Option<f64>,
     thresholds: &[(f64, f64)],
 ) -> Result<(), String> {
     let name = name.trim();
@@ -1107,6 +1117,18 @@ fn valid_scheme_input(
             "Der Abstand von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein."
                 .to_string(),
         );
+    }
+    if let Some(pv) = passing_value
+        && (!pv.is_finite() || !is_valid_scheme_value(min_value, max_value, step, pv))
+    {
+        return Err(format!(
+            "Die Bestehensgrenze {} muss zwischen {} und {} liegen und auf dem Schritt-Raster von {} liegen (Schema „{}“).",
+            fmt_de(pv),
+            fmt_de(min_value),
+            fmt_de(max_value),
+            fmt_de(step),
+            name.trim()
+        ));
     }
     if thresholds.is_empty() {
         return Err("Das Schema braucht mindestens eine Schwellenzeile.".to_string());
@@ -1538,6 +1560,7 @@ pub fn add_grading_scheme(
         scheme.min_value,
         scheme.max_value,
         scheme.step,
+        scheme.passing_value,
         &thresholds,
     )?;
     let mut conn = lock_conn(&state)?;
@@ -1555,8 +1578,8 @@ pub fn add_grading_scheme(
     }
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
-        "INSERT INTO grading_schemes (name, kind, min_value, max_value, step, rounding_mode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO grading_schemes (name, kind, min_value, max_value, step, rounding_mode, passing_value)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             &name,
             scheme.kind.as_str(),
@@ -1564,6 +1587,7 @@ pub fn add_grading_scheme(
             scheme.max_value,
             scheme.step,
             scheme.rounding_mode.as_str(),
+            scheme.passing_value,
         ],
     )
     .map_err(db_err(DbContext::GradingScheme))?;
@@ -1593,6 +1617,7 @@ pub fn update_grading_scheme(
         scheme.min_value,
         scheme.max_value,
         scheme.step,
+        scheme.passing_value,
         &thresholds,
     )?;
     let mut conn = lock_conn(&state)?;
@@ -1614,7 +1639,8 @@ pub fn update_grading_scheme(
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
         "UPDATE grading_schemes SET name = ?1, kind = ?2, min_value = ?3, max_value = ?4,
-                                    step = ?5, rounding_mode = ?6 WHERE id = ?7",
+                                    step = ?5, rounding_mode = ?6, passing_value = ?7
+         WHERE id = ?8",
         params![
             &name,
             scheme.kind.as_str(),
@@ -1622,6 +1648,7 @@ pub fn update_grading_scheme(
             scheme.max_value,
             scheme.step,
             scheme.rounding_mode.as_str(),
+            scheme.passing_value,
             id,
         ],
     )
@@ -7129,6 +7156,7 @@ mod tests {
             max_value: 6.0,
             step: 0.25,
             rounding_mode: RoundingMode::None,
+            passing_value: None,
             thresholds: (0..=20)
                 .map(|i| {
                     let v = 6.0 - i as f64 * 0.25;
@@ -7148,6 +7176,7 @@ mod tests {
             max_value: 15.0,
             step: 1.0,
             rounding_mode: RoundingMode::Ceil,
+            passing_value: None,
             thresholds: vec![
                 (15.0, 95.0),
                 (14.0, 90.0),
@@ -7504,6 +7533,7 @@ mod tests {
                 1.0,
                 6.0,
                 0.25,
+                None,
                 &th(&[(1.0, 97.5), (6.0, 0.0)]),
             )
             .is_ok()
@@ -7516,6 +7546,7 @@ mod tests {
                 0.0,
                 15.0,
                 1.0,
+                None,
                 &th(&[(0.0, 0.0), (15.0, 95.0)]),
             )
             .is_ok()
@@ -7528,6 +7559,7 @@ mod tests {
                 6.0,
                 1.0,
                 0.25,
+                None,
                 &th(&[(1.0, 97.5), (6.0, 0.0)])
             )
             .is_err()
@@ -7539,6 +7571,7 @@ mod tests {
                 1.0,
                 6.0,
                 0.0,
+                None,
                 &th(&[(1.0, 97.5), (6.0, 0.0)])
             )
             .is_err()
@@ -7550,14 +7583,16 @@ mod tests {
                 1.0,
                 6.0,
                 0.3,
+                None,
                 &th(&[(1.0, 97.5), (6.0, 0.0)])
             )
             .is_err()
         );
         // Leere Schwellen, fehlende min/max-Zeile.
-        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &[]).is_err());
+        assert!(valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, None, &[]).is_err());
         assert!(
-            valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, &th(&[(6.0, 0.0)])).is_err()
+            valid_scheme_input("x", SchemeKind::Grade, 1.0, 6.0, 0.25, None, &th(&[(6.0, 0.0)]))
+                .is_err()
         );
         // Wert außerhalb der Skala / nicht auf dem Raster, Prozent außerhalb 0..100.
         assert!(
@@ -7567,6 +7602,7 @@ mod tests {
                 1.0,
                 6.0,
                 0.25,
+                None,
                 &th(&[(0.5, 100.0), (6.0, 0.0)])
             )
             .is_err()
@@ -7578,6 +7614,7 @@ mod tests {
                 1.0,
                 6.0,
                 0.25,
+                None,
                 &th(&[(1.1, 97.5), (6.0, 0.0)])
             )
             .is_err()
@@ -7589,6 +7626,7 @@ mod tests {
                 1.0,
                 6.0,
                 0.25,
+                None,
                 &th(&[(1.0, 101.0), (6.0, 0.0)])
             )
             .is_err()
@@ -7601,6 +7639,7 @@ mod tests {
                 1.0,
                 6.0,
                 0.25,
+                None,
                 &th(&[(1.0, 97.5), (1.0, 90.0), (6.0, 0.0)])
             )
             .is_err()
@@ -7613,6 +7652,7 @@ mod tests {
                 1.0,
                 6.0,
                 0.25,
+                None,
                 &th(&[(1.0, 90.0), (6.0, 95.0)])
             )
             .is_err()
@@ -7625,6 +7665,7 @@ mod tests {
                 0.0,
                 15.0,
                 1.0,
+                None,
                 &th(&[(0.0, 50.0), (15.0, 10.0)])
             )
             .is_err()
@@ -7637,9 +7678,47 @@ mod tests {
                 1.0,
                 6.0,
                 0.25,
+                None,
                 &th(&[(1.0, 97.5), (6.0, 0.0)])
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn scheme_input_passing_value_validation() {
+        let th = |v: &[(f64, f64)]| v.to_vec();
+        let valid_th = th(&[(1.0, 97.5), (6.0, 0.0)]);
+        // Bestehensgrenze auf der Skala und auf dem Raster -> ok (grade wie points).
+        assert!(
+            valid_scheme_input("Noten (1-6)", SchemeKind::Grade, 1.0, 6.0, 0.25, Some(4.0), &valid_th)
+                .is_ok()
+        );
+        assert!(
+            valid_scheme_input("KMK", SchemeKind::Points, 0.0, 15.0, 1.0, Some(5.0), &th(&[(0.0, 0.0), (15.0, 95.0)]))
+                .is_ok()
+        );
+        // Außerhalb der Skala / nicht auf dem Raster / nicht endlich -> Fehler mit Schema-Namen.
+        for bad in [0.5, 6.5, 4.3, f64::NAN, f64::INFINITY] {
+            let err = valid_scheme_input(
+                "Noten (1-6)",
+                SchemeKind::Grade,
+                1.0,
+                6.0,
+                0.25,
+                Some(bad),
+                &valid_th,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Bestehensgrenze") && err.contains("Noten (1-6)"),
+                "Fehlermeldung soll Schema-Namen enthalten: {err}"
+            );
+        }
+        // Punkte-Skala: 5,5 liegt nicht auf dem 1er-Raster.
+        assert!(
+            valid_scheme_input("KMK", SchemeKind::Points, 0.0, 15.0, 1.0, Some(5.5), &th(&[(0.0, 0.0), (15.0, 95.0)]))
+                .is_err()
         );
     }
 
@@ -10125,7 +10204,7 @@ mod tests {
             db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
         assert_eq!(stats.db_path, "/nonexistent/classmate.db");
         assert_eq!(stats.db_size_bytes, 0);
-        assert_eq!(stats.user_version, 19);
+        assert_eq!(stats.user_version, 20);
         let counts: std::collections::HashMap<&str, i64> = stats
             .tables
             .iter()
@@ -10143,7 +10222,7 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(stats.migrations.len(), 19);
+        assert_eq!(stats.migrations.len(), 20);
         assert!(stats.migrations.iter().all(|m| m.applied));
         assert_eq!(stats.migrations[0].name, "0001_baseline");
         assert_eq!(stats.migrations[6].version, 7);
@@ -10188,7 +10267,7 @@ mod tests {
             .map(|m| m.version)
             .collect();
         assert_eq!(applied, vec![1, 2]);
-        assert_eq!(stats.migrations.len(), 19);
+        assert_eq!(stats.migrations.len(), 20);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

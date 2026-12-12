@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     addGradingScheme,
     deleteGradingScheme,
@@ -10,12 +11,13 @@
     type RoundingMode,
     type SchemeKind,
   } from "$lib/ipc";
-  import { formatNumDe, schemeScaleLabel } from "$lib/grading-model.js";
+  import { formatNumDe, isValidSchemeValue, schemeScaleLabel } from "$lib/grading-model.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
+  import { Switch } from "$lib/components/ui/switch/index.js";
   import {
     Table,
     TableBody,
@@ -35,16 +37,21 @@
   let dialogOpen = $state(false);
   let editingId = $state<number | null>(null);
   let formError = $state<string | null>(null);
+  // Fehler der Umrechnungstabelle (inline unter der Tabelle) und der Bestehensgrenze.
+  let tableError = $state<string | null>(null);
+  let passingError = $state<string | null>(null);
   let saving = $state(false);
 
   let formName = $state("");
   let formKind = $state<SchemeKind>("grade");
-  let formMin = $state<number | null>(1);
-  let formMax = $state<number | null>(6);
-  let formStep = $state<number | null>(0.25);
+  // Dezimalfelder als Text-Puffer (deutsche Komma-Eingabe); Parsen ausschließlich über parseNum.
+  let formMinText = $state("1");
+  let formMaxText = $state("6");
+  let formStepText = $state("0,25");
   let formRounding = $state<RoundingMode>("none");
-  // Schwellenzeilen als Text-Puffer (leer = Zeile ohne Wert).
-  let formThresholds = $state<{ value: string; minPercent: string }[]>([]);
+  let formPassingText = $state("");
+  // Prozent-Entwürfe der Umrechnungstabelle, je Schema-Wert (Wert-Spalte ist read-only).
+  let percentDrafts = $state<{ value: number; text: string }[]>([]);
 
   // Lösch-Kandidat für den Bestätigungsdialog.
   let schemeToDelete = $state<GradingScheme | null>(null);
@@ -52,13 +59,8 @@
   let deleteError = $state<string | null>(null);
 
   const kindOptions: { value: SchemeKind; label: string }[] = [
-    { value: "grade", label: "Noten (kleiner ist besser, z. B. 1–6)" },
-    { value: "points", label: "Notenpunkte (größer ist besser, z. B. 15–0)" },
-  ];
-
-  const roundingOptions: { value: RoundingMode; label: string }[] = [
-    { value: "none", label: "Keine Rundung" },
-    { value: "ceil", label: "Prozentwert aufrunden (z. B. BW)" },
+    { value: "grade", label: "Kleiner ist besser" },
+    { value: "points", label: "Größer ist besser" },
   ];
 
   function kindLabel(kind: SchemeKind): string {
@@ -66,7 +68,7 @@
   }
 
   function roundingLabel(mode: RoundingMode): string {
-    return roundingOptions.find((o) => o.value === mode)?.label ?? mode;
+    return mode === "ceil" ? "Prozentwert aufrunden" : "Keine Rundung";
   }
 
   // Start: Schemata laden.
@@ -93,24 +95,92 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  /** Hartrate für die Anzahl der Stufen der Umrechnungstabelle. */
+  const MAX_STALE_STEPS = 100;
+
+  /** Skalenprüfung (Spiegel der Backend-Validierung in add_grading_scheme). */
+  function scaleErrorOf(min: number, max: number, step: number): string | null {
+    if (!(min < max)) return "Der Minimalwert muss kleiner als der Maximalwert sein.";
+    if (!(step > 0)) return "Die Schrittweite muss größer als 0 sein.";
+    const steps = (max - min) / step;
+    if (Math.abs(steps - Math.round(steps)) > 1e-6) {
+      return "Der Abstand von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein.";
+    }
+    if (Math.round(steps) + 1 > MAX_STALE_STEPS) return "Zu viele Stufen (max. 100).";
+    return null;
+  }
+
+  /**
+   * Werte der Skala von min bis max in Schrittweite (inklusive Endwerte), beste zuerst
+   * (grade: kleinster Wert zuerst, points: größter zuerst). Epsilon-Bereinigung gegen
+   * Fließkomma-Akkumulation (siehe PERCENT_EPS in grading-model.ts).
+   */
+  function scaleValuesOf(min: number, max: number, step: number, kind: SchemeKind): number[] {
+    const n = Math.round((max - min) / step);
+    const values: number[] = [];
+    for (let i = 0; i <= n; i++) {
+      values.push(Number((min + i * step).toFixed(10)));
+    }
+    values.sort((a, b) => (kind === "grade" ? a - b : b - a));
+    return values;
+  }
+
+  /**
+   * Mappt Prozent-Entwürfe auf neue Skalenwerte: Zeilen mit gleichem Wert behalten ihren
+   * (nicht-leeren) Prozentwert, vorher leere Zeilen bleiben leer, brandneue Zeilen werden
+   * linear vorbelegt (bester Wert 95 %, schlechtester 0 %).
+   */
+  function remapDrafts(
+    values: number[],
+    prev: { value: number; text: string }[],
+    prefillNew: boolean,
+  ): { value: number; text: string }[] {
+    return values.map((v, i) => {
+      const existing = prev.find((p) => Math.abs(p.value - v) <= 1e-9);
+      if (existing) return { value: v, text: existing.text };
+      if (!prefillNew) return { value: v, text: "" };
+      const n = values.length;
+      const p = n <= 1 ? 95 : 95 - (95 * i) / (n - 1);
+      return { value: v, text: formatNumDe(p, 2) };
+    });
+  }
+
+  let parsedScale = $derived.by(() => {
+    const min = parseNum(formMinText);
+    const max = parseNum(formMaxText);
+    const step = parseNum(formStepText);
+    if (min === null || max === null || step === null) {
+      return { error: "Minimalwert, Maximalwert und Schrittweite sind Pflichtfelder.", values: [] as number[] };
+    }
+    const error = scaleErrorOf(min, max, step);
+    return { error, values: error ? [] : scaleValuesOf(min, max, step, formKind) };
+  });
+  let scaleError = $derived(parsedScale.error);
+  let scaleValues = $derived(parsedScale.values);
+
+  // Bei Metadaten-Änderung: Prozent-Entwürfe nach Schema-Wert remappen (untracked, damit
+  // eigene Schreibzugriffe den Effekt nicht erneut auslösen).
+  $effect(() => {
+    const values = scaleValues;
+    if (values.length === 0) return;
+    const prev = untrack(() => percentDrafts);
+    percentDrafts = remapDrafts(values, prev, true);
+  });
+
   function openCreateDialog() {
     editingId = null;
     formName = "";
     formKind = "grade";
-    formMin = 1;
-    formMax = 6;
-    formStep = 0.25;
+    formMinText = "1";
+    formMaxText = "6";
+    formStepText = "0,25";
     formRounding = "none";
-    // Vorbelegung: lineare Notenskala 1-6 in 0,25-Schritten (min_percent(v) = (6-v)*20 - 2,5).
-    formThresholds = [];
-    for (let i = 0; i <= 20; i++) {
-      const v = 6 - i * 0.25;
-      formThresholds.push({
-        value: formatNumDe(v, 2),
-        minPercent: formatNumDe(Math.max(0, i * 5 - 2.5), 1),
-      });
-    }
+    formPassingText = "";
+    // Vorbelegung: linear von 95 % (beste Note) bis 0 % (schlechteste).
+    percentDrafts = remapDrafts(scaleValuesOf(1, 6, 0.25, "grade"), [], true);
     formError = null;
+    tableError = null;
+    passingError = null;
     dialogOpen = true;
   }
 
@@ -118,45 +188,69 @@
     editingId = scheme.id;
     formName = scheme.name;
     formKind = scheme.kind;
-    formMin = scheme.min_value;
-    formMax = scheme.max_value;
-    formStep = scheme.step;
+    formMinText = formatNumDe(scheme.min_value);
+    formMaxText = formatNumDe(scheme.max_value);
+    formStepText = formatNumDe(scheme.step);
     formRounding = scheme.rounding_mode;
-    // Beim kind 'grade' steht der beste (kleinste) Wert oben — Anzeige absteigend nach Wert.
-    const sorted = [...scheme.thresholds].sort((a, b) =>
-      scheme.kind === "grade" ? a.value - b.value : b.value - a.value,
-    );
-    formThresholds = sorted.map((t) => ({
-      value: formatNumDe(t.value),
-      minPercent: formatNumDe(t.min_percent),
+    formPassingText = scheme.passing_value === null ? "" : formatNumDe(scheme.passing_value);
+    // Gespeicherte Schwellen nach Wert gemappt; fehlende Werte bleiben leer, Werte außerhalb
+    // der Skala werden verworfen (der Effekt remappt nur, weil alle Skalenwerte abgedeckt sind).
+    const values = scaleValuesOf(scheme.min_value, scheme.max_value, scheme.step, scheme.kind);
+    const stored = scheme.thresholds.map((t) => ({
+      value: t.value,
+      text: formatNumDe(t.min_percent),
     }));
+    percentDrafts = remapDrafts(values, stored, false);
     formError = null;
+    tableError = null;
+    passingError = null;
     dialogOpen = true;
-  }
-
-  function addThresholdRow() {
-    formThresholds = [...formThresholds, { value: "", minPercent: "" }];
-  }
-
-  function removeThresholdRow(index: number) {
-    formThresholds = formThresholds.filter((_, i) => i !== index);
   }
 
   async function handleSave(event: SubmitEvent) {
     event.preventDefault();
-    const min = formMin;
-    const max = formMax;
-    const step = formStep;
-    if (min === null || max === null || step === null) {
-      formError = "Minimalwert, Maximalwert und Schrittweite sind Pflichtfelder.";
+    formError = null;
+    tableError = null;
+    passingError = null;
+    const min = parseNum(formMinText);
+    const max = parseNum(formMaxText);
+    const step = parseNum(formStepText);
+    if (min === null || max === null || step === null || scaleError) {
+      formError = scaleError ?? "Minimalwert, Maximalwert und Schrittweite sind Pflichtfelder.";
       return;
     }
-    const thresholds = formThresholds
-      .map((t) => ({ value: parseNum(t.value), minPercent: parseNum(t.minPercent) }))
-      .filter((t): t is { value: number; minPercent: number } => t.value !== null && t.minPercent !== null);
-    if (thresholds.length === 0) {
-      formError = "Mindestens eine Schwellenzeile ist erforderlich.";
+    // Bestehensgrenze (leer = keine Grenze): clientseitige Validierung gegen Skala + Raster.
+    let passingValue: number | null = null;
+    if (formPassingText.trim() !== "") {
+      passingValue = parseNum(formPassingText);
+      if (passingValue === null || !isValidSchemeValue(min, max, step, passingValue)) {
+        passingError = `Bestehensgrenze muss zwischen ${formatNumDe(min)} und ${formatNumDe(max)} liegen und auf dem Schritt-Raster von ${formatNumDe(step)} liegen (Schema „${formName.trim()}“).`;
+        return;
+      }
+    }
+    // Umrechnungstabelle: alle Prozentwerte gesetzt, 0-100, streng monoton in Wert-Richtung
+    // (Semantik wie die Backend-Validierung in add_grading_scheme, sortiert aufsteigend nach Wert).
+    const parsed = percentDrafts.map((r) => ({ value: r.value, minPercent: parseNum(r.text) }));
+    if (parsed.some((t) => t.minPercent === null)) {
+      tableError = "Jede Zeile der Umrechnungstabelle braucht einen Prozentwert (0–100).";
       return;
+    }
+    const thresholds = parsed.map((t) => ({ value: t.value, minPercent: t.minPercent as number }));
+    if (thresholds.some((t) => t.minPercent < 0 || t.minPercent > 100)) {
+      tableError = "Die Prozentwerte müssen zwischen 0 und 100 liegen.";
+      return;
+    }
+    const sorted = [...thresholds].sort((a, b) => a.value - b.value);
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = sorted[i - 1];
+      const cur = sorted[i];
+      const increasing =
+        formKind === "points" ? cur.minPercent > prev.minPercent : cur.minPercent < prev.minPercent;
+      if (!increasing) {
+        tableError =
+          "Die Prozentwerte müssen streng monoton sein (bei Notenpunkten mit steigendem Wert steigend, bei Noten fallend) — Überlappungen sind nicht erlaubt.";
+        return;
+      }
     }
     const payload: NewGradingScheme = {
       name: formName,
@@ -165,10 +259,10 @@
       maxValue: max,
       step,
       roundingMode: formRounding,
-      thresholds: thresholds.map((t) => ({ value: t.value, minPercent: t.minPercent })),
+      passingValue,
+      thresholds,
     };
     saving = true;
-    formError = null;
     try {
       if (editingId === null) {
         await addGradingScheme(payload);
@@ -259,13 +353,13 @@
 </section>
 
 <Dialog.Root bind:open={dialogOpen}>
-  <Dialog.Content class="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+  <Dialog.Content class="max-h-[85vh] overflow-y-auto sm:max-w-3xl">
     <Dialog.Header>
       <Dialog.Title>{editingId === null ? "Notenschema anlegen" : "Notenschema bearbeiten"}</Dialog.Title>
       <Dialog.Description>
-        Bewertungssystem mit Skala (Minimalwert, Maximalwert, Schrittweite) und Umrechnungstabelle
-        Prozentanteil → Wert. Die Schwellen-Prozentwerte müssen streng monoton sein (bei Notenpunkten
-        mit steigendem Wert steigend, bei Noten fallend) und die Skalen-Endwerte abdecken.
+        Bewertungssystem mit Skala (Minimalwert, Maximalwert, Schrittweite). Die Umrechnungstabelle
+        wird aus der Skala erzeugt; die Schwellen-Prozentwerte müssen streng monoton sein (bei
+        Notenpunkten mit steigendem Wert steigend, bei Noten fallend) und liegen zwischen 0 und 100.
       </Dialog.Description>
     </Dialog.Header>
     <form class="flex flex-col gap-3" onsubmit={handleSave}>
@@ -288,87 +382,84 @@
           </Select.Root>
         </div>
         <div class="flex flex-col gap-1.5">
-          <Label for="scheme-rounding" class="text-xs text-muted-foreground">Rundung des Prozentwerts</Label>
-          <Select.Root type="single" items={roundingOptions} bind:value={formRounding}>
-            <Select.Trigger id="scheme-rounding" size="sm" class="w-full">
-              <Select.Value />
-            </Select.Trigger>
-            <Select.Content>
-              {#each roundingOptions as option (option.value)}
-                <Select.Item value={option.value} label={option.label}>{option.label}</Select.Item>
-              {/each}
-            </Select.Content>
-          </Select.Root>
+          <div class="flex items-center gap-2">
+            <Switch
+              id="scheme-rounding"
+              size="sm"
+              checked={formRounding === "ceil"}
+              onCheckedChange={(v) => (formRounding = v ? "ceil" : "none")}
+            />
+            <Label for="scheme-rounding" class="text-xs text-muted-foreground">Prozentwert aufrunden</Label>
+          </div>
+          <p class="text-xs text-muted-foreground">z. B. KMK Baden-Württemberg</p>
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="scheme-min" class="text-xs text-muted-foreground">Minimalwert</Label>
-          <Input id="scheme-min" type="number" step="any" bind:value={formMin} required aria-label="Minimalwert der Skala" class="h-8" />
+          <Input id="scheme-min" type="text" inputmode="decimal" bind:value={formMinText} aria-label="Minimalwert der Skala" class="h-8" />
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="scheme-max" class="text-xs text-muted-foreground">Maximalwert</Label>
-          <Input id="scheme-max" type="number" step="any" bind:value={formMax} required aria-label="Maximalwert der Skala" class="h-8" />
+          <Input id="scheme-max" type="text" inputmode="decimal" bind:value={formMaxText} aria-label="Maximalwert der Skala" class="h-8" />
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="scheme-step" class="text-xs text-muted-foreground">Schrittweite</Label>
-          <Input id="scheme-step" type="number" step="any" min="0" bind:value={formStep} required aria-label="Schrittweite der Skala" class="h-8" />
+          <Input id="scheme-step" type="text" inputmode="decimal" bind:value={formStepText} aria-label="Schrittweite der Skala" class="h-8" />
+        </div>
+        <div class="flex flex-col gap-1.5">
+          <Label for="scheme-passing" class="text-xs text-muted-foreground">
+            {formKind === "grade" ? "Bestanden ab Note (einschließlich)" : "Bestanden ab Punktzahl"}
+          </Label>
+          <Input
+            id="scheme-passing"
+            type="text"
+            inputmode="decimal"
+            bind:value={formPassingText}
+            placeholder="leer = keine Grenze"
+            aria-label="Bestehensgrenze (optional)"
+            class="h-8"
+          />
+          {#if passingError}
+            <p role="alert" class="text-xs text-destructive">{passingError}</p>
+          {/if}
         </div>
       </div>
 
       <div class="flex flex-col gap-1.5">
-        <div class="flex items-center justify-between">
-          <span class="text-xs text-muted-foreground">Umrechnungstabelle (Wert ab Prozentanteil)</span>
-          <Button type="button" variant="outline" size="sm" onclick={addThresholdRow}>
-            <PlusIcon /> Zeile hinzufügen
-          </Button>
-        </div>
-        <div class="max-h-64 overflow-y-auto rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow class="hover:bg-transparent">
-                <TableHead class="h-8 px-2 text-xs">Wert</TableHead>
-                <TableHead class="h-8 px-2 text-xs">Min. Prozent</TableHead>
-                <TableHead class="h-8 w-12 px-2 text-right text-xs">Aktionen</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {#each formThresholds as row, i (i)}
-                <TableRow>
-                  <TableCell class="px-2 py-1">
-                    <Input
-                      type="text"
-                      inputmode="decimal"
-                      bind:value={row.value}
-                      aria-label={`Wert der Schwellenzeile ${i + 1}`}
-                      class="h-7"
-                    />
-                  </TableCell>
-                  <TableCell class="px-2 py-1">
-                    <Input
-                      type="text"
-                      inputmode="decimal"
-                      bind:value={row.minPercent}
-                      placeholder="0–100"
-                      aria-label={`Minimaler Prozentanteil der Schwellenzeile ${i + 1}`}
-                      class="h-7"
-                    />
-                  </TableCell>
-                  <TableCell class="px-2 py-1 text-right">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      onclick={() => removeThresholdRow(i)}
-                      aria-label={`Schwellenzeile ${i + 1} entfernen`}
-                      title="Zeile entfernen"
-                    >
-                      <Trash2Icon />
-                    </Button>
-                  </TableCell>
+        <span class="text-xs text-muted-foreground">Umrechnungstabelle (Wert ab Prozentanteil)</span>
+        {#if scaleError}
+          <p role="alert" class="text-xs text-destructive">{scaleError}</p>
+        {:else}
+          <div class="max-h-80 overflow-y-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow class="hover:bg-transparent">
+                  <TableHead class="h-8 px-2 text-xs">Wert</TableHead>
+                  <TableHead class="h-8 px-2 text-xs">Min. Prozent</TableHead>
                 </TableRow>
-              {/each}
-            </TableBody>
-          </Table>
-        </div>
+              </TableHeader>
+              <TableBody>
+                {#each percentDrafts as row (row.value)}
+                  <TableRow>
+                    <TableCell class="px-2 py-0.5 text-sm whitespace-nowrap">{formatNumDe(row.value)}</TableCell>
+                    <TableCell class="px-2 py-0.5">
+                      <Input
+                        type="text"
+                        inputmode="decimal"
+                        bind:value={row.text}
+                        placeholder="0–100"
+                        aria-label={`Minimaler Prozentanteil für Wert ${formatNumDe(row.value)}`}
+                        class="h-7"
+                      />
+                    </TableCell>
+                  </TableRow>
+                {/each}
+              </TableBody>
+            </Table>
+          </div>
+          {#if tableError}
+            <p role="alert" class="text-xs text-destructive">{tableError}</p>
+          {/if}
+        {/if}
       </div>
 
       {#if formError}

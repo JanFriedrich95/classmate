@@ -52,6 +52,8 @@ export interface GradingScheme {
   max_value: number;
   step: number;
   rounding_mode: RoundingMode;
+  /** Optionale Bestehensgrenze auf der Skala (Migration 0020); null = keine Grenze. */
+  passing_value: number | null;
   thresholds: SchemeThreshold[];
 }
 
@@ -63,6 +65,8 @@ export interface NewGradingScheme {
   maxValue: number;
   step: number;
   roundingMode: RoundingMode;
+  /** Optionale Bestehensgrenze auf der Skala (Migration 0020); null = keine Grenze. */
+  passingValue: number | null;
   thresholds: { value: number; minPercent: number }[];
 }
 

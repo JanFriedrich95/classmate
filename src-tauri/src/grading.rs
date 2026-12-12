@@ -238,6 +238,24 @@ pub fn is_valid_scheme_value(min_value: f64, max_value: f64, step: f64, value: f
     (k - k.round()).abs() <= 1e-6
 }
 
+/// Bestehensentscheid anhand der optionalen Bestehensgrenze eines Schemas
+/// (grading_schemes.passing_value, Migration 0020):
+///   - `passing_value == None` -> `None` (keine Aussage, keine Grenze gesetzt).
+///   - kind == Grade: `value <= passing_value` (kleiner ist besser, Grenze einschließlich).
+///   - kind == Points: `value >= passing_value` (größer ist besser, Grenze einschließlich).
+///
+/// Nicht-endliche Eingaben liefern `None` (keine Aussage).
+pub fn is_passed(kind: SchemeKind, passing_value: Option<f64>, value: f64) -> Option<bool> {
+    let threshold = passing_value?;
+    if !threshold.is_finite() || !value.is_finite() {
+        return None;
+    }
+    Some(match kind {
+        SchemeKind::Grade => value <= threshold,
+        SchemeKind::Points => value >= threshold,
+    })
+}
+
 /// Wandelt einen Prozentwert über die Schwellentabelle in einen Schema-Wert um.
 /// `thresholds` sind `(value, min_percent)`-Paare.
 ///
@@ -484,6 +502,38 @@ mod tests {
         // Ungültige Skalenparameter.
         assert!(!is_valid_scheme_value(1.0, 6.0, 0.0, 2.0));
         assert!(!is_valid_scheme_value(f64::NAN, 6.0, 0.25, 2.0));
+    }
+
+    #[test]
+    fn is_passed_without_threshold_makes_no_statement() {
+        // Keine Bestehensgrenze -> None, egal welcher Wert/kind.
+        assert_eq!(is_passed(SchemeKind::Grade, None, 1.0), None);
+        assert_eq!(is_passed(SchemeKind::Grade, None, 6.0), None);
+        assert_eq!(is_passed(SchemeKind::Points, None, 15.0), None);
+        assert_eq!(is_passed(SchemeKind::Points, None, 0.0), None);
+        // Nicht-endliche Grenze oder nicht-endlicher Wert -> ebenfalls None.
+        assert_eq!(is_passed(SchemeKind::Grade, Some(f64::NAN), 3.0), None);
+        assert_eq!(is_passed(SchemeKind::Points, Some(5.0), f64::INFINITY), None);
+    }
+
+    #[test]
+    fn is_passed_grade_passes_at_or_below_threshold() {
+        // kind 'grade': kleiner ist besser, Grenze EINSCHLIEßLICH (value <= passing_value).
+        let pv = Some(4.0);
+        assert_eq!(is_passed(SchemeKind::Grade, pv, 1.0), Some(true));
+        assert_eq!(is_passed(SchemeKind::Grade, pv, 4.0), Some(true)); // exakt an der Grenze
+        assert_eq!(is_passed(SchemeKind::Grade, pv, 4.25), Some(false));
+        assert_eq!(is_passed(SchemeKind::Grade, pv, 6.0), Some(false));
+    }
+
+    #[test]
+    fn is_passed_points_passes_at_or_above_threshold() {
+        // kind 'points': größer ist besser, Grenze EINSCHLIEßLICH (value >= passing_value).
+        let pv = Some(5.0);
+        assert_eq!(is_passed(SchemeKind::Points, pv, 15.0), Some(true));
+        assert_eq!(is_passed(SchemeKind::Points, pv, 5.0), Some(true)); // exakt an der Grenze
+        assert_eq!(is_passed(SchemeKind::Points, pv, 4.0), Some(false));
+        assert_eq!(is_passed(SchemeKind::Points, pv, 0.0), Some(false));
     }
 
     #[test]
