@@ -10204,7 +10204,7 @@ mod tests {
             db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
         assert_eq!(stats.db_path, "/nonexistent/classmate.db");
         assert_eq!(stats.db_size_bytes, 0);
-        assert_eq!(stats.user_version, 21);
+        assert_eq!(stats.user_version, 22);
         let counts: std::collections::HashMap<&str, i64> = stats
             .tables
             .iter()
@@ -10222,7 +10222,7 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(stats.migrations.len(), 21);
+        assert_eq!(stats.migrations.len(), 22);
         assert!(stats.migrations.iter().all(|m| m.applied));
         assert_eq!(stats.migrations[0].name, "0001_baseline");
         assert_eq!(stats.migrations[6].version, 7);
@@ -10267,7 +10267,7 @@ mod tests {
             .map(|m| m.version)
             .collect();
         assert_eq!(applied, vec![1, 2]);
-        assert_eq!(stats.migrations.len(), 21);
+        assert_eq!(stats.migrations.len(), 22);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

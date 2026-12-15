@@ -24,6 +24,11 @@
     void loadQuarterChars();
   });
 
+  // Globaler Bestehensgrenze-Fallback einmalig aus app_settings laden (für Notenspiegel/KPIs).
+  $effect(() => {
+    void appSettings.loadPassFallbackPercent();
+  });
+
   // Seiten, deren Inhalt sich der Fensterbreite anpasst (kein 6xl-Cap): die Klassen-Detailseite
   // mit dem Notenraster, solange dort der Toggle „Volle Breite“ aktiv ist (appSettings).
   const fullWidthPage = $derived(

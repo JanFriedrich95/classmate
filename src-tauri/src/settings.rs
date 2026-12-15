@@ -65,7 +65,8 @@ fn write_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::migrations::migrations;
+    use crate::migrations::{MIGRATIONS, migrations};
+    use rusqlite_migration::Migrations;
 
     fn migrated_conn() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -111,5 +112,44 @@ mod tests {
                 ("quarter_char_75".to_string(), Some("^".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn migration_0022_seeds_pass_fallback_percent_default_50() {
+        // Frische DB: nach allen Migrationen ist der Key geseeded und über die
+        // generischen Commands lesbar (Wert '50').
+        let conn = migrated_conn();
+        let result = read_settings(&conn, &["pass_fallback_percent".to_string()]).unwrap();
+        assert_eq!(
+            result,
+            vec![("pass_fallback_percent".to_string(), Some("50".to_string()))]
+        );
+    }
+
+    #[test]
+    fn migration_0022_on_conflict_keeps_existing_user_value() {
+        // Bestand auf Stand 0021, bei dem der Nutzer den Wert geändert hat: das
+        // ON CONFLICT DO NOTHING des Seeds darf den Nutzereintrag nicht überschreiben.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        Migrations::from_slice(&MIGRATIONS[..21]).to_latest(&mut conn).unwrap();
+        write_setting(&conn, "pass_fallback_percent", "60").unwrap();
+
+        migrations().to_latest(&mut conn).unwrap();
+
+        let result = read_settings(&conn, &["pass_fallback_percent".to_string()]).unwrap();
+        assert_eq!(
+            result,
+            vec![("pass_fallback_percent".to_string(), Some("60".to_string()))]
+        );
+    }
+
+    #[test]
+    fn migration_0022_down_removes_the_key() {
+        let mut conn = migrated_conn();
+        // Down-Migration von 0022 ausführen (zurück auf Stand 0021).
+        migrations().to_version(&mut conn, 21).unwrap();
+        let result = read_settings(&conn, &["pass_fallback_percent".to_string()]).unwrap();
+        assert_eq!(result, vec![("pass_fallback_percent".to_string(), None)]);
     }
 }

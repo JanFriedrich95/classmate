@@ -169,32 +169,56 @@ function eqStr(name: string, actual: unknown, expected: unknown): void {
 // ---------- Bestehensgrenze / „nicht bestanden“ ----------
 
 {
-  // 1-6 ohne passing_value: 40-%-Fallback -> 4,0 (Seed-Tabelle).
-  eqNum("1-6: passMark via 40 % = 4,0", schemePassMark(noten16, noten16Thresholds), 4);
-  const axis = distributionAxis(noten16, noten16Thresholds, []);
-  check("1-6: 4,0 nicht failing", !axis.steps.find((s) => s.value === 4)?.failing);
-  check("1-6: 4,25 failing", axis.steps.find((s) => s.value === 4.25)?.failing === true);
-  check("1-6: 1 failing? nein", !axis.steps.find((s) => s.value === 1)?.failing);
+  // Auflösungsreihenfolge: passing_value (Migration 0020) schlägt jeden Fallback.
+  eqNum(
+    "1-10: passMark aus passing_value = 5 (unabhängig vom Fallback 30)",
+    schemePassMark(demo110Pass, demo110Thresholds, 30),
+    5,
+  );
+  eqNum(
+    "1-10: passMark aus passing_value = 5 (Default-Fallback)",
+    schemePassMark(demo110Pass, demo110Thresholds),
+    5,
+  );
+
+  // Fallback-Parameter wirkt auf dem 1-6-Gradeschma (grade: Schwelle strikt p > min_percent):
+  // 40 % -> 4,0, 50 % -> 3,5, 30 % -> 4,5 (Seed-Tabelle).
+  eqNum("1-6: passMark via Fallback 40 % = 4,0", schemePassMark(noten16, noten16Thresholds, 40), 4);
+  eqNum("1-6: passMark via Fallback 50 % = 3,5", schemePassMark(noten16, noten16Thresholds, 50), 3.5);
+  eqNum("1-6: passMark via Fallback 30 % = 4,5", schemePassMark(noten16, noten16Thresholds, 30), 4.5);
+  // Funktions-Default ohne Parameter ist 50 %.
+  eqNum("1-6: passMark Default (ohne Parameter) = 3,5", schemePassMark(noten16, noten16Thresholds), 3.5);
+
+  // Achse mit Fallback 40 %: Grenze 4,0.
+  const axis40 = distributionAxis(noten16, noten16Thresholds, [], 40);
+  check("1-6 (40 %): 4,0 nicht failing", !axis40.steps.find((s) => s.value === 4)?.failing);
+  check("1-6 (40 %): 4,25 failing", axis40.steps.find((s) => s.value === 4.25)?.failing === true);
+  check("1-6 (40 %): 1 failing? nein", !axis40.steps.find((s) => s.value === 1)?.failing);
+  // Achse mit Fallback 50 %: Grenze 3,5.
+  const axis50 = distributionAxis(noten16, noten16Thresholds, [], 50);
+  check("1-6 (50 %): 3,5 nicht failing", !axis50.steps.find((s) => s.value === 3.5)?.failing);
+  check("1-6 (50 %): 3,75 failing", axis50.steps.find((s) => s.value === 3.75)?.failing === true);
 }
 
 {
-  // 1-10 mit passing_value 5 (Schema-Quelle schlägt 40-%-Fallback).
-  eqNum("1-10: passMark aus passing_value = 5", schemePassMark(demo110Pass, demo110Thresholds), 5);
-  // Ohne passing_value greift die 40-%-Regel: points-Schwellen INKLUSIV (p >= min_percent),
-  // 40 % -> exakt 4,5 (Schwelle 40 %).
-  eqNum("1-10: passMark via 40 % = 4,5", schemePassMark(demo110, demo110Thresholds), 4.5);
-  const axis = distributionAxis(demo110Pass, demo110Thresholds, []);
+  // 1-10 points ohne passing_value: Fallback-Schwellen INKLUSIV (p >= min_percent).
+  eqNum("1-10: passMark via Fallback 40 % = 4,5", schemePassMark(demo110, demo110Thresholds, 40), 4.5);
+  eqNum("1-10: passMark via Fallback 50 % = 5,5", schemePassMark(demo110, demo110Thresholds, 50), 5.5);
+  eqNum("1-10: passMark via Fallback 30 % = 3,5", schemePassMark(demo110, demo110Thresholds, 30), 3.5);
+  // Achse mit passing_value = 5 (Schema-Quelle): 5 nicht failing, 4,5 failing.
+  const axis = distributionAxis(demo110Pass, demo110Thresholds, [], 40);
   check("1-10: 5 nicht failing", !axis.steps.find((s) => s.value === 5)?.failing);
   check("1-10: 4,5 failing", axis.steps.find((s) => s.value === 4.5)?.failing === true);
 }
 
 {
-  // 15-0 points: 40-%-Fallback -> 4 Punkte (inklusive Schwelle). Richtung: kleiner = failing.
-  eqNum("15-0: passMark via 40 % = 4", schemePassMark(points150, points150Thresholds), 4);
-  const axis = distributionAxis(points150, points150Thresholds, []);
-  check("15-0: 4 nicht failing", !axis.steps.find((s) => s.value === 4)?.failing);
-  check("15-0: 3 failing", axis.steps.find((s) => s.value === 3)?.failing === true);
-  check("15-0: 15 nicht failing", !axis.steps.find((s) => s.value === 15)?.failing);
+  // 15-0 points: Fallback 40 % -> 4 Punkte (inklusive Schwelle). Richtung: kleiner = failing.
+  eqNum("15-0: passMark via Fallback 40 % = 4", schemePassMark(points150, points150Thresholds, 40), 4);
+  eqNum("15-0: passMark via Fallback 50 % = 6", schemePassMark(points150, points150Thresholds, 50), 6);
+  const axis = distributionAxis(points150, points150Thresholds, [], 40);
+  check("15-0 (40 %): 4 nicht failing", !axis.steps.find((s) => s.value === 4)?.failing);
+  check("15-0 (40 %): 3 failing", axis.steps.find((s) => s.value === 3)?.failing === true);
+  check("15-0 (40 %): 15 nicht failing", !axis.steps.find((s) => s.value === 15)?.failing);
   // Richtung gespiegelt: isFailingValue points -> kleiner als Grenze failt.
   check("15-0: isFailingValue(3)", isFailingValue("points", 4, 3));
   check("15-0: isFailingValue(4) nein", !isFailingValue("points", 4, 4));

@@ -7,7 +7,8 @@
  * der Punkte-Übersicht, sonst die grades-Zeilen der Leistung) — dieselbe Quelle wie
  * „Mitgeschrieben" und affectedGrades der Route, damit Fortschritt und Kennzahlen nie
  * auseinanderlaufen. Die Bestehensquote nutzt dieselbe Bestehensgrenze wie der
- * Notenspiegel (schemePassMark: passing_value bzw. 40-%-Fallback).
+ * Notenspiegel (schemePassMark: passing_value bzw. konfigurierbarer Fallback in Prozent,
+ * Default 50 %).
  */
 import { type DistributionScheme, isFailingValue, schemePassMark } from "./grade-distribution.ts";
 
@@ -17,7 +18,8 @@ export interface GradeKpis {
   average: number | null;
   /** Median der sortierten Noten (bei gerader Anzahl Mittel der beiden mittleren); null ohne Note. */
   median: number | null;
-  /** Anteil der bestandenen Noten (0..=1) an der Bestehensgrenze; null ohne Note oder ohne Grenze. */
+  /** Anteil der bestandenen Noten (0..=1) an der Bestehensgrenze; null nur ohne erfasste
+   *  Note — ohne eigene Grenze (passing_value null) gilt der konfigurierte Fallback. */
   passRate: number | null;
   /** Standardabweichung als Stichprobenschätzer (n-1); null bei weniger als 2 Noten. */
   stdDev: number | null;
@@ -63,19 +65,21 @@ function sampleStdDev(values: readonly number[]): number | null {
 /**
  * Berechnet den KPI-Block aus der Notenliste (`grades`, null = keine Note) und dem
  * Schema der Klasse. `thresholds` sind die (effektiven) Schwellen des Schemas — Basis
- * der Bestehensgrenze im 40-%-Fallback. `total` ist die Schülerzahl der Klasse
- * (Nenner des Erfassungsfortschritts, unabhängig von `grades.length`).
+ * der Bestehensgrenze im Fallback (Default 50 %, einstellbar über `fallbackPercent`).
+ * `total` ist die Schülerzahl der Klasse (Nenner des Erfassungsfortschritts,
+ * unabhängig von `grades.length`).
  */
 export function computeGradeKpis(
   grades: readonly (number | null)[],
   scheme: DistributionScheme,
   thresholds: readonly { value: number; min_percent: number }[],
   total: number,
+  fallbackPercent: number = 50,
 ): GradeKpis {
   const values = grades
     .filter((g): g is number => g !== null)
     .map((v) => roundToStep(scheme.step, v));
-  const pass = schemePassMark(scheme, thresholds);
+  const pass = schemePassMark(scheme, thresholds, fallbackPercent);
   const passed = values.filter((v) => !isFailingValue(scheme.kind, pass, v)).length;
   return {
     average: mean(values),

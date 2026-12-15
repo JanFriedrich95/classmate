@@ -1,4 +1,5 @@
 import { browser } from "$app/environment";
+import { getSettings, setSetting } from "$lib/ipc.js";
 import { type NameDisplayMode } from "$lib/utils/student-name.js";
 
 const STORAGE_KEY = "classmate-settings";
@@ -14,6 +15,11 @@ const STORAGE_KEY = "classmate-settings";
  * bleibt Backend-eigenem Zustand vorbehalten (Fenstergeometrie in window_state.rs),
  * den das Backend selbst vor dem Webview-Load liest; dafür wären hier weder Migration
  * noch Tauri-Commands nötig, und ein Backend-Roundtrip beim Start würde nur verzögern.
+ *
+ * Ausnahme: `passFallbackPercent` (globaler Bestehensgrenze-Fallback, Migration 0022) ist
+ * fachlicher Zustand und liegt in der serverseitigen `app_settings`-Tabelle — Laden/Speichern
+ * über die generischen get_settings/set_setting-Commands (loadPassFallbackPercent /
+ * savePassFallbackPercent), nicht in localStorage.
  */
 
 export const START_VIEWS = ["dashboard", "classes", "assessments", "config"] as const;
@@ -63,6 +69,22 @@ export const LAST_ROW_HINT_MS = 18000;
 /** Dauer des Bestätigungs-Flash auf Summen-/Notenzelle nach Abschluss einer Zeile (ms).
  *  Muss zur CSS-Animation `cell-flash` in app.css passen (dort 600 ms). */
 export const CELL_FLASH_MS = 600;
+
+/** app_settings-Key des globalen Bestehensgrenze-Fallbacks (Seed in Migration 0022). */
+export const PASS_FALLBACK_PERCENT_KEY = "pass_fallback_percent";
+/** Default des Bestehensgrenze-Fallbacks in Prozent (Seed-Wert der Migration 0022). */
+export const DEFAULT_PASS_FALLBACK_PERCENT = 50;
+
+/**
+ * Parst den gespeicherten Fallback-Wert zu einer Zahl 0..100; fehlender oder unparsebarer
+ * bzw. außerhalb von 0..100 liegender Wert -> Default 50.
+ */
+export function parsePassFallbackPercent(raw: string | null): number {
+  if (raw === null) return DEFAULT_PASS_FALLBACK_PERCENT;
+  const n = Number(raw.trim().replace(",", "."));
+  if (!Number.isFinite(n) || n < 0 || n > 100) return DEFAULT_PASS_FALLBACK_PERCENT;
+  return n;
+}
 
 type PersistedSettings = {
   startView: StartView;
@@ -150,6 +172,39 @@ function createAppSettings() {
   let classPageFullWidth = $state<boolean>(initial.classPageFullWidth);
   let nameDisplayMode = $state<NameDisplayMode>(initial.nameDisplayMode);
   let taskStatMode = $state<TaskStatMode>(initial.taskStatMode);
+  // Globaler Bestehensgrenze-Fallback (% Punkteanteil, Default 50) — NICHT in localStorage,
+  // sondern in der serverseitigen app_settings-Tabelle (Seed Migration 0022), geladen über
+  // die generischen get_settings/set_setting-Commands (async, daher eigener Load beim Start).
+  let passFallbackPercent = $state<number>(DEFAULT_PASS_FALLBACK_PERCENT);
+  let passFallbackLoadPromise: Promise<void> | null = null;
+
+  /** Lädt den Fallback einmalig aus app_settings; fehlender/ungültiger Key -> Default 50. */
+  function loadPassFallbackPercent(): Promise<void> {
+    passFallbackLoadPromise ??= (async () => {
+      try {
+        const rows = await getSettings([PASS_FALLBACK_PERCENT_KEY]);
+        passFallbackPercent = parsePassFallbackPercent(rows[0]?.[1] ?? null);
+      } catch {
+        // Backend nicht erreichbar: mit Default arbeiten.
+        passFallbackPercent = DEFAULT_PASS_FALLBACK_PERCENT;
+      }
+    })();
+    return passFallbackLoadPromise;
+  }
+
+  /**
+   * Validiert (0..100, inklusive 0 und 100) und speichert den Fallback über set_setting
+   * (sofort, ohne Neustart). Liefert null bei Erfolg, sonst die Fehlermeldung — es wird
+   * dann nichts persistiert und der State nicht geändert.
+   */
+  async function savePassFallbackPercent(value: number): Promise<string | null> {
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      return "Der Fallback muss eine Zahl zwischen 0 und 100 sein (inklusive).";
+    }
+    await setSetting(PASS_FALLBACK_PERCENT_KEY, String(value));
+    passFallbackPercent = value;
+    return null;
+  }
 
   function persist() {
     if (!browser) return;
@@ -219,6 +274,11 @@ function createAppSettings() {
       taskStatMode = value;
       persist();
     },
+    get passFallbackPercent() {
+      return passFallbackPercent;
+    },
+    loadPassFallbackPercent,
+    savePassFallbackPercent,
   };
 }
 

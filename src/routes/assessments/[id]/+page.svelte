@@ -439,7 +439,13 @@
   );
   const kpis = $derived(
     overview
-      ? computeGradeKpis(kpiGrades, overview.scheme, effectiveSchemeThresholds, overview.rows.length)
+      ? computeGradeKpis(
+          kpiGrades,
+          overview.scheme,
+          effectiveSchemeThresholds,
+          overview.rows.length,
+          appSettings.passFallbackPercent,
+        )
       : null,
   );
   // Trennschärfe erst ab etwa 10 erfassten Schülern aussagekräftig — Kriterium ist der
@@ -459,7 +465,14 @@
   // (distributionAxis: min/max/step/kind, Reihenfolge „beste zuerst“, Zählung je Stufe,
   // failing-Flags an der Bestehensgrenze, Achsenbeschriftung) — keine hartkodierte 1..6/0,25-Achse.
   const spiegelAxis = $derived(
-    overview ? distributionAxis(overview.scheme, effectiveSchemeThresholds, gradeBuckets) : null,
+    overview
+      ? distributionAxis(
+          overview.scheme,
+          effectiveSchemeThresholds,
+          gradeBuckets,
+          appSettings.passFallbackPercent,
+        )
+      : null,
   );
 
   // Vom Löschen der Leistung betroffene Datensätze, direkt aus den geladenen Detaildaten

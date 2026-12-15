@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
+  import { appSettings } from "$lib/app-settings.svelte.js";
+  import { showToast } from "$lib/toast.svelte.js";
   import {
     addGradingScheme,
     deleteGradingScheme,
@@ -69,6 +71,34 @@
   let schemeToDelete = $state<GradingScheme | null>(null);
   let deleteOpen = $state(false);
   let deleteError = $state<string | null>(null);
+
+  // Globaler Bestehensgrenze-Fallback (% Punkteanteil) für Schemata ohne eigene
+  // Bestehensgrenze — Persistenz in app_settings (Key pass_fallback_percent, Migration 0022)
+  // über appSettings.savePassFallbackPercent; Default 50 %.
+  let passFallbackText = $state("");
+  let passFallbackError = $state<string | null>(null);
+
+  onMount(() => {
+    // Store ggf. nachladen (im Root-Layout schon geschehen) und Entwurf synchronisieren.
+    void appSettings.loadPassFallbackPercent().then(() => {
+      passFallbackText = formatNumDe(appSettings.passFallbackPercent);
+    });
+  });
+
+  /** Speichert den Fallback (onBlur/Enter): parst (deutsches Komma), validiert 0..100, Fehler inline. */
+  async function savePassFallback() {
+    const parsed = parseNum(passFallbackText);
+    if (parsed === null) {
+      passFallbackError = "Bitte eine Zahl zwischen 0 und 100 eingeben.";
+      return;
+    }
+    const error = await appSettings.savePassFallbackPercent(parsed);
+    passFallbackError = error;
+    if (error === null) {
+      passFallbackText = formatNumDe(appSettings.passFallbackPercent);
+      showToast(`Bestehensgrenze-Fallback gespeichert: ${formatNumDe(parsed)} %`);
+    }
+  }
 
   const kindOptions: { value: SchemeKind; label: string }[] = [
     { value: "grade", label: "Kleiner ist besser" },
@@ -319,6 +349,36 @@
     <Button size="sm" onclick={openCreateDialog}>
       <PlusIcon /> Schema anlegen
     </Button>
+  </div>
+  <div class="border-b p-3">
+    <div class="flex flex-col gap-1.5">
+      <Label for="pass-fallback-percent" class="text-xs text-muted-foreground">
+        Bestehensgrenze-Fallback (% Punkteanteil)
+      </Label>
+      <Input
+        id="pass-fallback-percent"
+        type="text"
+        inputmode="decimal"
+        bind:value={passFallbackText}
+        onblur={() => void savePassFallback()}
+        onkeydown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void savePassFallback();
+          }
+        }}
+        aria-label="Bestehensgrenze-Fallback in Prozent"
+        aria-describedby="pass-fallback-percent-helper"
+        aria-invalid={passFallbackError !== null}
+        class="h-8 w-28"
+      />
+      <p id="pass-fallback-percent-helper" class="text-xs text-muted-foreground">
+        Gilt für alle Schemata ohne eigene Bestehensgrenze; Standard 50 %
+      </p>
+      {#if passFallbackError}
+        <p role="alert" class="text-xs text-destructive">{passFallbackError}</p>
+      {/if}
+    </div>
   </div>
   <div class="flex flex-col gap-2 p-3">
     {#if loadError}

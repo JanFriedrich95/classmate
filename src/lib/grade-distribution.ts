@@ -43,13 +43,20 @@ export interface DistributionAxis {
 const EPS = 1e-9;
 
 /**
- * Bestehensgrenze des Schemas als Schema-Wert: `passing_value` (Migration 0020), falls
- * gesetzt; sonst Fallback über die 40-%-Regel (`valueFromPercent` bei 40 %) — identisch
- * zur bisherigen Backend-Bestehensquote. null nur bei nicht-endlichem Prozentwert.
+ * Bestehensgrenze des Schemas als Schema-Wert — Auflösungsreihenfolge:
+ * 1. `passing_value` (Migration 0020), falls gesetzt;
+ * 2. sonst Fallback: Schema-Wert bei `fallbackPercent` Prozent Punktzahl
+ *    (`valueFromPercent`, Default 50 % — globale Einstellung `pass_fallback_percent`,
+ *    Migration 0022).
+ * Der Fallback gilt bewusst NUR für Anzeige/KPIs im Frontend (Notenspiegel, Dot-Plot,
+ * Bestehensquote); das Backend (grading.rs is_passed) bleibt bei seiner None-Semantik
+ * („keine Aussage ohne passing_value“) und hat hier keinen Konsumenten.
+ * null nur bei nicht-endlichem Prozentwert.
  */
 export function schemePassMark(
   scheme: DistributionScheme,
   thresholds: readonly { value: number; min_percent: number }[],
+  fallbackPercent: number = 50,
 ): number | null {
   if (scheme.passing_value !== null && Number.isFinite(scheme.passing_value)) {
     return scheme.passing_value;
@@ -60,7 +67,7 @@ export function schemePassMark(
     scheme.min_value,
     scheme.max_value,
     [...thresholds],
-    40,
+    fallbackPercent,
   );
 }
 
@@ -79,11 +86,14 @@ export function isFailingValue(kind: SchemeKind, pass: number | null, value: num
  * max_value im Schritt `step`, beste zuerst. `counts` liefert die Schülerzahl je Wert
  * (z. B. die gradeBuckets der Route). Achsenbeschriftung etwa je halber Noteneinheit
  * (bei 0,25-Schritten jede 2. Stufe), mindestens aber erste und letzte Stufe.
+ * `fallbackPercent` (Default 50) geht an schemePassMark — globale Bestehensgrenze-Fallback-
+ * Einstellung für Schemata ohne eigenes `passing_value`.
  */
 export function distributionAxis(
   scheme: DistributionScheme,
   thresholds: readonly { value: number; min_percent: number }[],
   counts: readonly { grade: number; count: number }[],
+  fallbackPercent: number = 50,
 ): DistributionAxis {
   const { kind, min_value, max_value, step } = scheme;
   const n = Math.max(1, Math.round((max_value - min_value) / step) + 1);
@@ -91,7 +101,7 @@ export function distributionAxis(
   // Beste zuerst: grade -> aufsteigend (beste = kleinste Note links),
   // points -> absteigend (beste = meiste Punkte links).
   if (kind === "points") values.reverse();
-  const pass = schemePassMark(scheme, thresholds);
+  const pass = schemePassMark(scheme, thresholds, fallbackPercent);
   const every = Math.max(1, Math.round(0.5 / step));
   const steps: DistributionStep[] = values.map((v, i) => ({
     value: v,
