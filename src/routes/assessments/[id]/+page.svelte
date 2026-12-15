@@ -10,7 +10,6 @@
     errorMessage,
     examGradeAverage,
     examPointOverview,
-    getExamStatistics,
     getTaskStatistics,
     listClasses,
     listExamGrades,
@@ -33,7 +32,6 @@
     type ExamPointOverview,
     type ExamPointOverviewRow,
     type ExamPointOverviewTask,
-    type ExamStatistics,
     type Grade,
     type GradingScheme,
     type InputMode,
@@ -53,15 +51,15 @@
     schemeGradeBoundaries,
     schemeValueError,
     schemeValueForSumThresholds,
-    valueFromPercent,
   } from "$lib/grading-model.js";
   import { parseExamTaskList } from "$lib/exam-task-list.js";
+  import { distributionAxis } from "$lib/grade-distribution.js";
+  import { computeGradeKpis } from "$lib/exam-kpis.js";
   import { scoreColorBarClass, scoreColorClass } from "$lib/score-color.js";
   import {
     appSettings,
     CELL_FLASH_MS,
     LAST_ROW_HINT_MS,
-    type TaskStatMode,
   } from "$lib/app-settings.svelte.js";
   import { cn } from "$lib/utils.js";
   import { formatDe, formatPercentDe } from "$lib/utils/format.js";
@@ -106,12 +104,6 @@
   let examKinds = $state<ExamKind[]>([]);
   const assessmentKinds = $derived(examKinds.map((k) => k.name));
 
-  /** Wählbare Darstellungen der Aufgaben-Statistik (persistiert über appSettings). */
-  const taskStatModeOptions: { value: TaskStatMode; label: string }[] = [
-    { value: "absolute", label: "Ø Punkte" },
-    { value: "relative", label: "% von max" },
-  ];
-
   // Notenschlüssel: pro-Leistungs-Schwellen in Prozent; der Nenner für den Prozentwert ist
   // immer die Summe der Aufgaben-Maxima — exams.max_points wird nicht mehr gepflegt.
   // Die Umrechnung in den Notenwert läuft über das Schema der Klasse (overview.scheme).
@@ -127,12 +119,11 @@
   let assessmentMissing = $state(false);
   // Punkte-Übersicht: Aufgaben als Spalten, Schüler als Zeilen (eine Quelle für Raster, Notenspiegel, Statistik).
   let overview = $state<ExamPointOverview | null>(null);
-  // Kennzahlen der Leistung (exam_statistics, geht als Props an die KPI-Karten) und je Aufgabe
-  // (task_statistics, Kennzahl-Spalten der Aufgaben-Tabelle; Zuordnung per Index zur Aufgabenliste).
-  // Werden parallel geladen; eigener Fehlerzustand, damit Raster und Tabelle bei Fehler funktional bleiben.
-  let examStats = $state<ExamStatistics | null>(null);
+  // Kennzahl-Spalten der Aufgaben-Tabelle (task_statistics; Zuordnung per Index zur
+  // Aufgabenliste). Wird parallel geladen; eigener Fehlerzustand, damit Raster und
+  // KPI-Karten bei Fehler funktional bleiben. Die KPI-Karten selbst werden schema-agnostisch
+  // aus den vorhandenen Noten berechnet (computeGradeKpis, siehe kpis unten).
   let taskStatistics = $state<TaskStatistics[] | null>(null);
-  let statsLoading = $state(true);
   let statsError = $state<string | null>(null);
 
   // Durchschnittsleistung (input_mode 'average', Migration 0017): pro Schüler der
@@ -435,9 +426,25 @@
   });
   const maxBucketCount = $derived(Math.max(1, ...gradeBuckets.map((b) => b.count)));
   const mitgeschrieben = $derived(overview?.rows.filter((r) => r.grade !== null).length ?? 0);
+
+  // KPI-Block: schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis) —
+  // Ø/Median/Quote/sd numerisch aus der Notenliste, Fortschritt = Zeilen mit Note.
+  // Notenquelle je Erfassungsmodus: 'points' -> Zeilen der Punkte-Übersicht (r.grade —
+  // dieselbe Quelle wie „Mitgeschrieben“ und affectedGrades), 'average'/'direct' -> die
+  // grades-Zeilen der Leistung (avgEntries). Damit laufen KPIs und Fortschritt nie auseinander.
+  const kpiGrades = $derived(
+    assessment?.input_mode === "points"
+      ? (overview?.rows ?? []).map((r) => r.grade)
+      : avgEntries.map((g) => g.value),
+  );
+  const kpis = $derived(
+    overview
+      ? computeGradeKpis(kpiGrades, overview.scheme, effectiveSchemeThresholds, overview.rows.length)
+      : null,
+  );
   // Trennschärfe erst ab etwa 10 erfassten Schülern aussagekräftig — Kriterium ist der
-  // Erfassungsstand der Arbeit (progress.recorded aus getExamStatistics), keine eigene Zähllogik.
-  const fewRecorded = $derived(examStats !== null && examStats.progress.recorded < 10);
+  // Erfassungsstand der Arbeit (kpis.recorded), keine eigene Zähllogik.
+  const fewRecorded = $derived(kpis !== null && kpis.recorded < 10);
 
   // Darstellungsmodus des Notenspiegels: Balkendiagramm (Standard beim Laden) oder Dot-Plot.
   // Reiner UI-Zustand — bewusst nicht persistiert (kein localStorage).
@@ -448,41 +455,12 @@
   // Wert (konfigurierbar als Konstante).
   const SPIEGEL_CARD_HEIGHT_PX = 300;
 
-  // Feste X-Achse BEIDER Darstellungen: Notenstufen 1,0 bis 6,0 in 0,25-Schritten
-  // (bewusste Entscheidung — keine dynamischen Achsen, damit der Toggle zwischen Balken
-  // und Dot-Plot keinen Layout-Sprung erzeugt). Zählung je Stufe aus den gradeBuckets.
-  const SPIEGEL_MIN = 1;
-  const SPIEGEL_MAX = 6;
-  const SPIEGEL_STEP = 0.25;
-  const spiegelSteps = $derived(
-    Array.from(
-      { length: Math.round((SPIEGEL_MAX - SPIEGEL_MIN) / SPIEGEL_STEP) + 1 },
-      (_, i) => SPIEGEL_MIN + i * SPIEGEL_STEP,
-    ).map((g) => ({
-      grade: g,
-      count: gradeBuckets.find((b) => Math.abs(b.grade - g) < 1e-9)?.count ?? 0,
-    })),
+  // X-Achse BEIDER Notenspiegel-Darstellungen wird aus dem aktiven Schema abgeleitet
+  // (distributionAxis: min/max/step/kind, Reihenfolge „beste zuerst“, Zählung je Stufe,
+  // failing-Flags an der Bestehensgrenze, Achsenbeschriftung) — keine hartkodierte 1..6/0,25-Achse.
+  const spiegelAxis = $derived(
+    overview ? distributionAxis(overview.scheme, effectiveSchemeThresholds, gradeBuckets) : null,
   );
-
-  /** X-Achsenlabel einer Notensstufe (z. B. „1,0“, „1,25“, „6,0“). */
-  function spiegelAxisLabel(g: number): string {
-    return g.toFixed(2).replace(".", ",").replace(/0$/, "");
-  }
-
-  // Bestehensgrenze des aktiven Schemas (Schema-Wert bei 40 %) — identischer Wert wie die
-  // Bestehensquote-Karte (pass_rate aus exam_statistics); Basis für den „nicht bestanden“-Bereich.
-  const passGrade = $derived.by(() => {
-    const o = overview;
-    if (!o) return null;
-    return valueFromPercent(
-      o.scheme.kind,
-      o.scheme.rounding_mode,
-      o.scheme.min_value,
-      o.scheme.max_value,
-      effectiveSchemeThresholds,
-      40,
-    );
-  });
 
   // Vom Löschen der Leistung betroffene Datensätze, direkt aus den geladenen Detaildaten
   // (overview) abgeleitet — keine zusätzliche Query nötig. Noten mit exam_id entstehen genau
@@ -491,24 +469,6 @@
   const affectedTaskPoints = $derived(
     overview?.rows.reduce((acc, r) => acc + r.points.filter((p) => p !== null).length, 0) ?? null,
   );
-
-  // Darstellungsmodus der Aufgaben-Statistik (persistiert über appSettings, analog Namensformat).
-  const taskStatMode = $derived<TaskStatMode>(appSettings.taskStatMode);
-
-  // Aufgaben-Statistik: je Aufgabe der Durchschnitt der eingetragenen Punkte plus relative
-  // Performance (Ø / max_points in Prozent; null = keine Punkte erfasst oder max_points <= 0).
-  const taskStats = $derived.by(() => {
-    const o = overview;
-    if (!o) {
-      return [] as { task: ExamPointOverviewTask; avg: number | null; rel: number | null; count: number }[];
-    }
-    return o.tasks.map((task, i) => {
-      const values = o.rows.map((r) => r.points[i] ?? null).filter((p): p is number => p !== null);
-      const avg = values.length > 0 ? values.reduce((a, b) => a + b, 0) / values.length : null;
-      const rel = avg !== null && task.max_points > 0 ? (avg / task.max_points) * 100 : null;
-      return { task, avg, rel, count: values.length };
-    });
-  });
 
   /** Eine Zeile der Notenschlüssel-Tabelle (expandierter Collapsible-Bereich in der Bewertungsparameter-Card). */
   interface ThresholdTableRow {
@@ -543,11 +503,14 @@
   });
 
   // Erläuterung unter der Notenschlüssel-Tabelle (ersetzt den bisherigen Info-Icon-Tooltip).
+  // Schema-abhängig: beste/schlechteste Stufe und Schrittraster kommen aus dem Schema.
   const keyExplanation = $derived.by(() => {
     const o = overview;
     if (!o) return "";
     if (o.scheme.kind === "grade" && effectiveBoundaries) {
-      return `Die Note wird linear aus der Punktesumme berechnet: 1,0 ab ${formatNumDe(effectiveBoundaries[0])} %, 6,0 bis ${formatNumDe(effectiveBoundaries[1])} %. Zwischenwerte in 0,25-Schritten. Grenzen sind direkt in diesem Bereich änderbar.`;
+      const best = formatSchemeValue(o.scheme.kind, o.scheme.min_value);
+      const worst = formatSchemeValue(o.scheme.kind, o.scheme.max_value);
+      return `Die Note wird linear aus der Punktesumme berechnet: ${best} ab ${formatNumDe(effectiveBoundaries[0])} %, ${worst} bis ${formatNumDe(effectiveBoundaries[1])} %. Zwischenwerte in ${formatNumDe(o.scheme.step)}-Schritten. Grenzen sind direkt in diesem Bereich änderbar.`;
     }
     return `Die Notenpunkte werden über das Schema „${o.scheme.name}“ aus der Punktesumme berechnet (Prozentanteil → Wert laut Schwellentabelle).`;
   });
@@ -605,11 +568,6 @@
   function gradeBarClass(g: number | null): string | null {
     if (!appSettings.colorGrades) return null;
     return scoreColorBarClass(g, overview?.scheme ?? null);
-  }
-
-  /** Durchschnitt mit zwei Nachkommastellen (deutsches Komma). */
-  function formatAvg(n: number): string {
-    return (Math.round(n * 100) / 100).toFixed(2).replace(".", ",");
   }
 
   /** Ungerundeter Durchschnittswert mit genau zwei Dezimalstellen, deutsche Formatierung (z. B. „1,83“). */
@@ -716,9 +674,7 @@
       assessmentMissing = true;
       overview = null;
       gradeAverage = null;
-      examStats = null;
       taskStatistics = null;
-      statsLoading = false;
       statsError = null;
       return;
     }
@@ -752,9 +708,7 @@
       if (found === null) {
         overview = null;
         gradeAverage = null;
-        examStats = null;
         taskStatistics = null;
-        statsLoading = false;
         statsError = null;
         return;
       }
@@ -764,6 +718,8 @@
       overview = loadedOverview;
       rebuildDrafts();
       // Durchschnittsleistung: Durchschnitt je Schüler + alle Einzelnoten laden.
+      // Bei 'direct' genügt die reine Notenliste (avgEntries) als KPI-Notenquelle —
+      // die Punkte-Übersicht (overview) liefert dort keine Noten je Zeile.
       if (found.input_mode === "average") {
         const [loadedAvgRows, loadedAvgEntries] = await Promise.all([
           listExamOverview(found.id),
@@ -777,21 +733,24 @@
         batchDrafts = {};
         batchCaptured = new Set();
         editingGradeId = null;
+      } else if (found.input_mode === "direct") {
+        avgRows = [];
+        avgEntries = await listExamGrades(found.id);
+        avgError = null;
       } else {
         avgRows = [];
         avgEntries = [];
       }
       // Jede (Neu-)Ladung startet im View-Mode; der Edit-Mode ist reiner UI-Zustand.
       editMode = false;
-      // Statistik-Kennzahlen parallel zu den übrigen Kennzahlen laden (exam_statistics +
-      // task_statistics in EINEM Promise.all — keine sequentiellen Waterfalls). Eigener
-      // Fehlerzustand: bei Fehler bleiben Punkte-Raster und Aufgaben-Tabelle funktional,
+      // Kennzahl-Spalten der Aufgaben-Tabelle parallel zu den übrigen Kennzahlen laden
+      // (task_statistics in einem Promise.all — keine sequentiellen Waterfalls). Eigener
+      // Fehlerzustand: bei Fehler bleiben Punkte-Raster und KPI-Karten funktional,
       // die Kennzahl-Spalten zeigen dann „–“ plus Hinweistext.
-      statsLoading = true;
       statsError = null;
       const [statsResult, loadedGradeAverage, loadedHeaderPercent] = await Promise.all([
-        Promise.all([getExamStatistics(found.id), getTaskStatistics(found.id)]).then(
-          ([exam, tasks]) => ({ ok: true as const, exam, tasks }),
+        getTaskStatistics(found.id).then(
+          (tasks) => ({ ok: true as const, tasks }),
           (e) => ({ ok: false as const, message: errorMessage(e) }),
         ),
         // Gesamtnotendurchschnitt der Leistung (grades mit dieser exam_id, Backend-Rechnung).
@@ -801,20 +760,16 @@
       ]);
       if (seq !== loadSeq) return;
       if (statsResult.ok) {
-        examStats = statsResult.exam;
         taskStatistics = statsResult.tasks;
       } else {
-        examStats = null;
         taskStatistics = null;
         statsError = statsResult.message;
       }
-      statsLoading = false;
       gradeAverage = loadedGradeAverage;
       headerPercent = loadedHeaderPercent;
       error = null;
     } catch (e) {
       if (seq !== loadSeq) return;
-      statsLoading = false;
       error = errorMessage(e);
     }
   }
@@ -1489,8 +1444,14 @@
   />
 
   {#if isAverage}
-  <!-- KPI-Karten: Daten aus exam_statistics, in reload() geladen (ein Ladezustand). -->
-  <ExamStatisticsCards stats={examStats} loading={statsLoading} error={statsError} />
+  <!-- KPI-Karten: schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis). -->
+  <ExamStatisticsCards
+    {kpis}
+    scheme={overview?.scheme ?? null}
+    maxPoints={tasksMaxSum > 0 ? tasksMaxSum : null}
+    gradeAtHalfPoints={overview?.grade_at_half_points ?? null}
+    loading={overview === null}
+  />
 
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Durchschnittsleistung — mündliche Einzelnoten">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
@@ -1667,33 +1628,28 @@
         </ToggleGroup>
       </div>
       <div class="flex min-h-0 flex-1 flex-col p-3">
-        {#if overview && rows.length > 0}
+        {#if overview && spiegelAxis && rows.length > 0}
           {#if spiegelView === "dots"}
-            <GradeDistributionDotPlot
-              buckets={gradeBuckets}
-              gradeAverage={examStats?.grade_average ?? null}
-              passGrade={passGrade}
-              schemeKind={overview.scheme.kind}
-            />
+            <GradeDistributionDotPlot axis={spiegelAxis} gradeAverage={kpis?.average ?? null} />
           {:else}
-            <!-- Balkendiagramm: vertikale, schmale Balken auf der festen X-Achse
-                 1,0–6,0 in 0,25-Schritten (wie der Dot-Plot); Null-Stufen als dezente
-                 Markierung ohne Balken. -->
+            <!-- Balkendiagramm: vertikale, schmale Balken auf der schema-geleiteten X-Achse
+                 (min..max im Schema-Schritt, beste Stufe zuerst, wie der Dot-Plot);
+                 Null-Stufen als dezente Markierung ohne Balken. -->
             <div class="flex min-h-0 flex-1 flex-col">
               <div
                 class="flex min-h-0 flex-1 items-end gap-0.5 border-b border-muted-foreground/60"
                 aria-hidden="true"
               >
-                {#each spiegelSteps as step (step.grade)}
+                {#each spiegelAxis.steps as step (step.value)}
                   <div
                     class="flex h-full flex-1 items-end justify-center"
-                    title={`${spiegelAxisLabel(step.grade)}: ${step.count}`}
+                    title={`${step.label}: ${step.count}`}
                   >
                     {#if step.count > 0}
                       <div
                         class={cn(
                           "w-full max-w-5 rounded-t-[2px]",
-                          gradeBarClass(step.grade) ?? "bg-primary",
+                          gradeBarClass(step.value) ?? "bg-primary",
                         )}
                         style:height={`${Math.max(8, (step.count / maxBucketCount) * 100)}%`}
                       ></div>
@@ -1704,16 +1660,16 @@
                 {/each}
               </div>
               <div class="mt-1 flex gap-0.5" aria-hidden="true">
-                {#each spiegelSteps as step, i (step.grade)}
+                {#each spiegelAxis.steps as step (step.value)}
                   <span
                     class={cn(
                       "flex-1 text-center text-[9px] tabular-nums text-muted-foreground",
-                      // Nur jede halbe Note beschriften (1,0 / 1,5 / … / 6,0); die übrigen
-                      // Spalten bleiben als Platzhalter unsichtbar, damit das Raster steht.
-                      i % 2 !== 0 && "invisible",
+                      // Nicht beschriftete Stufen bleiben als Platzhalter unsichtbar,
+                      // damit das Raster steht (Achse liefert das labeled-Flag).
+                      !step.labeled && "invisible",
                     )}
                   >
-                    {spiegelAxisLabel(step.grade)}
+                    {step.label}
                   </span>
                 {/each}
               </div>
@@ -1728,9 +1684,15 @@
       </div>
     </section>
 
-    <!-- KPI-Karten: sieben Kennzahlen aus exam_statistics als kompakte Karten im Mini-Grid.
-         Die Daten werden in reload() geladen und kommen hier als Props (ein Ladezustand). -->
-    <ExamStatisticsCards stats={examStats} loading={statsLoading} error={statsError} />
+    <!-- KPI-Karten: sieben Kennzahlen, schema-agnostisch aus den vorhandenen Noten
+         berechnet (computeGradeKpis) — konsistent zu „Mitgeschrieben“. -->
+    <ExamStatisticsCards
+      {kpis}
+      scheme={overview?.scheme ?? null}
+      maxPoints={tasksMaxSum > 0 ? tasksMaxSum : null}
+      gradeAtHalfPoints={overview?.grade_at_half_points ?? null}
+      loading={overview === null}
+    />
   </div>
 
   <!-- Bewertungsparameter-Card mit Notenschlüssel als Collapsible (initial zugeklappt). -->
@@ -2092,78 +2054,15 @@
       {/if}
     </div>
   </section>
-
-  <!-- Aufgaben-Statistik: bleibt erhalten, weil ihre Spalte „Erfasst“ (Anzahl erfasster
-       Punkte je Aufgabe) von keiner Kennzahl-Spalte der Aufgabentabelle abgedeckt wird. -->
-  <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben-Statistik">
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
-      <h2 class="text-sm font-semibold">Aufgaben-Statistik</h2>
-      <div
-        class="inline-flex items-center rounded-md border bg-background p-0.5"
-        role="group"
-        aria-label="Darstellung der Aufgaben-Statistik"
-      >
-        {#each taskStatModeOptions as option (option.value)}
-          <button
-            type="button"
-            aria-pressed={taskStatMode === option.value}
-            class={cn(
-              "rounded-[min(var(--radius-md),8px)] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-              taskStatMode === option.value
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-            onclick={() => (appSettings.taskStatMode = option.value)}
-          >
-            {option.label}
-          </button>
-        {/each}
-      </div>
-    </div>
-    <div class="p-3">
-      {#if taskStats.length > 0}
-        <Table>
-          <TableHeader>
-            <TableRow class="hover:bg-transparent">
-              <TableHead class="h-8 px-2 text-xs">Aufgabe</TableHead>
-              <TableHead class="h-8 px-2 text-right text-xs">
-                {taskStatMode === "relative" ? "% von max" : "Ø Punkte"}
-              </TableHead>
-              <TableHead class="h-8 px-2 text-right text-xs">Erfasst</TableHead>
-              <TableHead class="h-8 px-2 text-right text-xs">Max</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {#each taskStats as stat (stat.task.id)}
-              <TableRow>
-                <TableCell class="px-2 py-1 whitespace-nowrap">
-                  {stat.task.nr}{stat.task.title ? ` — ${stat.task.title}` : ""}
-                </TableCell>
-                <TableCell class="px-2 py-1 text-right tabular-nums">
-                  {#if taskStatMode === "relative"}
-                    {stat.rel === null ? "–" : `${Math.round(stat.rel)} %`}
-                  {:else}
-                    {stat.avg === null ? "—" : formatAvg(stat.avg)}
-                  {/if}
-                </TableCell>
-                <TableCell class="px-2 py-1 text-right tabular-nums">
-                  {stat.count}/{rows.length}
-                </TableCell>
-                <TableCell class="px-2 py-1 text-right tabular-nums">
-                  {formatNum(stat.task.max_points)}
-                </TableCell>
-              </TableRow>
-            {/each}
-          </TableBody>
-        </Table>
-      {:else}
-        <p class="text-sm text-muted-foreground">Noch keine Aufgaben angelegt.</p>
-      {/if}
-    </div>
-  </section>
   {:else}
-  <!-- KPI-Karten: Daten aus exam_statistics, in reload() geladen (ein Ladezustand). -->
-  <ExamStatisticsCards stats={examStats} loading={statsLoading} error={statsError} />
+  <!-- KPI-Karten: schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis). -->
+  <ExamStatisticsCards
+    {kpis}
+    scheme={overview?.scheme ?? null}
+    maxPoints={tasksMaxSum > 0 ? tasksMaxSum : null}
+    gradeAtHalfPoints={overview?.grade_at_half_points ?? null}
+    loading={overview === null}
+  />
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Direkte Noteneingabe">
     <div class="border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Direkte Noteneingabe</h2>

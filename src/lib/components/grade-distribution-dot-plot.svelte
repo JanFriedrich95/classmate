@@ -1,38 +1,23 @@
 <script lang="ts">
-  import type { SchemeKind } from "$lib/ipc";
-
-  interface Bucket {
-    grade: number;
-    label: string;
-    count: number;
-  }
+  import { axisFraction, type DistributionAxis } from "$lib/grade-distribution.js";
 
   let {
-    buckets,
+    axis,
     gradeAverage,
-    passGrade,
-    schemeKind = "grade",
   }: {
-    /** Zähler je Notenstufe — dieselbe Datenquelle wie die Balkenansicht (gradeBuckets der Route). */
-    buckets: Bucket[];
-    /** Notendurchschnitt aus getExamStatistics (grade_average); null ohne erfasste Note. */
+    /**
+     * X-Achse des Notenspiegels, aus dem aktiven Schema abgeleitet (distributionAxis:
+     * min/max/step/kind, Reihenfolge „beste zuerst“, Zählung je Stufe, failing-Flags,
+     * Achsenbeschriftung). Keine Hartkodierung von 1..6/0,25.
+     */
+    axis: DistributionAxis;
+    /** Notendurchschnitt (KPI aus den vorhandenen Noten); null ohne erfasste Note. */
     gradeAverage: number | null;
-    /** Bestehensgrenze des aktiven Schemas (Schema-Wert bei 40 %) — identisch zur Bestehensquote-Karte. */
-    passGrade: number | null;
-    schemeKind?: SchemeKind;
   } = $props();
 
-  // Feste X-Achse: Notenstufen 1,0 bis 6,0 in 0,25-Schritten.
-  const MIN = 1;
-  const MAX = 6;
-  const STEP = 0.25;
-  const steps = $derived(
-    Array.from({ length: Math.round((MAX - MIN) / STEP) + 1 }, (_, i) => MIN + i * STEP),
-  );
-  // Zählung je Stufe aus den bestehenden Buckets (identische Zuordnung wie die Balkenansicht).
-  const counts = $derived(
-    steps.map((s) => buckets.find((b) => Math.abs(b.grade - s) < 1e-9)?.count ?? 0),
-  );
+  // Stufen und Zählung kommen komplett aus der Achse (beste Stufe zuerst, Index 0 links).
+  const steps = $derived(axis.steps);
+  const counts = $derived(steps.map((s) => s.count));
   const maxCount = $derived(Math.max(1, ...counts));
   const hasGrades = $derived(counts.some((c) => c > 0));
 
@@ -45,7 +30,8 @@
   const padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
-  const x = (g: number) => padL + ((g - MIN) / (MAX - MIN)) * plotW;
+  /** X-Position eines Schema-Werts: Anteil 0..1 (beste Stufe links) auf die Plotbreite. */
+  const x = (v: number) => padL + axisFraction(axis, v) * plotW;
 
   // Dot-Radius und vertikaler Abstand: die maximale Stapelhöhe skaliert auf die höchste Anzahl.
   const dotR = $derived(maxCount > 24 ? 3 : 4);
@@ -55,44 +41,31 @@
   /** Y-Position des i-ten Dots einer Stufe (i = 0 unten). */
   const yFor = (i: number) => padT + plotH - dotR - i * spacing;
 
-  /** Achsenlabel mit Komma: 1,0 / 1,25 / 1,5 … */
-  function fmtStep(s: number): string {
-    return s.toFixed(2).replace(".", ",").replace(/0$/, "");
-  }
-
   /** Ø-Label mit zwei Dezimalstellen und Komma (z. B. „Ø 3,17“). */
   function fmtAvg(n: number): string {
     return `Ø ${n.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   }
 
-  // „Nicht bestanden“: Notenstufen, die an der Bestehensgrenze nicht bestehen
-  // (grade: oberhalb der Grenze; points: unterhalb — identisch zu is_passing/pass_rate).
-  const isFailing = (s: number) =>
-    passGrade === null
-      ? false
-      : schemeKind === "points"
-        ? s < passGrade - 1e-9
-        : s > passGrade + 1e-9;
-  const failSteps = $derived(steps.filter(isFailing));
-  const halfSlot = $derived(plotW / (steps.length - 1) / 2);
+  // „Nicht bestanden“: alle failing-Stufen liegen als zusammenhängender Block an einem
+  // Achsenende (beste zuerst sortiert) — Rechteck von der ersten failing-Stufe bis zum Ende.
+  const failSteps = $derived(steps.filter((s) => s.failing));
+  const halfSlot = $derived(plotW / Math.max(1, steps.length - 1) / 2);
   const failRect = $derived(
     failSteps.length === 0
       ? null
       : {
-          x: x(failSteps[0]) - halfSlot,
-          width: x(MAX) + halfSlot - (x(failSteps[0]) - halfSlot),
+          x: x(failSteps[0].value) - halfSlot,
+          width: x(steps[steps.length - 1].value) + halfSlot - (x(failSteps[0].value) - halfSlot),
         },
   );
 
-  // Mittelwertlinie (Position auf den Achsenbereich 1,0..6,0 begrenzt).
-  const avgX = $derived(
-    gradeAverage === null ? null : x(Math.min(MAX, Math.max(MIN, gradeAverage))),
-  );
+  // Mittelwertlinie (Position über axisFraction auf den Achsenbereich begrenzt).
+  const avgX = $derived(gradeAverage === null ? null : x(gradeAverage));
   // Label-Anker: rechts der Mitte „end“, damit das Label nicht über die Dots läuft.
-  const avgAnchor = $derived(avgX !== null && avgX > x((MIN + MAX) / 2) ? "end" : "start");
+  const avgAnchor = $derived(avgX !== null && avgX > x((axis.min + axis.max) / 2) ? "end" : "start");
 
-  // Achsenbeschriftung je halber Note (Zwischenlabels reduziert; 1,0 und 6,0 immer sichtbar).
-  const labeledSteps = $derived(steps.filter((s) => Math.abs((s - MIN) / 0.5 - Math.round((s - MIN) / 0.5)) < 1e-9));
+  // Achsenbeschriftung: die Achse liefert pro Stufe das labeled-Flag (erste/letzte immer).
+  const labeledSteps = $derived(steps.filter((s) => s.labeled));
 </script>
 
 <svg viewBox="0 0 {W} {H}" class="h-auto w-full" role="img" aria-label="Notenspiegel als Dot-Plot">
@@ -110,23 +83,23 @@
     >nicht bestanden</text>
   {/if}
 
-  <!-- dezente vertikale Hilfslinien je halber Note -->
+  <!-- dezente vertikale Hilfslinien an den beschrifteten Stufen -->
   {#each labeledSteps as s}
-    <line x1={x(s)} y1={padT} x2={x(s)} y2={padT + plotH} stroke-width="1" class="stroke-muted-foreground/20" />
+    <line x1={x(s.value)} y1={padT} x2={x(s.value)} y2={padT + plotH} stroke-width="1" class="stroke-muted-foreground/20" />
   {/each}
 
-  <!-- X-Achse mit Notenstufen-Labels -->
+  <!-- X-Achse mit Stufen-Labels aus dem Schema -->
   <line x1={padL} y1={padT + plotH} x2={W - padR} y2={padT + plotH} stroke-width="1" class="stroke-muted-foreground/60" />
   {#each labeledSteps as s}
-    <text x={x(s)} y={padT + plotH + 15} text-anchor="middle" font-size="10" class="fill-muted-foreground tabular-nums">
-      {fmtStep(s)}
+    <text x={x(s.value)} y={padT + plotH + 15} text-anchor="middle" font-size="10" class="fill-muted-foreground tabular-nums">
+      {s.label}
     </text>
   {/each}
 
   <!-- Dots: pro Notenstufe ein Dot je Schüler, vertikal gestapelt -->
-  {#each steps as s, si}
+  {#each steps as s, si (s.value)}
     {#each Array.from({ length: counts[si] }) as _, i}
-      <circle cx={x(s)} cy={yFor(i)} r={dotR} class="fill-primary" />
+      <circle cx={x(s.value)} cy={yFor(i)} r={dotR} class="fill-primary" />
     {/each}
   {/each}
 
@@ -150,7 +123,7 @@
     >{fmtAvg(gradeAverage)}</text>
   {/if}
 
-  <!-- Leerer Zustand: Achse bleibt vollständig 1,0 bis 6,0, dezentrer Hinweis -->
+  <!-- Leerer Zustand: Achse bleibt vollständig schema-breit, dezenter Hinweis -->
   {#if !hasGrades}
     <text x={W / 2} y={padT + plotH / 2} text-anchor="middle" font-size="12" class="fill-muted-foreground">
       Noch keine Noten berechnet.

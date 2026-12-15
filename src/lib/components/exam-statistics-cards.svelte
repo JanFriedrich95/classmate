@@ -1,5 +1,9 @@
 <script lang="ts">
-  import type { ExamStatistics } from "$lib/ipc";
+  import type { GradingScheme } from "$lib/ipc";
+  import type { GradeKpis } from "$lib/exam-kpis.js";
+  import { formatSchemeValue } from "$lib/grading-model.js";
+  import { scoreColorTextClass } from "$lib/score-color.js";
+  import { appSettings } from "$lib/app-settings.svelte.js";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
   import { cn } from "$lib/utils.js";
@@ -7,77 +11,97 @@
   import InfoIcon from "@lucide/svelte/icons/info";
 
   /**
-   * KPI-Karten für die Leistungs-Detailansicht: sieben Kennzahlen aus
-   * getExamStatistics(examId) in einem kompakten ZWEISPALTIGEN Mini-Grid;
-   * die Karte „Erfassungsfortschritt“ (letzte) spannt über beide Spalten.
-   * Kompakte Kartenvariante (reduzierte Polsterung, kleinerer Wert-Font), aber
-   * Label, Wert, Formatierung, Info-Icons und Tooltips unverändert.
-   * Das Grid füllt die Höhe des umgebenden Blocks (h-full, auto-rows-fr), damit die
-   * KPI-Spalte genauso hoch ist wie die Notenspiegel-Card daneben.
-   * Reihenfolge konstant. overall_solution_rate wird bewusst nicht dargestellt.
-   * Die Daten kommen als Props von der Route (dort parallel zu task_statistics
-   * geladen — kein eigener Ladezustand hier). Fehlende Werte erscheinen als „–“;
-   * Ladezustand als Skeleton-Karten, Fehlerzustand als dezenter Hinweistext.
+   * KPI-Karten für die Leistungs-Detailansicht: sieben Kennzahlen in einem kompakten
+   * ZWEISPALTIGEN Mini-Grid; die Karte „Erfassungsfortschritt“ (letzte) spannt über beide
+   * Spalten. Die Werte kommen als Props von der Route — dort schema-agnostisch aus den
+   * vorhandenen Noten (overview.rows bzw. grades-Liste) berechnet (computeGradeKpis), nie
+   * aus einem hartkodierten 1-6-/0,25-Modell. Fehlende Werte erscheinen als „–“.
+   * Notenwert-Karten (Ø, Median, Note bei 50 %) werden über scoreColorTextClass mit dem
+   * aktiven Schema eingefärbt (nur wenn colorGrades aktiv ist).
+   * Ladezustand als Skeleton-Karten. overall_solution_rate wird bewusst nicht dargestellt.
    */
   let {
-    stats,
+    kpis,
+    scheme,
+    maxPoints,
+    gradeAtHalfPoints,
     loading,
-    error,
-  }: { stats: ExamStatistics | null; loading: boolean; error: string | null } = $props();
+  }: {
+    /** KPI-Block aus computeGradeKpis (Noten der Leistung + Schema); null während des Ladens. */
+    kpis: GradeKpis | null;
+    /** Aktives Notenschema der Klasse (Formatierung + Farbskala). */
+    scheme: GradingScheme | null;
+    /** Summe der Aufgaben-Maxima (Anzeige „Maximalpunktzahl“); null ohne Aufgaben. */
+    maxPoints: number | null;
+    /** „Note bei 50 %“ aus der Punkte-Übersicht; null ohne Punktesystem. */
+    gradeAtHalfPoints: number | null;
+    loading: boolean;
+  } = $props();
 
   const DASH = "–";
+
+  /** Textfarbe eines Notenwerts gemäß Schema (colorGrades aus), null = keine Färbung. */
+  function kpiColor(value: number | null): string | null {
+    if (!appSettings.colorGrades) return null;
+    return scoreColorTextClass(value, scheme);
+  }
 
   interface CardDef {
     label: string;
     value: string;
+    valueClass?: string | null;
     tooltip?: string;
     progress?: { recorded: number; total: number };
   }
 
   const cards = $derived.by((): CardDef[] => {
-    const s = stats;
+    const k = kpis;
+    const kind = scheme?.kind ?? "grade";
     return [
       {
         label: "Notendurchschnitt",
-        value: s?.grade_average != null ? formatDe(s.grade_average, 2) : DASH,
+        value: k?.average != null ? formatDe(k.average, 2) : DASH,
+        valueClass: kpiColor(k?.average ?? null),
         tooltip: "Arithmetisches Mittel aller erfassten Noten.",
       },
       {
         label: "Median der Noten",
-        value: s?.grade_median != null ? formatDe(s.grade_median, 2) : DASH,
+        value: k?.median != null ? formatDe(k.median, 2) : DASH,
+        valueClass: kpiColor(k?.median ?? null),
         tooltip:
           "Mittlerer Wert der sortierten Noten. Eine Hälfte der Klasse liegt darüber, die andere darunter. Unempfindlich gegenüber Ausreißern.",
       },
       {
         label: "Bestehensquote",
-        value: s?.pass_rate != null ? formatPercentDe(s.pass_rate) : DASH,
-        tooltip: "Anteil der Schüler auf oder unter der Bestehensgrenze des Notenschlüssels.",
+        value: k?.passRate != null ? formatPercentDe(k.passRate) : DASH,
+        tooltip: "Anteil der Schüler, die an der Bestehensgrenze des Notenschemas bestehen.",
       },
       {
         label: "Standardabweichung",
-        value: s?.grade_std_dev != null ? formatDe(s.grade_std_dev, 2) : DASH,
+        value: k?.stdDev != null ? formatDe(k.stdDev, 2) : DASH,
         tooltip:
           "Zeigt, wie stark die Noten um den Durchschnitt streuen. Klein: die Klasse liegt eng beieinander. Groß: die Leistungen gehen weit auseinander.",
       },
       {
         label: "Note bei 50 %",
-        value: s?.grade_at_half_points != null ? formatDe(s.grade_at_half_points, 2) : DASH,
-        tooltip: "Note, die exakt die Hälfte der Maximalpunkte ergibt.",
+        value: gradeAtHalfPoints != null ? formatSchemeValue(kind, gradeAtHalfPoints) : DASH,
+        valueClass: kpiColor(gradeAtHalfPoints),
+        tooltip: "Notenwert, der exakt die Hälfte der erreichbaren Punkte ergibt.",
       },
       {
         label: "Maximalpunktzahl",
-        value: s?.max_points != null ? `${Math.round(s.max_points)} P` : DASH,
+        value: maxPoints != null ? `${Math.round(maxPoints)} P` : DASH,
       },
       {
         label: "Erfassungsfortschritt",
-        value: s ? `${s.progress.recorded}/${s.progress.total}` : DASH,
-        progress: s?.progress,
+        value: k ? `${k.recorded}/${k.total}` : DASH,
+        progress: k ? { recorded: k.recorded, total: k.total } : undefined,
       },
     ];
   });
 </script>
 
-{#if loading}
+{#if loading || kpis === null}
   <div class="grid h-full auto-rows-fr grid-cols-2 gap-2" aria-label="Kennzahlen werden geladen">
     {#each Array(7) as _, i (i)}
       <div class={cn("rounded-md border bg-background p-2.5", i === 6 && "col-span-2")}>
@@ -86,8 +110,6 @@
       </div>
     {/each}
   </div>
-{:else if error}
-  <p class="text-sm text-muted-foreground">Kennzahlen konnten nicht geladen werden.</p>
 {:else}
   <div class="grid h-full auto-rows-fr grid-cols-2 gap-2" aria-label="Kennzahlen der Leistung">
     {#each cards as card, i (card.label)}
@@ -110,7 +132,7 @@
             </Tooltip.Root>
           {/if}
         </div>
-        <div class="mt-0.5 text-base font-semibold tabular-nums">{card.value}</div>
+        <div class={cn("mt-0.5 text-base font-semibold tabular-nums", card.valueClass)}>{card.value}</div>
         {#if card.progress}
           {@const p = card.progress}
           <div
