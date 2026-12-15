@@ -124,18 +124,31 @@ function pct(row: PercentRow): number {
   eqNum("Neu berechnen: 1 -> 0", pct(recalculated[18]), WORST_PERCENT);
 }
 
-// --- Grenzfall: Schrittweite teilt (max-min) nicht ohne Rest (1–10, Schritt 3) ---
+// --- Teilbarkeit (Spiegel von valid_scheme_input im Backend): (max-min) muss glatt durch step teilbar sein ---
 {
-  eqNum("1–10/3: Zeilenzahl = round(9/3)+1 = 4", tableRowCount(1, 10, 3), 4);
-  eqArr("1–10/3 points: 10, 7, 4, 1 (keine Phantom-Zeile)", tableValues(1, 10, 3, "points"), [10, 7, 4, 1]);
-  eqNum("1–10/4: Zeilenzahl = round(9/4)+1 = 3", tableRowCount(1, 10, 4), 3);
-  eqArr("1–10/4 points: 9, 5, 1 (letzter Wert = min+(n-1)*step)", tableValues(1, 10, 4, "points"), [9, 5, 1]);
+  check(
+    "0–10/3: Teilbarkeitsfehler (Wortlaut wie Backend)",
+    (scaleErrorOf(0, 10, 3) ?? "").includes("glatt durch die Schrittweite teilbar"),
+  );
+  check("1–10/4: Teilbarkeitsfehler", (scaleErrorOf(1, 10, 4) ?? "").includes("glatt durch die Schrittweite teilbar"));
+  check("1–10/3: 9/3 = 3 glatt teilbar -> kein Fehler", scaleErrorOf(1, 10, 3) === null);
+  check("1–10/0,5: teilbar -> kein Fehler", scaleErrorOf(1, 10, 0.5) === null);
+  check("0–99/1: teilbar -> kein Fehler", scaleErrorOf(0, 99, 1) === null);
+  check("1–6/0,25: teilbar -> kein Fehler (Dialog-Vorbelegung)", scaleErrorOf(1, 6, 0.25) === null);
+}
+
+// --- tableRowCount/tableValues nur für gültige (teilbare) Eingaben dokumentiert ---
+{
+  check("0–12/3: gültige Eingabe", scaleErrorOf(0, 12, 3) === null);
+  eqNum("0–12/3: Zeilenzahl = 12/3+1 = 5", tableRowCount(0, 12, 3), 5);
+  eqArr("0–12/3 points: 12, 9, 6, 3, 0", tableValues(0, 12, 3, "points"), [12, 9, 6, 3, 0]);
+  check("1–10/0,5: gültige Eingabe", scaleErrorOf(1, 10, 0.5) === null);
+  eqNum("1–10/0,5: Zeilenzahl = 18+1 = 19", tableRowCount(1, 10, 0.5), 19);
 }
 
 // --- Obergrenze 100 Zeilen ---
 {
   eqNum("0–99/1: 100 Zeilen erlaubt", tableRowCount(0, 99, 1), MAX_TABLE_ROWS);
-  check("0–99/1: kein Fehler", scaleErrorOf(0, 99, 1) === null);
   eqNum("0–100/1: 101 Zeilen", tableRowCount(0, 100, 1), 101);
   check("0–100/1: Fehler ‚Zu viele Stufen‘", (scaleErrorOf(0, 100, 1) ?? "").includes("Zu viele Stufen"));
   check("min >= max: Fehler", scaleErrorOf(6, 1, 0.25) !== null);

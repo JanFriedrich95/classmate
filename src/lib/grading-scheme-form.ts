@@ -42,10 +42,22 @@ export function tableRowCount(min: number, max: number, step: number): number {
   return Math.round((max - min) / step) + 1;
 }
 
-/** Skalenprüfung für die Tabelle: min < max, Schritt > 0, höchstens MAX_TABLE_ROWS Zeilen. */
+/**
+ * Skalenprüfung für die Tabelle: min < max, Schritt > 0, (max - min) glatt durch step
+ * teilbar, höchstens MAX_TABLE_ROWS Zeilen.
+ *
+ * BEWUSSTER SPIEGEL der Backend-Validierung valid_scheme_input
+ * (src-tauri/src/commands/mod.rs): Bei Änderung der Backend-Regel BEIDE Stellen anpassen.
+ * Die Teilbarkeitsprüfung samt Toleranz 1e-6 und Fehlerwortlaut ist identisch zum Backend,
+ * damit der Dialog den Fehler inline anzeigt statt erst beim Speichern zu scheitern.
+ */
 export function scaleErrorOf(min: number, max: number, step: number): string | null {
   if (!(min < max)) return "Der Minimalwert muss kleiner als der Maximalwert sein.";
   if (!(step > 0)) return "Die Schrittweite muss größer als 0 sein.";
+  const steps = (max - min) / step;
+  if (Math.abs(steps - Math.round(steps)) > 1e-6) {
+    return "Der Abstand von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein.";
+  }
   if (tableRowCount(min, max, step) > MAX_TABLE_ROWS) return `Zu viele Stufen (max. ${MAX_TABLE_ROWS}).`;
   return null;
 }

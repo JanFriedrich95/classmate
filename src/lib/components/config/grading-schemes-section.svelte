@@ -137,19 +137,8 @@
     return Number.isFinite(n) ? n : null;
   }
 
-  /**
-   * Teilbarkeitsprüfung (Spiegel der Backend-Validierung in add_grading_scheme): Der Abstand
-   * von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein, sonst lehnt
-   * das Backend das Speichern ab.
-   */
-  function divisibilityErrorOf(min: number, max: number, step: number): string | null {
-    const steps = (max - min) / step;
-    if (Math.abs(steps - Math.round(steps)) > 1e-6) {
-      return "Der Abstand von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein.";
-    }
-    return null;
-  }
-
+  // scaleErrorOf (grading-scheme-form.ts) spiegelt die Backend-Validierung valid_scheme_input
+  // inkl. Teilbarkeitsprüfung — bei Fehler wird die Tabelle nicht generiert (error ? [] : ...).
   let parsedScale = $derived.by(() => {
     const min = parseNum(formMinText);
     const max = parseNum(formMaxText);
@@ -157,7 +146,7 @@
     if (min === null || max === null || step === null) {
       return { error: "Minimalwert, Maximalwert und Schrittweite sind Pflichtfelder.", values: [] as number[] };
     }
-    const error = scaleErrorOf(min, max, step) ?? divisibilityErrorOf(min, max, step);
+    const error = scaleErrorOf(min, max, step);
     return { error, values: error ? [] : tableValues(min, max, step, formKind) };
   });
   let scaleError = $derived(parsedScale.error);
