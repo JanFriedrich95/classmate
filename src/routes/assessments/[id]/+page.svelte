@@ -1634,10 +1634,12 @@
           {:else}
             <!-- Balkendiagramm: vertikale, schmale Balken auf der schema-geleiteten X-Achse
                  (min..max im Schema-Schritt, beste Stufe zuerst, wie der Dot-Plot);
-                 Null-Stufen als dezente Markierung ohne Balken. -->
+                 Null-Stufen als dezente Markierung ohne Balken. Die Plot-Zeile hat eine
+                 feste Höhe (h-44): Prozent-Höhen der Balken brauchen eine definite Höhe —
+                 in der flex-1/min-h-0-Kette kollabieren sie sonst auf 0. -->
             <div class="flex min-h-0 flex-1 flex-col">
               <div
-                class="flex min-h-0 flex-1 items-end gap-0.5 border-b border-muted-foreground/60"
+                class="flex h-44 shrink-0 items-end gap-0.5 border-b border-muted-foreground/60"
                 aria-hidden="true"
               >
                 {#each spiegelAxis.steps as step (step.value)}
