@@ -12,6 +12,15 @@
     type SchemeKind,
   } from "$lib/ipc";
   import { formatNumDe, isValidSchemeValue, schemeScaleLabel } from "$lib/grading-model.js";
+  import {
+    distributeIntoEmptyCells,
+    parsePastedNumbers,
+    recalculateRows,
+    rowsFromValues,
+    scaleErrorOf,
+    tableValues,
+    type PercentRow,
+  } from "$lib/grading-scheme-form.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
@@ -51,7 +60,10 @@
   let formRounding = $state<RoundingMode>("none");
   let formPassingText = $state("");
   // Prozent-Entwürfe der Umrechnungstabelle, je Schema-Wert (Wert-Spalte ist read-only).
-  let percentDrafts = $state<{ value: number; text: string }[]>([]);
+  let percentDrafts = $state<PercentRow[]>([]);
+  // „Neu berechnen“: Inline-Bestätigung (einmalig pro Dialog-Öffnung), dann direkt ausführbar.
+  let recalcPending = $state(false);
+  let recalcArmed = $state(false);
 
   // Lösch-Kandidat für den Bestätigungsdialog.
   let schemeToDelete = $state<GradingScheme | null>(null);
@@ -95,54 +107,17 @@
     return Number.isFinite(n) ? n : null;
   }
 
-  /** Hartrate für die Anzahl der Stufen der Umrechnungstabelle. */
-  const MAX_STALE_STEPS = 100;
-
-  /** Skalenprüfung (Spiegel der Backend-Validierung in add_grading_scheme). */
-  function scaleErrorOf(min: number, max: number, step: number): string | null {
-    if (!(min < max)) return "Der Minimalwert muss kleiner als der Maximalwert sein.";
-    if (!(step > 0)) return "Die Schrittweite muss größer als 0 sein.";
+  /**
+   * Teilbarkeitsprüfung (Spiegel der Backend-Validierung in add_grading_scheme): Der Abstand
+   * von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein, sonst lehnt
+   * das Backend das Speichern ab.
+   */
+  function divisibilityErrorOf(min: number, max: number, step: number): string | null {
     const steps = (max - min) / step;
     if (Math.abs(steps - Math.round(steps)) > 1e-6) {
       return "Der Abstand von Minimal- zu Maximalwert muss glatt durch die Schrittweite teilbar sein.";
     }
-    if (Math.round(steps) + 1 > MAX_STALE_STEPS) return "Zu viele Stufen (max. 100).";
     return null;
-  }
-
-  /**
-   * Werte der Skala von min bis max in Schrittweite (inklusive Endwerte), beste zuerst
-   * (grade: kleinster Wert zuerst, points: größter zuerst). Epsilon-Bereinigung gegen
-   * Fließkomma-Akkumulation (siehe PERCENT_EPS in grading-model.ts).
-   */
-  function scaleValuesOf(min: number, max: number, step: number, kind: SchemeKind): number[] {
-    const n = Math.round((max - min) / step);
-    const values: number[] = [];
-    for (let i = 0; i <= n; i++) {
-      values.push(Number((min + i * step).toFixed(10)));
-    }
-    values.sort((a, b) => (kind === "grade" ? a - b : b - a));
-    return values;
-  }
-
-  /**
-   * Mappt Prozent-Entwürfe auf neue Skalenwerte: Zeilen mit gleichem Wert behalten ihren
-   * (nicht-leeren) Prozentwert, vorher leere Zeilen bleiben leer, brandneue Zeilen werden
-   * linear vorbelegt (bester Wert 95 %, schlechtester 0 %).
-   */
-  function remapDrafts(
-    values: number[],
-    prev: { value: number; text: string }[],
-    prefillNew: boolean,
-  ): { value: number; text: string }[] {
-    return values.map((v, i) => {
-      const existing = prev.find((p) => Math.abs(p.value - v) <= 1e-9);
-      if (existing) return { value: v, text: existing.text };
-      if (!prefillNew) return { value: v, text: "" };
-      const n = values.length;
-      const p = n <= 1 ? 95 : 95 - (95 * i) / (n - 1);
-      return { value: v, text: formatNumDe(p, 2) };
-    });
   }
 
   let parsedScale = $derived.by(() => {
@@ -152,20 +127,51 @@
     if (min === null || max === null || step === null) {
       return { error: "Minimalwert, Maximalwert und Schrittweite sind Pflichtfelder.", values: [] as number[] };
     }
-    const error = scaleErrorOf(min, max, step);
-    return { error, values: error ? [] : scaleValuesOf(min, max, step, formKind) };
+    const error = scaleErrorOf(min, max, step) ?? divisibilityErrorOf(min, max, step);
+    return { error, values: error ? [] : tableValues(min, max, step, formKind) };
   });
   let scaleError = $derived(parsedScale.error);
   let scaleValues = $derived(parsedScale.values);
 
-  // Bei Metadaten-Änderung: Prozent-Entwürfe nach Schema-Wert remappen (untracked, damit
-  // eigene Schreibzugriffe den Effekt nicht erneut auslösen).
+  // Bei Metadaten-Änderung (min/max/step/kind): nur die Wert-Spalte wird neu erzeugt (best-first
+  // sortiert). Bestehende Prozentwerte werden über den kanonischen Wert-Schlüssel erhalten und
+  // nie überschrieben; neue Zeilen bleiben leer. „Neu berechnen“ ist der explizite Weg zum
+  // Neuberechnen. untracked, damit eigene Schreibzugriffe den Effekt nicht erneut auslösen.
   $effect(() => {
     const values = scaleValues;
-    if (values.length === 0) return;
     const prev = untrack(() => percentDrafts);
-    percentDrafts = remapDrafts(values, prev, true);
+    percentDrafts = rowsFromValues(values, prev);
   });
+
+  /**
+   * „Neu berechnen“: füllt alle Prozentzellen linear neu (bester Wert 95 %, schlechtester 0 %).
+   * Vor dem ersten Überschreiben pro Dialog-Öffnung wird inline bestätigt (recalcPending);
+   * danach (recalcArmed) läuft der Klick direkt durch.
+   */
+  function handleRecalculate() {
+    if (!recalcArmed) {
+      if (!recalcPending) {
+        recalcPending = true;
+        return;
+      }
+      recalcArmed = true;
+    }
+    recalcPending = false;
+    percentDrafts = recalculateRows(percentDrafts);
+  }
+
+  /**
+   * Paste in die Prozentspalte: Bei mehreren Werten im Clipboard (mehrzeilig/kommagetrennt)
+   * werden sie ab der Paste-Zeile nach unten in leere Zellen verteilt; bei einem einzelnen Wert
+   * bleibt das normale Einfügen in die Zelle unverändert.
+   */
+  function handlePercentPaste(event: ClipboardEvent, index: number) {
+    const raw = event.clipboardData?.getData("text/plain") ?? "";
+    const values = parsePastedNumbers(raw);
+    if (values.length <= 1) return;
+    event.preventDefault();
+    percentDrafts = distributeIntoEmptyCells(percentDrafts, index, values);
+  }
 
   function openCreateDialog() {
     editingId = null;
@@ -176,8 +182,10 @@
     formStepText = "0,25";
     formRounding = "none";
     formPassingText = "";
-    // Vorbelegung: linear von 95 % (beste Note) bis 0 % (schlechteste).
-    percentDrafts = remapDrafts(scaleValuesOf(1, 6, 0.25, "grade"), [], true);
+    // Vorbelegung für den leeren Dialog: lineare Interpolation 95 % (beste) bis 0 % (schlechteste).
+    percentDrafts = recalculateRows(rowsFromValues(tableValues(1, 6, 0.25, "grade")));
+    recalcPending = false;
+    recalcArmed = false;
     formError = null;
     tableError = null;
     passingError = null;
@@ -193,14 +201,16 @@
     formStepText = formatNumDe(scheme.step);
     formRounding = scheme.rounding_mode;
     formPassingText = scheme.passing_value === null ? "" : formatNumDe(scheme.passing_value);
-    // Gespeicherte Schwellen nach Wert gemappt; fehlende Werte bleiben leer, Werte außerhalb
-    // der Skala werden verworfen (der Effekt remappt nur, weil alle Skalenwerte abgedeckt sind).
-    const values = scaleValuesOf(scheme.min_value, scheme.max_value, scheme.step, scheme.kind);
+    // Gespeicherte Schwellen nach kanonischem Wert-Schlüssel in die generierten Zeilen mappen;
+    // fehlende Werte bleiben leer, Werte außerhalb [min, max] werden verworfen.
+    const values = tableValues(scheme.min_value, scheme.max_value, scheme.step, scheme.kind);
     const stored = scheme.thresholds.map((t) => ({
       value: t.value,
       text: formatNumDe(t.min_percent),
     }));
-    percentDrafts = remapDrafts(values, stored, false);
+    percentDrafts = rowsFromValues(values, stored);
+    recalcPending = false;
+    recalcArmed = false;
     formError = null;
     tableError = null;
     passingError = null;
@@ -358,8 +368,10 @@
       <Dialog.Title>{editingId === null ? "Notenschema anlegen" : "Notenschema bearbeiten"}</Dialog.Title>
       <Dialog.Description>
         Bewertungssystem mit Skala (Minimalwert, Maximalwert, Schrittweite). Die Umrechnungstabelle
-        wird aus der Skala erzeugt; die Schwellen-Prozentwerte müssen streng monoton sein (bei
-        Notenpunkten mit steigendem Wert steigend, bei Noten fallend) und liegen zwischen 0 und 100.
+        wird aus der Skala erzeugt; übernommene Prozentwerte bleiben bei Skalen-Änderungen erhalten,
+        „Neu berechnen“ füllt alle Zellen linear von 95 % (bester Wert) bis 0 % (schlechtester Wert).
+        Die Schwellen-Prozentwerte müssen streng monoton sein (bei Notenpunkten mit steigendem Wert
+        steigend, bei Noten fallend) und liegen zwischen 0 und 100.
       </Dialog.Description>
     </Dialog.Header>
     <form class="flex flex-col gap-3" onsubmit={handleSave}>
@@ -425,7 +437,31 @@
       </div>
 
       <div class="flex flex-col gap-1.5">
-        <span class="text-xs text-muted-foreground">Umrechnungstabelle (Wert ab Prozentanteil)</span>
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs text-muted-foreground">Umrechnungstabelle (Wert ab Prozentanteil)</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            class="h-7"
+            disabled={scaleError !== null || percentDrafts.length === 0}
+            onclick={handleRecalculate}
+          >
+            Neu berechnen
+          </Button>
+        </div>
+        {#if recalcPending}
+          <p role="alert" class="flex flex-wrap items-center gap-x-1 text-xs text-amber-600">
+            Alle Prozentzellen werden neu befüllt (linear von 95 % bis 0 %) — bestehende Eingaben
+            werden überschrieben.
+            <Button type="button" variant="link" size="sm" class="h-auto p-0" onclick={handleRecalculate}>
+              Ja, alle überschreiben
+            </Button>
+            <Button type="button" variant="link" size="sm" class="h-auto p-0" onclick={() => (recalcPending = false)}>
+              Abbrechen
+            </Button>
+          </p>
+        {/if}
         {#if scaleError}
           <p role="alert" class="text-xs text-destructive">{scaleError}</p>
         {:else}
@@ -438,7 +474,7 @@
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {#each percentDrafts as row (row.value)}
+                {#each percentDrafts as row, i (row.key)}
                   <TableRow>
                     <TableCell class="px-2 py-0.5 text-sm whitespace-nowrap">{formatNumDe(row.value)}</TableCell>
                     <TableCell class="px-2 py-0.5">
@@ -446,6 +482,7 @@
                         type="text"
                         inputmode="decimal"
                         bind:value={row.text}
+                        onpaste={(e) => handlePercentPaste(e, i)}
                         placeholder="0–100"
                         aria-label={`Minimaler Prozentanteil für Wert ${formatNumDe(row.value)}`}
                         class="h-7"
