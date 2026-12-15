@@ -85,8 +85,8 @@
       />
     {:else}
       <p class="text-sm text-muted-foreground">
-        Schema „{scheme?.name ?? "…"}“ (Notenpunkte): KMK-Tabelle, nicht übersteuerbar — siehe
-        Notenschlüssel unten.
+        Schema „{scheme?.name ?? "…"}“ (Notenpunkte): Umrechnung über die Schwellen des
+        Prozentanteils, nicht übersteuerbar — siehe Notenschlüssel unten.
       </p>
     {/if}
     {#if keyError}

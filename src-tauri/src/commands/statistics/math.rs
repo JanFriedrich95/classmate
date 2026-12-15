@@ -62,7 +62,7 @@ pub fn sample_std_dev(values: &[f64]) -> Option<f64> {
 
 /// Bestehensgrenze aus dem aktiven Notenschema: der Schema-Wert, den das Schema bei
 /// exakt 40 % der Maximalpunktzahl vergibt (über dessen Schwellentabelle, nicht hart
-/// kodiert — Seed „Noten (1-6)“ und KMK liefern beide 4,0). Liefert `None` nur bei
+/// kodiert — Seed „Noten (1-6)“ und die Punkte-Schemata liefern beide 4,0). Liefert `None` nur bei
 /// nicht-endlichem Prozentwert (fachlich ausgeschlossen).
 pub fn pass_threshold(
     kind: SchemeKind,
@@ -282,7 +282,7 @@ mod tests {
             .collect()
     }
 
-    /// KMK-Standardtabelle (0-15 Punkte), wie in Migration 0006 geseeded.
+    /// Standardtabelle 0-15 Punkte, wie in Migration 0006 geseeded.
     fn kmk_thresholds() -> Vec<(f64, f64)> {
         vec![
             (15.0, 95.0),
@@ -368,7 +368,7 @@ mod tests {
             &noten_thresholds(),
         );
         assert_eq!(t, Some(4.0));
-        // KMK: 40 % -> exakt 4 Punkte (Grenze inklusiv).
+        // Punktetabelle: 40 % -> exakt 4 Punkte (Grenze inklusiv).
         let p = pass_threshold(
             SchemeKind::Points,
             RoundingMode::None,

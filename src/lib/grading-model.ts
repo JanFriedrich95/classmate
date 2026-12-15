@@ -7,7 +7,7 @@ import type { GradingScheme, RoundingMode, SchemeKind } from "$lib/ipc";
 /** Epsilon für Schwellenvergleiche (siehe PERCENT_EPS in grading.rs). */
 const PERCENT_EPS = 1e-9;
 
-/** Rundet den Prozentwert vor der Schwellenabfrage (BW: aufrunden). */
+/** Rundet den Prozentwert vor der Schwellenabfrage auf ('ceil'). */
 export function roundPercent(mode: RoundingMode, percent: number): number {
   if (!Number.isFinite(percent)) return percent;
   return mode === "ceil" ? Math.ceil(percent) : percent;

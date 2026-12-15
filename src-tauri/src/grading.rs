@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 
 /// Richtung eines Notenschemas. Bestimmt die Richtungslogik für Sortierung, Farbskala
 /// und Anzeige: Bei 'grade' (Noten 1-6) ist der KLEINERE Wert besser (1 = Bestnote),
-/// bei 'points' (Notenpunkte 15-0, KMK) ist der GRÖSSERE Wert besser (15 = Bestnote).
+/// bei 'points' (Notenpunkte 15-0) ist der GRÖSSERE Wert besser (15 = Bestnote).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SchemeKind {
@@ -153,8 +153,8 @@ pub fn average_grade(values: &[f64]) -> Option<f64> {
     Some(raw)
 }
 
-/// Rundung des Prozentwerts VOR der Schwellenabfrage. 'ceil' rundet auf (BW-Sonderfall:
-/// 26,6 % -> 27 %), 'none' lässt den Wert unverändert.
+/// Rundung des Prozentwerts VOR der Schwellenabfrage. 'ceil' rundet auf
+/// (z. B. 26,6 % -> 27 %), 'none' lässt den Wert unverändert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoundingMode {
@@ -183,7 +183,7 @@ impl RoundingMode {
 /// (z. B. 39/40 = 97,5 %) nicht kippt.
 const PERCENT_EPS: f64 = 1e-9;
 
-/// Rundet den Prozentwert vor der Schwellenabfrage (BW: aufrunden). Nicht-endliche
+/// Rundet den Prozentwert vor der Schwellenabfrage auf ('ceil'). Nicht-endliche
 /// Werte werden unverändert durchgereicht.
 pub fn round_percent(mode: RoundingMode, percent: f64) -> f64 {
     if !percent.is_finite() {
@@ -260,7 +260,7 @@ pub fn is_passed(kind: SchemeKind, passing_value: Option<f64>, value: f64) -> Op
 /// `thresholds` sind `(value, min_percent)`-Paare.
 ///
 /// Schwellenregel: Eine Zeile ist erreicht, wenn der (ggf. gerundete) Prozentwert die
-/// Schwelle erreicht — bei 'points' INKLUSIV (p >= min_percent, KMK-Standard: 95 % -> 15
+/// Schwelle erreicht — bei 'points' INKLUSIV (p >= min_percent, z. B. 95 % -> 15
 /// Punkte), bei 'grade' EXKLUSIV (p > min_percent), damit die Seed-Tabelle "Noten (1-6)"
 /// die bisherige lineare Notenformel inkl. kaufmännischer 0,25-Rundung exakt reproduziert
 /// (Halbschritt an der Grenze -> schlechtere Note, z. B. 97,5 % -> 1,25). Gewählt wird der
@@ -453,7 +453,7 @@ mod tests {
             .collect()
     }
 
-    /// KMK-Standardtabelle (Prozentanteil -> Notenpunkte), wie in Migration 0006 geseeded.
+    /// Standardtabelle 0-15 Punkte (Prozentanteil -> Notenpunkte), wie in Migration 0006 geseeded.
     fn kmk_thresholds() -> Vec<(f64, f64)> {
         vec![
             (15.0, 95.0),
@@ -573,7 +573,7 @@ mod tests {
         let t = kmk_thresholds();
         let f =
             |p: f64| value_from_percent(SchemeKind::Points, RoundingMode::Ceil, 0.0, 15.0, &t, p);
-        // BW-Grenzfall: 26,6 % wird auf 27 % aufgerundet -> 2 Punkte (statt 1 ohne Aufrunden).
+        // Grenzfall mit Aufrunden: 26,6 % wird auf 27 % aufgerundet -> 2 Punkte (statt 1 ohne Aufrunden).
         assert_eq!(f(26.6), Some(2.0));
         assert_eq!(f(26.0), Some(1.0)); // exakt 26 bleibt 1 Punkt
         assert_eq!(f(94.2), Some(15.0)); // ceil(94,2) = 95 -> 15 Punkte
@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(f_points(108.0), Some(15.0));
         assert_eq!(f_points(112.5), Some(15.0));
         assert_eq!(f_points(1000.0), Some(15.0));
-        // Mit Aufrunden (BW): ceil(100,4) = 101 -> ebenfalls Bestnote.
+        // Mit Aufrunden: ceil(100,4) = 101 -> ebenfalls Bestnote.
         assert_eq!(
             value_from_percent(
                 SchemeKind::Points,
@@ -749,7 +749,7 @@ mod tests {
         let t = noten_thresholds();
         // Seed "Noten (1-6)": beste Note 1,0 ab 97,5 %, schlechteste 6,0 ab 0 %.
         assert_eq!(scheme_grade_boundaries(1.0, 6.0, &t), (97.5, 0.0));
-        // KMK in 'grade'-Lesart (beste Note = max_value 15 ab 95 %, schlechteste 0 ab 0 %).
+        // Punkteskala in 'grade'-Lesart (beste Note = max_value 15 ab 95 %, schlechteste 0 ab 0 %).
         assert_eq!(
             scheme_grade_boundaries(15.0, 0.0, &kmk_thresholds()),
             (95.0, 0.0)
@@ -799,7 +799,7 @@ mod tests {
             assert_eq!(v, ev);
             assert!((p - ep).abs() < 1e-12, "Abweichung bei v={v}: {p} vs {ep}");
         }
-        // KMK-Tabelle ebenso identisch (dort sind Overrides fachlich nicht vorgesehen).
+        // Punktetabelle ebenso identisch (dort sind Overrides fachlich nicht vorgesehen).
         let kmk = kmk_thresholds();
         let eff_kmk = effective_thresholds(0.0, 15.0, &kmk, None, None);
         for ((v, p), (ev, ep)) in kmk.iter().zip(eff_kmk.iter()) {
@@ -831,7 +831,7 @@ mod tests {
             assert!(*p >= prev - 1e-12, "Monotonie verletzt bei v={v}");
             prev = *p;
         }
-        // Auch eine andere Skala reskaliert analog (hier KMK in 'grade'-Lesart:
+        // Auch eine andere Skala reskaliert analog (hier Punkte in 'grade'-Lesart:
         // beste Note = 15 -> g1, schlechteste = 0 -> g6).
         let kmk = kmk_thresholds();
         let eff_kmk = effective_thresholds(15.0, 0.0, &kmk, Some(90.0), Some(5.0));

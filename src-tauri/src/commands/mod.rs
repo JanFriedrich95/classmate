@@ -117,7 +117,7 @@ pub struct GradingScheme {
     pub min_value: f64,
     pub max_value: f64,
     pub step: f64,
-    /// 'none' oder 'ceil' (Prozentwert vor der Schwellenabfrage aufrunden, BW).
+    /// 'none' oder 'ceil' (Prozentwert vor der Schwellenabfrage aufrunden).
     pub rounding_mode: RoundingMode,
     /// Optionale Bestehensgrenze auf der Skala (Migration 0020); NULL = keine Grenze.
     pub passing_value: Option<f64>,
@@ -1229,7 +1229,7 @@ fn valid_input_mode(input_mode: Option<String>) -> Result<InputMode, String> {
 
 /// Validiert und normalisiert die pro-Leistungs-Schwellen (Prozent-Overrides) gegen das
 /// Schema der Klasse. Regeln: Overrides werden nur gespeichert, wenn die Leistung im Modus
-/// 'points' ist UND das Schema der Klasse 'grade' ist (bei 'points'-Schemata/KMK greifen
+/// 'points' ist UND das Schema der Klasse 'grade' ist (bei 'points'-Schemata greifen
 /// sie fachlich nicht); jeder gesetzte Wert muss endlich und in 0..=100 liegen; die
 /// effektiven Grenzen müssen geordnet sein („1 ab“ > „6 bis“); ein Wert, der exakt dem
 /// Schema-Default entspricht, wird zu NULL normalisiert (NULL = Schema-Default).
@@ -1283,7 +1283,7 @@ fn valid_exam_thresholds(
 
 /// Effektive Schwellentabelle einer Leistung: Bei input_mode 'points' mit 'grade'-Schema
 /// die um die Overrides reskalierte Tabelle (siehe grading::effective_thresholds), sonst
-/// unverändert die Schema-Tabelle (bei 'points'-Schemata/KMK sind Overrides nicht
+/// unverändert die Schema-Tabelle (bei 'points'-Schemata sind Overrides nicht
 /// übersteuerbar, bei 'direct' wird ohnehin nicht aus Punkten gerechnet).
 pub(crate) fn exam_effective_thresholds(
     scheme: &LoadedScheme,
@@ -7166,11 +7166,11 @@ mod tests {
         }
     }
 
-    /// LoadedScheme "Punkte KMK (BW, aufrunden)" wie der Seed (0-15, Schritt 1, ceil).
+    /// LoadedScheme "Punkte (15–0, Aufrunden)" wie der Seed (0-15, Schritt 1, ceil).
     fn kmk_bw_scheme() -> LoadedScheme {
         LoadedScheme {
             id: 3,
-            name: "Punkte KMK (BW, aufrunden)".to_string(),
+            name: "Punkte (15–0, Aufrunden)".to_string(),
             kind: SchemeKind::Points,
             min_value: 0.0,
             max_value: 15.0,
@@ -7487,7 +7487,7 @@ mod tests {
 
     #[test]
     fn scheme_value_for_sum_uses_percent_table_points_kind() {
-        // KMK-Standard (ohne Aufrunden): 26,6 % -> 1 Punkt; 95 % -> 15 Punkte.
+        // Punkte-Schema ohne Aufrunden: 26,6 % -> 1 Punkt; 95 % -> 15 Punkte.
         let mut kmk = kmk_bw_scheme();
         kmk.rounding_mode = RoundingMode::None;
         assert_eq!(
@@ -7510,7 +7510,7 @@ mod tests {
             scheme_value_for_sum_thresholds(&kmk, &kmk.thresholds, 0.0, 100.0),
             Some(0.0)
         );
-        // BW-Schema (ceil): 26,6 % -> aufgerundet 27 % -> 2 Punkte.
+        // Schema mit Aufrunden (ceil): 26,6 % -> aufgerundet 27 % -> 2 Punkte.
         let bw = kmk_bw_scheme();
         assert_eq!(
             scheme_value_for_sum_thresholds(&bw, &bw.thresholds, 26.6, 100.0),
@@ -8765,7 +8765,7 @@ mod tests {
 
     #[test]
     fn recompute_uses_class_scheme_points_kind() {
-        // Klasse mit KMK-Schema (BW, aufrunden): 100-Punkte-Arbeit, 26,6 % -> 2 Punkte.
+        // Klasse mit Punkte-Schema (aufrunden): 100-Punkte-Arbeit, 26,6 % -> 2 Punkte.
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrations::migrations()
             .to_latest(&mut conn)
@@ -8801,10 +8801,10 @@ mod tests {
         .unwrap();
 
         recompute_all_exam_grades(&conn, 1).unwrap();
-        // BW-ceil: 26,6 % -> 27 % -> 2 Notenpunkte.
+        // Aufrunden (ceil): 26,6 % -> 27 % -> 2 Notenpunkte.
         assert_eq!(grade_value(&conn, 1, 1), Some(2.0));
 
-        // Dasselbe Schema ohne Aufrunden (KMK-Standard, id 2): 26,6 % -> 1 Punkt.
+        // Dasselbe Schema ohne Aufrunden (id 2): 26,6 % -> 1 Punkt.
         conn.execute("UPDATE classes SET grading_scheme_id = 2 WHERE id = 1", [])
             .unwrap();
         recompute_all_exam_grades(&conn, 1).unwrap();
@@ -8841,7 +8841,7 @@ mod tests {
             [],
         )
         .unwrap();
-        // Wechsel zu KMK-Punkte (0-15, ganze Schritte): 2,0 und 7,0 liegen auf dem Raster,
+        // Wechsel zu Punkte-Schema (0-15, ganze Schritte): 2,0 und 7,0 liegen auf dem Raster,
         // 5,5 nicht -> out_of_range = 1.
         let impact = class_scheme_impact_impl(&conn, 1, 2).unwrap();
         assert_eq!(impact.total_grades, 3);
@@ -10204,7 +10204,7 @@ mod tests {
             db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
         assert_eq!(stats.db_path, "/nonexistent/classmate.db");
         assert_eq!(stats.db_size_bytes, 0);
-        assert_eq!(stats.user_version, 20);
+        assert_eq!(stats.user_version, 21);
         let counts: std::collections::HashMap<&str, i64> = stats
             .tables
             .iter()
@@ -10222,7 +10222,7 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(stats.migrations.len(), 20);
+        assert_eq!(stats.migrations.len(), 21);
         assert!(stats.migrations.iter().all(|m| m.applied));
         assert_eq!(stats.migrations[0].name, "0001_baseline");
         assert_eq!(stats.migrations[6].version, 7);
@@ -10267,7 +10267,7 @@ mod tests {
             .map(|m| m.version)
             .collect();
         assert_eq!(applied, vec![1, 2]);
-        assert_eq!(stats.migrations.len(), 20);
+        assert_eq!(stats.migrations.len(), 21);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -10286,7 +10286,7 @@ mod tests {
         )
         .unwrap();
         // Klasse 1: 10a, Fach Mathe, Default-Schema "Noten (1-6)" (id 1);
-        // Klasse 2: 11b, Fach Deutsch, Punkte KMK (Schema id 2).
+        // Klasse 2: 11b, Fach Deutsch, Punkte-Schema (id 2).
         conn.execute("INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)", [])
             .unwrap();
         conn.execute(
@@ -10398,7 +10398,7 @@ mod tests {
         let ka = &overview.exams[0];
         assert_eq!(ka.sum_points, Some(17.0));
         assert_eq!(ka.percent, Some(85.0)); // 17/20 * 100
-        assert_eq!(ka.value, Some(13.0)); // 85 % -> 13 Punkte (KMK)
+        assert_eq!(ka.value, Some(13.0)); // 85 % -> 13 Punkte (Punktetabelle)
         assert_eq!(ka.weight_percent, Some(1.0));
         assert_eq!(overview.average, Some(13.0));
     }
@@ -11021,7 +11021,7 @@ mod tests {
         let (g1, g6) =
             valid_exam_thresholds(&s, InputMode::Direct, Some(90.0), Some(10.0)).unwrap();
         assert_eq!((g1, g6), (None, None));
-        // 'points'-Schema (KMK): Overrides greifen fachlich nicht -> NULL.
+        // 'points'-Schema: Overrides greifen fachlich nicht -> NULL.
         let p = kmk_bw_scheme();
         let (g1, g6) =
             valid_exam_thresholds(&p, InputMode::Points, Some(90.0), Some(10.0)).unwrap();
@@ -11044,7 +11044,7 @@ mod tests {
         };
         assert!((p_of(1.0) - 90.0).abs() < 1e-12);
         assert!((p_of(6.0) - 10.0).abs() < 1e-12);
-        // 'direct' und 'points'-Schema: Schema-Tabelle unverändert (KMK nicht übersteuerbar).
+        // 'direct' und 'points'-Schema: Schema-Tabelle unverändert (nicht übersteuerbar).
         assert_eq!(
             exam_effective_thresholds(&s, InputMode::Direct, Some(90.0), Some(10.0)),
             s.thresholds

@@ -365,7 +365,7 @@
     <form class="flex flex-col gap-3" onsubmit={handleSave}>
       <div class="flex flex-col gap-1.5">
         <Label for="scheme-name" class="text-xs text-muted-foreground">Name</Label>
-        <Input id="scheme-name" bind:value={formName} placeholder="z. B. Punkte KMK-Standard (15-0)" aria-label="Name des Notenschemas" class="h-8" />
+        <Input id="scheme-name" bind:value={formName} placeholder="z. B. Punkte (15–0)" aria-label="Name des Notenschemas" class="h-8" />
       </div>
       <div class="grid grid-cols-2 gap-3">
         <div class="flex flex-col gap-1.5">
@@ -391,7 +391,7 @@
             />
             <Label for="scheme-rounding" class="text-xs text-muted-foreground">Prozentwert aufrunden</Label>
           </div>
-          <p class="text-xs text-muted-foreground">z. B. KMK Baden-Württemberg</p>
+          <p class="text-xs text-muted-foreground">z. B. 26,6 % werden vor der Schwellenabfrage auf 27 % aufgerundet</p>
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="scheme-min" class="text-xs text-muted-foreground">Minimalwert</Label>

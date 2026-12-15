@@ -33,7 +33,7 @@ export type SchemeKind = "grade" | "points";
  */
 export type InputMode = "direct" | "points" | "average";
 
-/** Rundung des Prozentwerts vor der Schwellenabfrage: 'none' oder 'ceil' (BW: aufrunden). */
+/** Rundung des Prozentwerts vor der Schwellenabfrage: 'none' oder 'ceil' (aufrunden). */
 export type RoundingMode = "none" | "ceil";
 
 /** Eine Schwellenzeile eines Notenschemas: Wert `value` ab Prozentanteil `min_percent`. */
