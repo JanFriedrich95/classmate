@@ -38,6 +38,9 @@ log = "0.4"
 typst = "0.15.1"
 typst-pdf = "0.15.1"
 typst-layout = "0.15.1"
+# Echter Export-Zeitpunkt („Exportiert am“) in der Zeitzone Europe/Berlin — jiff bringt die
+# IANA-Zeitzone gebündelt mit (tzdb-bundle-platform), keine System-Zeitzonen nötig.
+jiff = "1"
 
 [dev-dependencies]
 tempfile = "3"

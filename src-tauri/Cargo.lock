@@ -647,6 +647,7 @@ dependencies = [
 name = "classmate"
 version = "0.9.5"
 dependencies = [
+ "jiff 1.0.3",
  "log",
  "rusqlite",
  "rusqlite_migration",
