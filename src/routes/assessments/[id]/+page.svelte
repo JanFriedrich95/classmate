@@ -70,6 +70,7 @@
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import ToastHost from "$lib/components/toast-host.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
+  import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
   import ExamGradingParams from "$lib/components/exam-grading-params.svelte";
   import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
   import GradeDistributionDotPlot from "$lib/components/grade-distribution-dot-plot.svelte";
@@ -676,6 +677,13 @@
   function assessmentLabel(e: Exam): string {
     const title = e.title ? ` — ${e.title}` : "";
     return `${formatDate(e.date)} — ${e.kind}${title}`;
+  }
+
+  // Quick-Erfassung „Korrekturzeit" (Sheet) für die angezeigte Leistung.
+  let timeSheetOpen = $state(false);
+
+  function openTimeSheet() {
+    if (assessment) timeSheetOpen = true;
   }
 
   /** Effektive Grenzen gespiegelt zu effective_grade_thresholds in grading.rs. */
@@ -1516,6 +1524,7 @@
     subjectLabel={subjectName(assessment.subject_id)}
     {headerPercent}
     onEdit={openEditDialog}
+    onTimeEntry={openTimeSheet}
     onDelete={() => (deleteTarget = assessment)}
     onExportPdf={() => void handleExportPdf()}
     exportBusy={exportBusy}
@@ -2527,6 +2536,14 @@
   taskPointCount={affectedTaskPoints}
   onDeleted={() => void handleExamDeleted()}
 />
+
+{#if assessment}
+  <QuickTimeEntrySheet
+    bind:open={timeSheetOpen}
+    exam={assessment}
+    subtitle={`${assessmentLabel(assessment)} — Klasse ${className(assessment.class_id)}`}
+  />
+{/if}
 
 <!-- Toast-Host (Vollständigkeits-Hinweis beim Erreichen der Vollständigkeit). -->
 <ToastHost />

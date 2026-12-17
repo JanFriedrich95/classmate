@@ -5,7 +5,9 @@
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { cn } from "$lib/utils.js";
   import { Button } from "$lib/components/ui/button/index.js";
+  import { Separator } from "$lib/components/ui/separator/index.js";
   import PencilIcon from "@lucide/svelte/icons/pencil";
+  import ClockIcon from "@lucide/svelte/icons/clock";
   import PrinterIcon from "@lucide/svelte/icons/printer";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
 
@@ -16,6 +18,7 @@
     subjectLabel,
     headerPercent,
     onEdit,
+    onTimeEntry,
     onDelete,
     onExportPdf,
     exportBusy = false,
@@ -34,6 +37,8 @@
     headerPercent: number | null;
     /** Öffnet den Bearbeiten-Dialog. */
     onEdit: () => void;
+    /** Öffnet das Quick-Sheet „Korrekturzeit erfassen" für diese Leistung. */
+    onTimeEntry: () => void;
     /** Öffnet den Lösch-Dialog. */
     onDelete: () => void;
     /** Startet den PDF-Export der Leistungsübersicht (save-Dialog → Rust-Command → öffnen). */
@@ -63,12 +68,29 @@
   <!-- Titelzeile: Titel links, Aktions-Buttons rechts auf Titelhöhe. -->
   <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
     <h1 class="text-xl font-semibold">{headerTitle}</h1>
-    <div class="flex items-center gap-3">
-      <Button variant="outline" onclick={onEdit}>
+    <!-- Werkzeugleiste: alle Aktionen der Leistung in einem gerahmten Block,
+         gruppiert durch Separatoren (Bearbeiten | Zeit | Export | Löschen). -->
+    <div
+      role="toolbar"
+      aria-label="Leistungs-Aktionen"
+      class="inline-flex items-center gap-1 rounded-md border bg-background p-1"
+    >
+      <Button variant="ghost" size="sm" onclick={onEdit}>
         <PencilIcon /> Bearbeiten
       </Button>
+      <Separator orientation="vertical" class="h-5" />
       <Button
-        variant={exportReady ? "default" : "outline"}
+        variant="ghost"
+        size="sm"
+        onclick={onTimeEntry}
+        aria-label={`Korrekturzeit erfassen: ${headerTitle}`}
+        title="Korrekturzeit erfassen"
+      >
+        <ClockIcon /> Zeiten erfassen
+      </Button>
+      <Button
+        variant={exportReady ? "default" : "ghost"}
+        size="sm"
         onclick={onExportPdf}
         disabled={exportBusy}
         title={exportReady
@@ -81,10 +103,11 @@
       >
         <PrinterIcon /> PDF exportieren
       </Button>
+      <Separator orientation="vertical" class="h-5" />
       <Button
         variant="ghost"
-        size="icon"
-        class="text-muted-foreground hover:text-foreground"
+        size="icon-sm"
+        class="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
         onclick={onDelete}
         aria-label={`Leistung löschen: ${headerTitle}`}
         title="Löschen"
