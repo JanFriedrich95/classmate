@@ -1,30 +1,37 @@
-//! Direkter PDF-Export der Score-Seiten via Typst (ersetzt window.print()/Print-CSS
-//! und den früheren HTML-Datei-Export).
+//! Direkter PDF-Export der Schüler-Score-Seite („Leistungsstand Schüler“) via Typst
+//! (ersetzt window.print()/Print-CSS und den früheren HTML-Datei-Export).
 //!
 //! **Design:**
 //! - `export_score_pdf(target_path, variant, id, ...)` exportiert die Schüler-Score-Seite
 //!   (`variant = "student"`, `id` = Schüler-ID; die Klasse wird über `students.class_id`
 //!   aufgelöst) über dieselbe read-only Impl wie die Score-Seite
-//!   (`student_score_overview_impl`) — keine neuen Queries, keine Logik-Duplizierung.
+//!   (`student_score_overview_impl_term`) — keine neuen Queries, keine Logik-Duplizierung.
 //!   Der Klassen-PDF-Export („Notenübersicht Fach · Klasse“) läuft separat über
 //!   `export_class_pdf` (class_export.rs, eigenes Template klassenuebersicht.typ).
-//! - Aus den DTOs wird eine Typst-Quelle generiert (lokal kompiliert, keine Pakete,
-//!   kein Netzwerk) und in-process per `typst_pdf::pdf` zu einer PDF-Datei exportiert —
-//!   identische Ausgabe auf allen Plattformen, unabhängig vom App-Theme (Dark Mode).
-//! - Die World-Implementierung (`ScoreWorld`) liefert genau eine virtuelle Quelle und
-//!   die eingebetteten Inter-Fonts (TTF via include_bytes!, `src-tauri/assets/fonts/`) —
-//!   keine Dateisystem-Leserechte zur Laufzeit nötig.
-//! - Zusätzliche Anzeige-Parameter (`show_comments`, `color_grades`, `stichtag`) spiegeln
-//!   den Zustand der exportierten Ansicht (Kommentar-Toggle, Farb-Einstellung, Stichtag)
-//!   — reine View-Daten. `show_comments = false`: Kommentarspalten/-boxen entfallen;
-//!   `color_grades = false`: neutrale Textdarstellung der Noten.
-//! - Gestaltung orientiert sich am bisherigen HTML-Export: Kopf mit Klasse/Schüler und
-//!   Fach mit Farbpunkt (ohne „Score“-Kicker, ohne Schema-Zeile, überall „Exportdatum“
-//!   statt „Stichtag“); Notenliste/Matrix mit Farbstufen g0–g5 (gespiegelt zu
-//!   SCORE_COLOR_LEVELS, Formatierung in score_format.rs); Aufgaben-Breakdown;
-//!   Einzelnoten-Tabelle; A4 mit wiederholten Tabellenkopfzeilen (table.header) und
-//!   Fußzeile mit Exportdatum + Seitenzahlen (ohne App-Namen). Schüler-Template ohne
-//!   Gesamtübersicht-Kachel, dafür Abschnitt „Übersicht“ mit der voraussichtlichen Endnote.
+//! - **Template:** eigene Datei `src-tauri/templates/leistungsstand_schueler.typ` (per
+//!   include_str! eingebunden). Rust generiert eine Daten-Präambel (alle `#let`-Werte,
+//!   live aus der DB) und stellt sie dem Template voran — das Template selbst enthält keine
+//!   hartkodierten Werte. Aus den DTOs wird die Quelle lokal kompiliert (keine Pakete,
+//!   kein Netzwerk) und in-process per `typst_pdf::pdf` zu einer PDF-Datei exportiert.
+//! - Die World-Implementierung (`ScoreWorld`) liefert genau eine virtuelle Quelle und die
+//!   eingebetteten Inter-Fonts (TTF via include_bytes!, `src-tauri/assets/fonts/`).
+//! - **Verbindliche Abweichungen vom alten Inline-Template:** keine Unterschriftszeilen;
+//!   Notenfarben nicht fix über n < 2.5 / < 4.5, sondern über das Grading-Schema der
+//!   Klasse (`farbe(n)` im Template, gespiegelt zu `color_level`/SCORE_COLOR_LEVELS) für
+//!   Endnote-Karte, Noten je Leistung und Einzelnoten; Endnote-Karte mit dem
+//!   voraussichtlichen gewichteten Schnitt (`weighted_average` der Score-Impl), Anzeige
+//!   ungerundet mit zwei Dezimalstellen (Komma), Farbe nach der auf das Schema-Raster
+//!   gerundeten Note (App-Rundung `round_to_step`); Kopf mit Klasse, Fach, Schuljahr aus
+//!   dem jüngsten Leistungsdatum (August–Juli) und „Stand“ = echtes Exportdatum
+//!   (Europe/Berlin); Footer mit echtem Export-Zeitpunkt + dynamischem Seitenzähler;
+//!   Leistungsblöcke mit Aufgabenzellen nur bei Punktesystem, Kommentar je Leistung bzw.
+//!   Abschnitt „Allgemeiner Kommentar“ entfallen bei leerem Kommentar; Einzelnoten-
+//!   Abschnitt entfällt leer; jeder Leistungsblock ist unbrechbar (`breakable: false`),
+//!   bricht aber als Ganzes sauber auf Folgeseiten um.
+//! - Anzeige-Parameter (`show_comments`, `color_grades`) spiegeln den Zustand der
+//!   exportierten Ansicht; `stichtag` bleibt API-stabil (ipc.ts unverändert) und wird nur
+//!   validiert — im PDF steht der echte Export-Zeitpunkt. `term` („hj1“/„hj2“) filtert die
+//!   Daten wie in der Ansicht.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -39,18 +46,21 @@ use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, LibraryExt, World};
 
+use super::exam_export::{
+    export_timestamp_berlin, fmt_avg_de, schema_values_best_first, schuljahr_of_date, typst_num,
+};
 use super::score_format::{
-    LEVEL_BG, LEVEL_BG_ALPHA, LEVEL_FG, color_level, fmt_date_de, fmt_num_de, fmt_percent,
-    fmt_scheme_value, fmt_weighting_pct, grade_type_label, hex_rgb_expr,
-    typst_escape, typst_escape_lines, typst_string_escape,
+    LEVEL_FG, color_level, fmt_date_de, fmt_scheme_value, grade_type_label, hex_rgb_expr,
+    typst_string_escape,
 };
-use super::{
-    GradingScheme, StudentScoreOverview, lock_conn, student_score_overview_impl_term, to_err,
-    valid_date,
-};
-use crate::grading::{InputMode, effective_max_points};
+use super::statistics::math::round_to_step;
+use super::{StudentScoreExam, StudentScoreOverview, lock_conn, student_score_overview_impl_term, to_err, valid_date};
+use crate::grading::{InputMode, SchemeKind, effective_max_points, weight_share};
 use crate::state::AppState;
-use crate::terms;
+
+/// Das Template des schülerbezogenen Leistungsstands (eigene .typ-Datei, analog zu
+/// leistungsuebersicht.typ / klassenuebersicht.typ).
+const LEISTUNGSSTAND_SCHUELER_TYP: &str = include_str!("../../templates/leistungsstand_schueler.typ");
 
 // ---------- Fonts (eingebettet, SIL OFL — siehe assets/fonts/Inter-OFL-LICENSE.txt) ----------
 
@@ -145,21 +155,15 @@ pub struct ScorePdfExportResult {
 pub(crate) struct ExportView {
     pub(crate) show_comments: bool,
     pub(crate) color_grades: bool,
-    /// Stichtag als TT.MM.JJJJ (aus dem validierten ISO-Datum des Frontends).
-    pub(crate) stichtag: String,
-    /// Halbjahr-Kennzeichnung im PDF-Kopf: „Halbjahr 1“/„Halbjahr 2“ bei aktivem Filter,
-    /// „Ganzjährig“ ohne Filter — nur wenn die Halbjahres-Funktion aktiv ist, sonst None
-    /// (deaktiviert: Verhalten exakt wie ohne Halbjahres-Funktion, keine Kennzeichnung).
-    pub(crate) term_label: Option<&'static str>,
 }
 
 /// Exportiert die Schüler-Score-Seite als PDF-Datei an `target_path` (in-process via Typst).
 /// `variant`: nur noch "student" (id = Schüler-ID, Klasse via students.class_id) — der
 /// Klassen-Export („Notenübersicht“) läuft über `export_class_pdf` (class_export.rs).
 /// `term` (optional, „hj1“/„hj2“): Halbjahres-Filter — wie in den Score-Commands; bei
-/// aktivierter Funktion erscheint die Kennzeichnung („Halbjahr 1“/„Halbjahr 2“, ohne Filter
-/// „Ganzjährig“) im PDF-Kopf und die Daten sind entsprechend gefiltert; bei deaktivierter
-/// Funktion wird der Parameter ignoriert.
+/// aktivierter Funktion werden die Daten entsprechend gefiltert; bei deaktivierter Funktion
+/// wird der Parameter ignoriert. `stichtag` bleibt API-stabil und wird validiert, erscheint
+/// aber nicht mehr im PDF („Stand“/Footer tragen den echten Export-Zeitpunkt Europe/Berlin).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn export_score_pdf(
@@ -199,56 +203,18 @@ pub(crate) fn export_score_pdf_impl(
     if target_path.trim().is_empty() {
         return Err("Zielpfad darf nicht leer sein.".to_string());
     }
-    let stichtag = valid_date(stichtag, "Stichtag")?;
+    // Stichtag bleibt API-stabil (ipc.ts unverändert) und wird weiter validiert; im PDF
+    // steht stattdessen der echte Export-Zeitpunkt („Stand“ im Kopf, Fußzeile).
+    let _stichtag = valid_date(stichtag, "Stichtag")?;
     let view = ExportView {
         show_comments,
         color_grades,
-        stichtag: fmt_date_de(&stichtag),
-        term_label: None,
     };
-    let typst_source = build_typst_source(conn, variant, id, &view, term)?;
+    let exportiert_am = export_timestamp_berlin();
+    let typst_source = build_typst_source(conn, variant, id, &view, term, &exportiert_am)?;
     let pdf = compile_to_pdf(&typst_source)?;
     let path = write_pdf_file(target_path, &pdf)?;
     Ok(ScorePdfExportResult { path })
-}
-
-/// Baut die Typst-Eingabedaten (die generierte Quelle) für eine Score-Seite — dieselben
-/// read-only Impls wie die Ansicht, keine duplizierte Query-Logik. `term` („hj1“/„hj2“)
-/// wird gegen die Halbjahres-Settings aufgelöst und an die Impls durchgereicht; das Label
-/// für den PDF-Kopf landet im View (`term_label`).
-pub(crate) fn build_typst_source(
-    conn: &Connection,
-    variant: &str,
-    id: i64,
-    view: &ExportView,
-    term: Option<&str>,
-) -> Result<String, String> {
-    let settings = terms::load_term_settings(conn)?;
-    let term_filter = terms::resolve_term_filter(conn, term)?;
-    let view = ExportView {
-        term_label: terms::term_label_for(&settings, term_filter.map(|(t, _)| t)),
-        ..view.clone()
-    };
-    match variant {
-        "student" => {
-            let class_id: i64 = conn
-                .query_row(
-                    "SELECT class_id FROM students WHERE id = ?1",
-                    params![id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(to_err)?
-                .ok_or_else(|| format!("Kein Schüler mit der ID {id} gefunden."))?;
-            Ok(build_student_typst(
-                &student_score_overview_impl_term(conn, class_id, id, term)?,
-                &view,
-            ))
-        }
-        other => Err(format!(
-            "Unbekannte Export-Variante „{other}“ (erwartet: „student“; der Klassen-Export läuft über „export_class_pdf“)."
-        )),
-    }
 }
 
 /// Kompiliert die Typst-Quelle lokal (keine Pakete/Netzwerk) und exportiert sie zu PDF.
@@ -309,338 +275,267 @@ pub(crate) fn write_pdf_file(target_path: &str, pdf: &[u8]) -> Result<String, St
 
 // ---------- Typst-Quellgenerierung ----------
 
-/// Vordefinierte Farben/Helfer + Seiten-Setup (A4, Kopfzeile ab Seite 2, Fußzeile mit
-/// Exportdatum und Seitenzahlen „x / y“). Platzhalter @TITLE@/@HEADER@/@FOOTER@/@LEVELS@
-/// werden ersetzt. `pub(crate)`, damit exam_export.rs dieselbe Basis mit eigener Fußzeile
-/// wiederverwenden kann (export_score_pdf selbst bleibt unverändert).
-pub(crate) const PRELUDE: &str = r##"#let c-ink = rgb("#171717")
-#let c-muted = rgb("#737373")
-#let c-cellline = rgb("#e5e5e5")
-#let c-headbg = rgb("#f5f5f5")
-#let c-headfg = rgb("#525252")
-@LEVELS@
-#let chip(val, level) = if level == none { val } else { text(fill: c-gfg.at(level))[#box(fill: c-gbg.at(level), inset: (x: 5pt, y: 1pt), radius: 3pt, val)] }
-#let chip-big(val, level) = if level == none { text(size: 20pt, val) } else { text(size: 20pt, fill: c-gfg.at(level))[#box(fill: c-gbg.at(level), inset: (x: 8pt, y: 2pt), radius: 4pt, val)] }
-#let hcell(content) = table.cell(fill: c-headbg)[#text(size: 8pt, fill: c-headfg, content)]
-#let hcell-c(content) = table.cell(fill: c-headbg, align: center)[#text(size: 8pt, fill: c-headfg, content)]
-#let hcell-r(content) = table.cell(fill: c-headbg, align: right)[#text(size: 8pt, fill: c-headfg, content)]
-#let ndash = text(fill: c-muted)[–]
-#let badge-archived = box(inset: (x: 4pt, y: 1pt), radius: 3pt, stroke: 0.5pt + rgb("#f59e0b"), fill: rgb("#f59e0b").transparentize(88%))[#text(size: 8pt, fill: rgb("#b45309"), weight: "bold")[Archiviert]]
-#let badge-direct = box(inset: (x: 2pt, y: 0pt), radius: 2pt, stroke: 0.5pt + c-cellline)[#text(size: 7pt, fill: c-muted)[direkt]]
-#let dot(color) = box(width: 9pt, height: 9pt, radius: 4.5pt, fill: color, stroke: 0.5pt + rgb("#00000040"), baseline: 2pt)
-#set document(title: "@TITLE@", author: ("ClassMate",), date: none)
-#set page(
-  width: 210mm,
-  height: 297mm,
-  margin: (top: 20mm, bottom: 18mm, x: 14mm),
-  header: context if here().page() > 1 { align(center, text(size: 8pt, fill: c-muted)[@HEADER@]) },
-  footer: context align(center, text(size: 8pt, fill: c-muted)[@FOOTER@]),
-)
-#set text(font: "Inter", size: 10pt, lang: "de", fill: c-ink)
-#set par(leading: 0.5em)
-#set heading(numbering: none)
-#show heading.where(level: 1): set text(size: 20pt, weight: "bold")
-#show heading.where(level: 2): set text(size: 12pt, weight: "bold")
-#show heading.where(level: 3): set text(size: 9pt, fill: c-muted)
-#show heading: set block(above: 1.4em, below: 0.6em)
-#show table.cell: set block(breakable: false)
-#set table(stroke: 0.5pt + c-cellline, inset: (x: 5pt, y: 3pt))
-"##;
+/// Baut die Typst-Eingabedaten (die generierte Quelle) für eine Score-Seite — dieselben
+/// read-only Impls wie die Ansicht, keine duplizierte Query-Logik. `term` („hj1“/„hj2“)
+/// wird an die Impl durchgereicht (Halbjahres-Filter der Daten, wie in der Ansicht).
+/// `exportiert_am` ist der echte Export-Zeitstempel Europe/Berlin („TT.MM.JJJJ, HH:MM
+/// Uhr“) — „Stand“ im Kopf und Fußzeile; als Parameter, damit Tests deterministisch sind.
+pub(crate) fn build_typst_source(
+    conn: &Connection,
+    variant: &str,
+    id: i64,
+    view: &ExportView,
+    term: Option<&str>,
+    exportiert_am: &str,
+) -> Result<String, String> {
+    match variant {
+        "student" => {
+            let class_id: i64 = conn
+                .query_row(
+                    "SELECT class_id FROM students WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(to_err)?
+                .ok_or_else(|| format!("Kein Schüler mit der ID {id} gefunden."))?;
+            Ok(build_student_typst(
+                &student_score_overview_impl_term(conn, class_id, id, term)?,
+                view,
+                exportiert_am,
+            ))
+        }
+        other => Err(format!(
+            "Unbekannte Export-Variante „{other}“ (erwartet: „student“; der Klassen-Export läuft über „export_class_pdf“)."
+        )),
+    }
+}
 
-/// Farbstufen-Arrays c-gbg/c-gfg als Typst-Definitionen (g0..g5, gespiegelt zu SCORE_COLOR_LEVELS).
-/// `pub(crate)` für die eigene Präambel des Leistungs-Exports (exam_export.rs).
-pub(crate) fn level_arrays_typst() -> String {
-    let bg: Vec<String> = LEVEL_BG
-        .iter()
-        .zip(LEVEL_BG_ALPHA.iter())
-        .map(|(hex, alpha)| {
-            let transparent = ((1.0 - alpha) * 100.0).round() as i64;
-            format!("rgb(\"{hex}\").transparentize({transparent}%)")
-        })
-        .collect();
-    let fg: Vec<String> = LEVEL_FG
-        .iter()
-        .map(|hex| format!("rgb(\"{hex}\")"))
-        .collect();
+/// Baut die komplette Typst-Quelle: generierte Daten-Präambel + Template-Datei.
+fn build_student_typst(
+    ov: &StudentScoreOverview,
+    view: &ExportView,
+    exportiert_am: &str,
+) -> String {
     format!(
-        "#let c-gbg = ({})\n#let c-gfg = ({})",
-        bg.join(", "),
-        fg.join(", ")
+        "{}\n{}",
+        student_data_prelude(ov, view, exportiert_am),
+        LEISTUNGSSTAND_SCHUELER_TYP
     )
 }
 
-/// Baut die Präambel (Seiten-Setup inkl. Kopf-/Fußzeile). `title` ist der Dokumenttitel,
-/// `header_line` die Kopfzeile ab Seite 2, `stichtag` der formatierte Stichtag
-/// (TT.MM.JJJJ), der überall als „Exportdatum“ ausgegeben wird. Fußzeile (beide
-/// Varianten): Exportdatum + Seitenzahlen, ohne App-Namen.
-pub(crate) fn prelude(title: &str, header_line: &str, stichtag: &str) -> String {
-    let footer = format!(
-        "Exportdatum: {} · Seite #counter(page).display(\"1 / 1\", both: true)",
-        typst_escape(stichtag)
-    );
-    PRELUDE
-        .replace("@LEVELS@", &level_arrays_typst())
-        .replace("@TITLE@", &typst_string_escape(title))
-        .replace("@HEADER@", &typst_escape(header_line))
-        .replace("@FOOTER@", &footer)
-}
-
-/// Noten-Chip als Typst-Code: `#chip("2,0", 0)` bzw. `#chip("2,0", none)` ohne Farbskala;
-/// keine Note → `#ndash`.
-pub(crate) fn chip_call(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> String {
-    let Some(v) = value else {
-        return "#ndash".to_string();
-    };
-    let label = fmt_scheme_value(scheme.kind, Some(v));
-    let level = if color_grades {
-        color_level(scheme.kind, scheme.min_value, scheme.max_value, Some(v))
-            .map(|l| l.to_string())
-            .unwrap_or_else(|| "none".to_string())
-    } else {
-        "none".to_string()
-    };
-    format!("#chip(\"{}\", {level})", typst_string_escape(&label))
-}
-
-/// Effektive Klassenfarbe (Override ?? Fachfarbe) als Typst-Farb-Expression.
-pub(crate) fn effective_color_expr(class_color: &Option<String>, subject_color: &str) -> String {
-    hex_rgb_expr(class_color.as_deref().unwrap_or(subject_color))
-}
-
-/// Kleiner dezenterner Text unter einer Zelle (z. B. Punktesumme oder Kommentar).
-pub(crate) fn sub_line(text: &str) -> String {
-    format!("#linebreak()#text(size: 7pt, fill: c-muted)[{}]", typst_escape(text))
-}
-
-// ---------- Schüler-Score ----------
-
-fn build_student_typst(ov: &StudentScoreOverview, view: &ExportView) -> String {
-    let color = effective_color_expr(&ov.class_color, &ov.subject_color);
-    let mut s = prelude(
-        &format!(
-            "ClassMate — Score · {}, {} · {} — {}",
-            ov.last_name, ov.first_name, ov.class_name, ov.subject_name
-        ),
-        &format!(
-            "Score · {}, {} · Klasse {} · Exportdatum: {}",
-            ov.last_name, ov.first_name, ov.class_name, view.stichtag
-        ),
-        &view.stichtag,
-    );
-
-    s.push_str(&format!(
-        "= {}, {}\n",
-        typst_escape(&ov.last_name),
-        typst_escape(&ov.first_name)
-    ));
-    // Halbjahres-Kennzeichnung nur bei aktivierter Funktion (term_label = None sonst).
-    let term_part = view
-        .term_label
-        .map(|l| format!("{l} · "))
-        .unwrap_or_default();
-    s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[#dot({color}) Klasse {} — {}{} · {term_part}Exportdatum: {}]\n",
-        typst_escape(&ov.class_name),
-        typst_escape(&ov.subject_name),
-        if ov.archived { " #badge-archived" } else { "" },
-        typst_escape(&view.stichtag)
-    ));
-
-    // Schüler-Kommentar als eigene Box (nur bei aktivem Toggle, wie die Ansicht).
-    if view.show_comments
-        && let Some(c) = &ov.student_comment
-        && !c.is_empty()
-    {
-        s.push_str("== Kommentar\n");
-        s.push_str(&format!(
-            "#box(inset: 8pt, width: 100%, stroke: 0.5pt + c-cellline, radius: 4pt)[#text(size: 9pt)[{}]]\n",
-            typst_escape_lines(c)
-        ));
+/// Option<f64> als Typst-Wert: Zahl oder `none`.
+fn typst_opt_num(v: Option<f64>) -> String {
+    match v {
+        Some(x) if x.is_finite() => typst_num(x),
+        _ => "none".to_string(),
     }
-
-    if ov.average.is_none() {
-        s.push_str(&format!(
-            "#box(inset: 10pt, width: 100%, stroke: (paint: c-cellline, thickness: 0.5pt, dash: \"dashed\"), radius: 4pt, align: center)[#text(size: 9pt, fill: c-muted)[Für {} {} sind noch keine Noten erfasst.]]\n",
-            typst_escape(&ov.first_name),
-            typst_escape(&ov.last_name)
-        ));
-    }
-
-    build_student_detail(ov, view, &mut s);
-    s
 }
 
-/// Wie chip_call, aber als große Kachel-Variante.
-fn chip_call_big(scheme: &GradingScheme, value: Option<f64>, color_grades: bool) -> String {
-    let Some(v) = value else {
-        return "#text(size: 20pt, fill: c-muted)[–]".to_string();
-    };
-    let label = fmt_scheme_value(scheme.kind, Some(v));
-    let level = if color_grades {
-        color_level(scheme.kind, scheme.min_value, scheme.max_value, Some(v))
-            .map(|l| l.to_string())
-            .unwrap_or_else(|| "none".to_string())
-    } else {
-        "none".to_string()
-    };
-    format!("#chip-big(\"{}\", {level})", typst_string_escape(&label))
-}
-
-fn build_student_detail(ov: &StudentScoreOverview, view: &ExportView, s: &mut String) {
+/// Generiert die `#let`-Daten-Präambel für das Template (alle Werte live aus
+/// `StudentScoreOverview` bzw. daraus abgeleitet — Vertrag siehe Template-Datei).
+fn student_data_prelude(ov: &StudentScoreOverview, view: &ExportView, exportiert_am: &str) -> String {
     let scheme = &ov.scheme;
-    s.push_str("== Übersicht\n");
-    s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[Voraussichtliche Endnote:  {}]\n",
-        chip_call_big(scheme, ov.average, view.color_grades)
-    ));
+    let q = |s: &str| format!("\"{}\"", typst_string_escape(s));
+    // „Stand“ = Exportdatum (TT.MM.JJJJ aus dem Berlin-Zeitstempel „TT.MM.JJJJ, HH:MM Uhr“).
+    let stand = &exportiert_am[..10];
+    let schueler_name = format!("{} {}", ov.first_name, ov.last_name);
+    let titel = format!("Leistungsstand {} · {}", ov.subject_name, schueler_name);
 
-    // Leistungen
-    s.push_str("=== Leistungen\n");
-    if ov.exams.is_empty() {
-        s.push_str("#text(size: 9pt, fill: c-muted)[Keine Leistungen in dieser Klasse angelegt.]\n");
-    } else {
-        let comment_col = if view.show_comments { ", 1fr" } else { "" };
-        s.push_str(&format!(
-            "#table(\n  columns: (11%, 1fr, 14%, 10%, 9%{comment_col}, 12%),\n  table.header(hcell([Datum]), hcell([Leistung]), hcell-r([Punkte]), hcell-r([Prozent]), hcell-r([Note]){}, hcell-r([Gewichtung])),\n",
-            if view.show_comments { ", hcell-r([Kommentar])" } else { "" },
-        ));
-        for exam in &ov.exams {
-            let leistung = format!(
-                "{}{}",
-                exam.kind,
-                exam.title
-                    .as_deref()
-                    .map(|t| format!(" — {t}"))
-                    .unwrap_or_default()
-            );
-            let leistung = if exam.input_mode == InputMode::Direct {
-                format!("{leistung} #badge-direct")
+    // Nur Leistungen, in denen der Schüler eine Note hat (Datenbasis des Exports);
+    // Gesamtgewicht gs der berücksichtigten Leistungen für die Gewichtsanteile.
+    let leistungen: Vec<&StudentScoreExam> =
+        ov.exams.iter().filter(|e| e.value.is_some()).collect();
+    let gs: f64 = leistungen.iter().map(|e| e.weighting).sum();
+
+    // Schuljahr aus dem jüngsten Leistungsdatum (August–Juli); ohne Leistungen Fallback
+    // auf das Exportdatum (ISO aus dem Berlin-Zeitstempel rekonstruiert).
+    let stand_iso = format!(
+        "{}-{}-{}",
+        &exportiert_am[6..10],
+        &exportiert_am[3..5],
+        &exportiert_am[0..2]
+    );
+    let schuljahr = leistungen
+        .iter()
+        .map(|e| e.date.as_str())
+        .max()
+        .map(schuljahr_of_date)
+        .unwrap_or_else(|| schuljahr_of_date(&stand_iso));
+
+    // Endnote: voraussichtlicher gewichteter Schnitt (App-Logik weighted_average, über
+    // student_score_overview_impl_term). Anzeige ungerundet mit zwei Dezimalstellen;
+    // endnote_gerundet = App-Rundung round_to_step (Basis der Farbzuweisung im Template).
+    let (endnote_t, endnote_gerundet_t, endnote_anzeige) = match ov.average {
+        Some(a) if a.is_finite() => (
+            typst_num(a),
+            typst_num(round_to_step(scheme.step, a)),
+            q(&fmt_avg_de(a)),
+        ),
+        _ => ("none".to_string(), "none".to_string(), q("–")),
+    };
+
+    // Schema-Achse aufsteigend ab min_value (für die farbe(n)-Indexrechnung im Template);
+    // Farben je Schema-Wert aus dem aktiven Schema (color_level, gespiegelt zu
+    // SCORE_COLOR_LEVELS); ohne Farb-Toggle alles neutral (ink).
+    let mut notenwerte = schema_values_best_first(scheme);
+    if scheme.kind == SchemeKind::Points {
+        notenwerte.reverse();
+    }
+    let notenfarben: Vec<String> = notenwerte
+        .iter()
+        .map(|v| {
+            if view.color_grades
+                && let Some(level) =
+                    color_level(scheme.kind, scheme.min_value, scheme.max_value, Some(*v))
+            {
+                hex_rgb_expr(LEVEL_FG[level])
             } else {
-                leistung
+                "rgb(23, 23, 23)".to_string()
+            }
+        })
+        .collect();
+
+    // Leistungsblöcke: nur bei Punktesystem (input_mode 'points' mit Aufgaben) mit
+    // Aufgabenzellen (x/max je Aufgabe), Punkte-Summe, max-Summe und Prozent; Direkt- und
+    // Durchschnittsleistungen ohne Aufgabenzellen und ohne „x / y Punkte · z %“.
+    let leistungen_t: Vec<String> = leistungen
+        .iter()
+        .map(|e| {
+            let titel_l = match &e.title {
+                Some(t) if !t.trim().is_empty() => format!("{} — {}", e.kind, t),
+                _ => e.kind.clone(),
             };
-            // Punkte + Aufgaben-Breakdown als zweite Zeile.
-            let mut points_cell = exam_points_label(exam)
-                .map(|l| format!("#text(size: 9pt, features: (\"tnum\",))[{}]", typst_escape(&l)))
-                .unwrap_or_else(|| "#ndash".to_string());
-            if !exam.tasks.is_empty() {
-                let breakdown = exam
-                    .tasks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        let p = exam.points.get(i).copied().flatten();
-                        format!(
-                            "Aufgabe {}: {} / {}",
-                            t.nr,
-                            p.map(|v| fmt_num_de(v, 4)).unwrap_or_else(|| "–".to_string()),
-                            fmt_num_de(t.max_points, 4)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                points_cell.push_str(&sub_line(&breakdown));
-            }
-            let mut cells = vec![
-                format!(
-                    "table.cell[#text(size: 9pt, features: (\"tnum\",))[{}]]",
-                    typst_escape(&fmt_date_de(&exam.date))
-                ),
-                format!("table.cell([{}])", typst_escape(&leistung)),
-                format!("table.cell(align: right)[{points_cell}]"),
-                format!("table.cell(align: right)[{}]", percent_cell(exam.percent)),
-                format!(
-                    "table.cell(align: right)[{}]",
-                    chip_call(scheme, exam.value, view.color_grades)
-                ),
-            ];
-            if view.show_comments {
-                let note = exam.note.as_deref().unwrap_or("");
-                cells.push(format!(
-                    "table.cell(align: right)[#text(size: 8pt, fill: c-muted)[{}]]",
-                    typst_escape(note)
-                ));
-            }
-            cells.push(format!(
-                "table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]]",
-                typst_escape(&fmt_weighting_pct(exam.weighting, exam.weight_percent))
-            ));
-            s.push_str(&format!("  {},\n", cells.join(", ")));
-        }
-        s.push_str(")\n");
-    }
+            let hat_punkte = e.input_mode == InputMode::Points && !e.tasks.is_empty();
+            let aufgaben_t: Vec<String> = e
+                .tasks
+                .iter()
+                .zip(e.points.iter())
+                .map(|(t, p)| {
+                    format!(
+                        "({}, {})",
+                        p.map(typst_num).unwrap_or_else(|| "none".to_string()),
+                        typst_num(t.max_points)
+                    )
+                })
+                .collect();
+            // Einzelnes Element ohne trailing comma wäre in Typst kein Array — daher immer
+            // „(a, b,)“ bzw. „()“ bei leer.
+            let aufgaben_arr = if aufgaben_t.is_empty() {
+                "()".to_string()
+            } else {
+                format!("({},)", aufgaben_t.join(", "))
+            };
+            let tasks_max_sum: f64 = e.tasks.iter().map(|t| t.max_points).sum();
+            let max_sum = effective_max_points(tasks_max_sum);
+            // Gewichtsanteil live: l.gew / gs × 100 (kaufmännisch gerundet, wie
+            // formatWeightingWithPercent der App).
+            let gew_anteil = weight_share(e.weighting, gs)
+                .map(|p| (p * 100.0).round() as i64)
+                .unwrap_or(0);
+            // Kommentar je Leistung = grades.note des Schülers zur Leistung; bei
+            // deaktiviertem Kommentar-Toggle leer (Zeile entfällt im Template).
+            let kommentar = if view.show_comments {
+                e.note.clone().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let note = e.value.unwrap_or(0.0);
+            format!(
+                "  (titel: {}, datum: {}, gew: {}, gew_anteil: {}, note: {}, note_label: {}, kommentar: {}, hat_punkte: {}, punkte_sum: {}, max_sum: {}, pct: {}, aufgaben: {}),",
+                q(&titel_l),
+                q(&fmt_date_de(&e.date)),
+                typst_num(e.weighting),
+                gew_anteil,
+                typst_num(note),
+                q(&fmt_scheme_value(scheme.kind, Some(note))),
+                q(&kommentar),
+                hat_punkte,
+                typst_opt_num(e.sum_points),
+                typst_opt_num(max_sum),
+                typst_opt_num(e.percent),
+                aufgaben_arr,
+            )
+        })
+        .collect();
 
-    // Einzelnoten
-    s.push_str("=== Einzelnoten\n");
-    if ov.individual_grades.is_empty() {
-        s.push_str("#text(size: 9pt, fill: c-muted)[Keine Einzelnoten erfasst.]\n");
+    // Einzelnoten des Schülers im Fach (Datum, Typ, Note schema-formatiert).
+    let einzelnoten_t: Vec<String> = ov
+        .individual_grades
+        .iter()
+        .map(|g| {
+            format!(
+                "  ({}, {}, {}, {}),",
+                q(&fmt_date_de(&g.grade.date)),
+                q(grade_type_label(&g.grade.grade_type)),
+                typst_num(g.grade.value),
+                q(&fmt_scheme_value(scheme.kind, Some(g.grade.value))),
+            )
+        })
+        .collect();
+    let einzelnoten_arr = if einzelnoten_t.is_empty() {
+        "()".to_string()
     } else {
-        let comment_col = if view.show_comments { ", 1fr" } else { "" };
-        s.push_str(&format!(
-            "#table(\n  columns: (12%, 14%{comment_col}, 10%, 12%),\n  table.header(hcell([Datum]), hcell([Typ]){}, hcell-r([Note]), hcell-r([Gewichtung])),\n",
-            if view.show_comments { ", hcell([Kommentar])" } else { "" },
-        ));
-        for g in &ov.individual_grades {
-            let mut cells = vec![
-                format!(
-                    "table.cell[#text(size: 9pt, features: (\"tnum\",))[{}]]",
-                    typst_escape(&fmt_date_de(&g.grade.date))
-                ),
-                format!(
-                    "table.cell([{}])",
-                    typst_escape(grade_type_label(&g.grade.grade_type))
-                ),
-            ];
-            if view.show_comments {
-                let note = g.grade.note.as_deref().unwrap_or("");
-                cells.push(format!(
-                    "table.cell[#text(size: 8pt, fill: c-muted)[{}]]",
-                    typst_escape(note)
-                ));
-            }
-            cells.push(format!(
-                "table.cell(align: right)[{}]",
-                chip_call(scheme, Some(g.grade.value), view.color_grades)
-            ));
-            cells.push(format!(
-                "table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]]",
-                typst_escape(&fmt_weighting_pct(g.grade.weighting, g.weight_percent))
-            ));
-            s.push_str(&format!("  {},\n", cells.join(", ")));
-        }
-        s.push_str(")\n");
-    }
+        format!("({})", einzelnoten_t.join("\n"))
+    };
 
-    if ov.average.is_none() {
-        s.push_str(&format!(
-            "#text(size: 8pt, fill: c-muted)[Für {} sind noch keine Noten erfasst.]\n",
-            typst_escape(&ov.first_name)
-        ));
-    }
-}
-
-/// Prozent-Zelle („83,3 %“) oder „–“.
-fn percent_cell(p: Option<f64>) -> String {
-    let label = fmt_percent(p);
-    if p.is_some() {
-        format!("#text(size: 9pt, features: (\"tnum\",))[{}]", typst_escape(&label))
+    // Allgemeiner Kommentar des Schülers; leer -> Abschnitt entfällt im Template.
+    let allgemein = if view.show_comments {
+        ov.student_comment.clone().unwrap_or_default()
     } else {
-        "#ndash".to_string()
-    }
-}
+        String::new()
+    };
 
-/// `examPointsLabel` der Schüler-Score-Seite: „40 / 40“ bei vollständiger Erfassung,
-/// sonst „–“ bzw. nur die Summe.
-fn exam_points_label(exam: &super::StudentScoreExam) -> Option<String> {
-    if exam.tasks.is_empty() || exam.sum_points.is_none() {
-        return None;
-    }
-    let sum = exam.sum_points.unwrap();
-    // Nenner ist immer die Summe der Aufgaben-Maxima (effective_max_points).
-    let denom = effective_max_points(exam.tasks.iter().map(|t| t.max_points).sum::<f64>());
-    Some(match denom {
-        Some(d) => format!("{} / {}", fmt_num_de(sum, 4), fmt_num_de(d, 4)),
-        None => fmt_num_de(sum, 4),
-    })
+    let notenwerte_t = notenwerte
+        .iter()
+        .map(|v| typst_num(*v))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let leistungen_arr = if leistungen_t.is_empty() {
+        "()".to_string()
+    } else {
+        format!("(\n{}\n)", leistungen_t.join("\n"))
+    };
+    format!(
+        "#let titel = {}\n\
+         #let schueler_name = {}\n\
+         #let fach = {}\n\
+         #let klasse = {}\n\
+         #let schuljahr = {}\n\
+         #let stand = {}\n\
+         #let exportiert_am = {}\n\
+         #let endnote = {}\n\
+         #let endnote_gerundet = {}\n\
+         #let endnote_anzeige = {}\n\
+         #let mit_farbe = {}\n\
+         #let schema_min = {}\n\
+         #let schema_max = {}\n\
+         #let schema_step = {}\n\
+         #let notenwerte = ({})\n\
+         #let notenfarben = ({})\n\
+         #let leistungen = {}\n\
+         #let allgemein = {}\n\
+         #let einzelnoten = {}\n",
+        q(&titel),
+        q(&schueler_name),
+        q(&ov.subject_name),
+        q(&ov.class_name),
+        q(&schuljahr),
+        q(stand),
+        q(exportiert_am),
+        endnote_t,
+        endnote_gerundet_t,
+        endnote_anzeige,
+        view.color_grades,
+        typst_num(scheme.min_value),
+        typst_num(scheme.max_value),
+        typst_num(scheme.step),
+        notenwerte_t,
+        notenfarben.join(", "),
+        leistungen_arr,
+        q(&allgemein),
+        einzelnoten_arr,
+    )
 }
 
 // ---------- Tests ----------
@@ -649,6 +544,9 @@ fn exam_points_label(exam: &super::StudentScoreExam) -> Option<String> {
 mod tests {
     use super::*;
     use crate::commands::tests::seeded_points_conn;
+
+    /// Fester Export-Zeitstempel für deterministische Tests („TT.MM.JJJJ, HH:MM Uhr“).
+    const TS: &str = "29.11.2026, 10:15 Uhr";
 
     /// Seed mit 2 Schülern, points-Leistung mit 2 Aufgaben (vollständig erfasst für
     /// beide) und einer Einzelnote — Basis für die Inhalts-Tests.
@@ -694,9 +592,11 @@ mod tests {
         ExportView {
             show_comments,
             color_grades,
-            stichtag: fmt_date_de("2026-11-29"),
-            term_label: None,
         }
+    }
+
+    fn build_student_src(conn: &Connection, id: i64, view: &ExportView, term: Option<&str>) -> String {
+        build_typst_source(conn, "student", id, view, term, TS).unwrap()
     }
 
     fn export_to_temp(
@@ -731,11 +631,30 @@ mod tests {
         (res.path, pdf)
     }
 
+    /// Sammelt allen Text aus den gelayouteten Frames (Render-Ebene, nicht nur Quelle).
+    fn frame_text(frame: &typst::layout::Frame, out: &mut String) {
+        for (_, item) in frame.items() {
+            match item {
+                typst::layout::FrameItem::Text(t) => out.push_str(t.text.as_str()),
+                typst::layout::FrameItem::Group(g) => frame_text(&g.frame, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn doc_text(doc: &typst_layout::PagedDocument) -> String {
+        let mut out = String::new();
+        for page in doc.pages() {
+            frame_text(&page.frame, &mut out);
+        }
+        out
+    }
+
     #[test]
     fn compile_produces_nonempty_pdf_without_warnings() {
         let conn = seeded_rich_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
+        let src = build_student_src(&conn, 1, &view(true, true), None);
         let (doc, warnings) = compile_doc(&src).unwrap();
         assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
         assert!(!doc.pages().is_empty());
@@ -748,34 +667,58 @@ mod tests {
     }
 
     #[test]
-    fn export_student_pdf_content_with_task_breakdown() {
+    fn export_student_pdf_content() {
         let conn = seeded_rich_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
-        assert!(src.contains("Lovelace, Ada"));
-        assert!(src.contains("Klasse 10a"));
-        // Kopf: Name ohne Klammern als Überschrift, kein „Score“-Kicker, keine Schema-Zeile.
-        assert!(src.contains("= Lovelace, Ada"), "Überschrift ohne Klammern fehlt");
-        assert!(!src.contains("= [Lovelace, Ada]"), "Klammern um den Namen noch da");
-        assert!(!src.contains("[Score]"), "„Score“-Kicker noch da");
-        assert!(!src.contains("Schema „"), "Schema-Zeile im Schüler-Kopf noch da");
-        // Gesamtübersicht-Kachel entfernt, Endnote bleibt in „Übersicht“ erhalten.
-        assert!(!src.contains("Gesamtübersicht"), "Gesamtübersicht noch da");
-        assert!(src.contains("== Übersicht"), "Abschnitt „Übersicht“ fehlt");
-        assert!(src.contains("Voraussichtliche Endnote:"));
-        assert!(src.contains("Schüler\\-Kommentar & Co"));
-        // Überall „Exportdatum“ statt „Stichtag“ (Meta-Zeile, Kopfzeile ab Seite 2, Fußzeile),
-        // ohne App-Namen im Fuß.
+        let src = build_student_src(&conn, 1, &view(true, true), None);
+        // Kopf: Name (Vorname Nachname), Fach, Klasse, Schuljahr aus dem Leistungsdatum
+        // (10.01.2024 -> 2023/24), Stand = Exportdatum — KEIN Lehrkraft-Feld.
+        assert!(src.contains("#let titel = \"Leistungsstand Mathe · Ada Lovelace\""), "{src}");
+        assert!(src.contains("#let schueler_name = \"Ada Lovelace\""));
+        assert!(src.contains("#let fach = \"Mathe\""));
+        assert!(src.contains("#let klasse = \"10a\""));
+        assert!(src.contains("#let schuljahr = \"2023/24\""), "{src}");
+        assert!(src.contains("#let stand = \"29.11.2026\""));
+        assert!(src.contains("#let exportiert_am = \"29.11.2026, 10:15 Uhr\""));
+        assert!(!src.contains("Lehrkraft"), "Lehrkraft-Feld noch da");
+        // Keine Unterschriftszeilen.
+        assert!(!src.contains("Unterschrift"), "Unterschriftszeile noch da");
+        assert!(!src.contains("Kenntnis genommen"), "Kenntnisnahme-Zeile noch da");
+        // Endnote-Karte: gewichteter Schnitt (KA 1,0 gew 1 + Einzelnote 3,0 gew 1 -> 2,0),
+        // Anzeige ungerundet mit zwei Dezimalstellen, Farbe über App-Rundung.
+        assert!(src.contains("#let endnote = 2"), "{src}");
+        assert!(src.contains("#let endnote_gerundet = 2"));
+        assert!(src.contains("#let endnote_anzeige = \"2,00\""));
+        assert!(src.contains("Zwischenstand aus #leistungen.len() Leistung(en), keine Zeugnisnote"));
+        assert_eq!(
+            src.matches("hat_punkte: true").count() + src.matches("hat_punkte: false").count(),
+            1,
+            "ein Leistungsblock: {src}"
+        );
+        // Farben kommen aus dem Schema (notenwerte/notenfarben), nicht fix 2.5/4.5.
+        assert!(src.contains("#let schema_min = 1"));
+        assert!(src.contains("#let schema_step = 0.25"));
+        assert!(src.contains("#let notenwerte = (1, 1.25,"), "{src}");
+        assert!(src.contains("#let mit_farbe = true"));
+        assert!(!src.contains("= if n < 2.5") && !src.contains("if n < 4.5"), "fixe Farbbänder noch da");
+        // Leistungsblock: Klausur mit Punktesystem (Aufgaben 25/25, 15/15, Summe 40/40).
+        assert!(src.contains("titel: \"Klausur\""));
+        assert!(src.contains("datum: \"10.01.2024\""));
+        assert!(src.contains("gew: 1, gew_anteil: 100"));
+        assert!(src.contains("note: 1, note_label: \"1,0\""));
+        assert!(src.contains("hat_punkte: true, punkte_sum: 40, max_sum: 40, pct: 100"));
+        assert!(src.contains("aufgaben: ((25, 25), (15, 15),)"));
+        // Kommentar je Leistung (grades.note) als String-Literal (Markup-Zeichen unescaped
+        // im Literal, Rendern als String ist literal).
+        assert!(src.contains("kommentar: \"Noten-Kommentar <b>x</b>\""), "{src}");
+        // Allgemeiner Kommentar + Einzelnoten-Abschnitt.
+        assert!(src.contains("#let allgemein = \"Schüler-Kommentar & Co\""), "{src}");
+        assert!(src.contains("(\"01.03.2024\", \"Mündlich\", 3, \"3,0\")"), "{src}");
+        // Fußzeile: echtes Export-Datum + dynamischer Seitenzähler.
+        assert!(src.contains("Exportiert am #exportiert_am"));
+        assert!(src.contains("Seite #counter(page).display(\"1 / 1\", both: true)"));
         assert!(!src.contains("Stichtag"), "„Stichtag“ noch im Template");
-        assert!(src.contains("Exportdatum: 29.11.2026"), "Exportdatum fehlt");
-        assert!(!src.contains("ClassMate ·"), "App-Name im Footer noch da");
-        // Aufgaben-Breakdown und Punktsumme der Klausur (25+15 von 40).
-        assert!(src.contains("Aufgabe 1: 25 \\/ 25"), "Breakdown fehlt");
-        assert!(src.contains("Aufgabe 2: 15 \\/ 15"));
-        assert!(src.contains("40 \\/ 40"));
-        assert!(src.contains("Einzelnoten\\-Kommentar"));
-        // Noten-Kommentar ist typst-escaped in der Quelle (kein rohes <b> im Markup).
-        assert!(src.contains("Noten\\-Kommentar \\<b\\>x\\<\\/b\\>"));
+
         // PDF-Grundstruktur.
         let (path, pdf) = export_to_temp(&conn, "student", 1, true, true);
         assert!(path.ends_with(".pdf"));
@@ -786,16 +729,129 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("999"));
 
-        // Kommentare aus / Farben aus.
-        let src2 = build_typst_source(&conn, "student", 1, &view(false, false), None).unwrap();
-        assert!(!src2.contains("Schüler\\-Kommentar"));
-        assert!(!src2.contains("Noten\\-Kommentar"));
-        assert!(!src2.contains("Einzelnoten\\-Kommentar"));
-        assert!(src2.contains("#chip-big(\"2,0\", none)") || src2.contains("none)"));
+        // Kommentare aus / Farben aus: Kommentarfelder leer, notenfarben neutral.
+        let src2 = build_student_src(&conn, 1, &view(false, false), None);
+        assert!(src2.contains("#let allgemein = \"\""), "{src2}");
+        assert!(src2.contains("kommentar: \"\""), "{src2}");
+        assert!(src2.contains("#let mit_farbe = false"));
+        assert!(src2.contains("rgb(23, 23, 23)"), "{src2}");
         // Werte und Struktur bleiben drin.
-        assert!(src2.contains("Lovelace, Ada") && src2.contains("40 \\/ 40") && src2.contains("\"2,0\""));
+        assert!(src2.contains("Ada Lovelace") && src2.contains("punkte_sum: 40") && src2.contains("\"2,00\""));
         let (_p2, pdf2) = export_to_temp(&conn, "student", 1, false, false);
         assert!(pdf2.starts_with(b"%PDF-"));
+    }
+
+    /// Testexport gemäß Session-Spezifikation: Schüler mit gemischten Leistungen
+    /// (Punktesystem mit Bonuspunkten, Direktnote, Durchschnittsleistung), Einzelnoten
+    /// und leerem sowie gefülltem Allgemeinkommentar.
+    #[test]
+    fn leistungsstand_gemischte_leistungen_bonus_einzelnoten_kommentar() {
+        let conn = seeded_points_conn();
+        // KA (id 1, Punkte, gew 1): Ada 25/25 + 20/15 -> Bonuspunkt (45 > 40) -> Note 1,0.
+        conn.execute(
+            "UPDATE task_points SET points = 20.0 WHERE task_id = 2 AND student_id = 1",
+            [],
+        )
+        .unwrap();
+        // Direkt-Leistung (gew 2) mit Noten-Kommentar.
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, title, weighting, input_mode)
+             VALUES (2, 1, '2024-02-05', 'Mündlich', 'Mündliche Prüfung', 2.0, 'direct')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date, note)
+             VALUES (1, 1, 2, 2.0, '2024-02-05', 'Direkt-Kommentar')",
+            [],
+        )
+        .unwrap();
+        // Durchschnittsleistung (gew 1): zwei mündliche Einzelnoten 1,0 und 3,0 -> Ø 2,0.
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind, weighting, input_mode)
+             VALUES (3, 1, '2024-03-10', 'Mündlich', 1.0, 'average')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 3, 1.0, '2024-03-01'), (1, 1, 3, 3.0, '2024-03-10')",
+            [],
+        )
+        .unwrap();
+        // Einzelnote (gew 1) im Fach.
+        conn.execute(
+            "INSERT INTO grades (class_id, student_id, exam_id, value, date, weighting, grade_type)
+             VALUES (1, 1, NULL, 3.0, '2024-04-01', 1.0, 'heft')",
+            [],
+        )
+        .unwrap();
+        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
+
+        let src = build_student_src(&conn, 1, &view(true, true), None);
+        // Drei Leistungsblöcke, nur die KA mit Punktesystem.
+        assert!(src.contains("Zwischenstand aus #leistungen.len() Leistung(en), keine Zeugnisnote"), "{src}");
+        assert_eq!(
+            src.matches("hat_punkte: true").count() + src.matches("hat_punkte: false").count(),
+            3,
+            "drei Leistungsblöcke: {src}"
+        );
+        assert!(src.contains("titel: \"Klausur\", datum: \"10.01.2024\", gew: 1, gew_anteil: 25"));
+        assert!(src.contains("titel: \"Mündlich — Mündliche Prüfung\", datum: \"05.02.2024\", gew: 2, gew_anteil: 50"));
+        assert!(src.contains("titel: \"Mündlich\", datum: \"10.03.2024\", gew: 1, gew_anteil: 25"));
+        // Bonuspunkt live in den Aufgabenzellen (x > max), nicht trunkiert.
+        assert!(src.contains("aufgaben: ((25, 25), (20, 15),)"), "{src}");
+        assert!(src.contains("punkte_sum: 45, max_sum: 40, pct: 112.5"), "{src}");
+        // Direkt-/Durchschnittsleistung: Block OHNE Aufgabenzellen und ohne Punkte-Zeile.
+        assert!(src.contains("hat_punkte: false, punkte_sum: none, max_sum: none, pct: none"), "{src}");
+        assert!(!src.contains("aufgaben: ((25, 25), (20, 15),)\", datum: \"05.02.2024\""));
+        // Endnote = gewichteter Schnitt über alle Noten inkl. Einzelnote:
+        // (1,0·1 + 2,0·2 + 2,0·1 + 3,0·1) / 4 = 2,0 -> Anzeige „2,00“.
+        assert!(src.contains("#let endnote = 2"), "{src}");
+        assert!(src.contains("#let endnote_anzeige = \"2,00\""));
+        // Schuljahr aus dem jüngsten Leistungsdatum (10.03.2024 -> 2023/24).
+        assert!(src.contains("#let schuljahr = \"2023/24\""), "{src}");
+        // Einzelnoten-Abschnitt mit schema-formatierter Note.
+        assert!(src.contains("(\"01.04.2024\", \"Heft\", 3, \"3,0\")"), "{src}");
+
+        // Gefüllter Allgemeinkommentar -> Abschnitt im gerenderten PDF.
+        conn.execute("UPDATE students SET comment = 'Konzentriert, Rechenwege notieren.' WHERE id = 1", [])
+            .unwrap();
+        let src = build_student_src(&conn, 1, &view(true, true), None);
+        assert!(src.contains("#let allgemein = \"Konzentriert, Rechenwege notieren.\""), "{src}");
+        let (doc, warnings) = compile_doc(&src).unwrap();
+        assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
+        let text = doc_text(&doc);
+        assert!(text.contains("Allgemeiner Kommentar"), "{text}");
+        assert!(text.contains("Konzentriert, Rechenwege notieren."), "{text}");
+        assert!(text.contains("2,00"), "Endnote-Anzeige fehlt: {text}");
+        assert!(text.contains("Stand 29.11.2026"), "{text}");
+        assert!(text.contains("Exportiert am 29.11.2026, 10:15 Uhr"), "Footer fehlt: {text}");
+        assert!(text.contains("20 / 15"), "Bonus-Aufgabe fehlt: {text}");
+        assert!(text.contains("45 / 40 Punkte"), "{text}");
+        assert!(!text.contains("Unterschrift"), "{text}");
+        assert!(!text.contains("Kenntnis genommen"), "{text}");
+        let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+
+        // Leerer Allgemeinkommentar -> Abschnitt wird ausgeblendet.
+        conn.execute("UPDATE students SET comment = '' WHERE id = 1", []).unwrap();
+        let src = build_student_src(&conn, 1, &view(true, true), None);
+        assert!(src.contains("#let allgemein = \"\""), "{src}");
+        let (doc, warnings) = compile_doc(&src).unwrap();
+        assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
+        let text = doc_text(&doc);
+        assert!(!text.contains("Allgemeiner Kommentar"), "Abschnitt noch da: {text}");
+        // Leistungen und Einzelnoten bleiben sichtbar.
+        assert!(text.contains("Leistungen") && text.contains("Einzelnoten"), "{text}");
+
+        // Ohne Einzelnoten -> Abschnitt entfällt.
+        conn.execute("DELETE FROM grades WHERE exam_id IS NULL", []).unwrap();
+        let src = build_student_src(&conn, 1, &view(true, true), None);
+        assert!(src.contains("#let einzelnoten = ()"), "{src}");
+        let (doc, warnings) = compile_doc(&src).unwrap();
+        assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
+        assert!(!doc_text(&doc).contains("Einzelnoten"), "Abschnitt noch da");
     }
 
     #[test]
@@ -827,7 +883,8 @@ mod tests {
     #[test]
     fn many_exams_produce_multiple_pages() {
         let conn = seeded_rich_conn();
-        // 40 Direkt-Leistungen mit je einer Note für Schüler 1 -> Schüler-PDF wird mehrseitig.
+        // 40 Direkt-Leistungen mit je einer Note für Schüler 1 -> Schüler-PDF wird mehrseitig
+        // (jeder Leistungsblock bricht als Ganzes um, breakable: false).
         for i in 2..42 {
             conn.execute(
                 "INSERT INTO exams (id, class_id, date, kind, weighting, input_mode) VALUES (?1, 1, ?2, 'Test', 1.0, 'direct')",
@@ -841,7 +898,7 @@ mod tests {
             .unwrap();
         }
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
+        let src = build_student_src(&conn, 1, &view(true, true), None);
         let (doc, warnings) = compile_doc(&src).unwrap();
         assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
         assert!(doc.pages().len() > 1, "erwartet mehrseitig, got {}", doc.pages().len());
@@ -851,10 +908,11 @@ mod tests {
 
     #[test]
     fn generated_source_compiles_for_nasty_text() {
-        // Namen/Kommentare mit Typst-Sonderzeichen dürfen den Compiler nicht stolpern lassen.
+        // Namen/Kommentare mit Typst-Sonderzeichen und Zeilenumbrüchen dürfen den Compiler
+        // nicht stolpern lassen (String-Literale in der Präambel).
         let conn = seeded_rich_conn();
         conn.execute(
-            "UPDATE students SET comment = '*fett* $x$ #h [b] <l> `r` ~ - / // = \"q\" \\ äöü <b>&amp;</b>' WHERE id = 1",
+            "UPDATE students SET comment = '*fett* $x$ #h [b] <l> `r` ~ - / // = \"q\" \\ äöü <b>&amp;</b>\nZweite Zeile\tTab' WHERE id = 1",
             [],
         )
         .unwrap();
@@ -864,52 +922,36 @@ mod tests {
         )
         .unwrap();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        for variant in ["student"] {
-            let src = build_typst_source(&conn, variant, 1, &view(true, true), None).unwrap();
-            let (doc, warnings) = compile_doc(&src).unwrap();
-            assert!(warnings.is_empty(), "Warnungen bei {variant}: {warnings:?}");
-            let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
-            assert!(pdf.starts_with(b"%PDF-"));
-        }
+        let src = build_student_src(&conn, 1, &view(true, true), None);
+        let (doc, warnings) = compile_doc(&src).unwrap();
+        assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
+        let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
     }
 
     #[test]
-    fn pdf_header_shows_term_label_and_filters_data_when_enabled() {
+    fn term_filter_filters_data_without_label_in_header() {
         // Seed: Klausur 2024-01-10 (HJ1 bei Grenze 01-31), Einzelnote 2024-03-01 (HJ2).
         let conn = seeded_two_students_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
 
-        // Deaktiviert (Default): kein Halbjahr-Label im Kopf, term-Parameter ist No-Op.
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj1")).unwrap();
-        assert!(!src.contains("Halbjahr 1"), "Label bei deaktivierter Funktion: {src}");
-        assert!(!src.contains("Ganzjährig"));
-        assert!(src.contains("Einzelnoten")); // ungefiltert
+        // Deaktiviert (Default): term-Parameter ist No-Op, alle Daten ungefiltert.
+        let src = build_student_src(&conn, 1, &view(true, true), Some("hj1"));
+        assert!(src.contains("#let einzelnoten = ("), "ungefiltert: {src}");
 
-        // Aktiviert, ohne Filter: „Ganzjährig“ im Kopf, alle Daten.
+        // Aktiviert, Filter hj1: HJ2-Einzelnote (2024-03-01) entfällt; Klausur (HJ1) bleibt.
         crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
-        assert!(src.contains("Ganzjährig · Exportdatum: 29.11.2026"));
-        assert!(src.contains("Einzelnoten"));
+        let src = build_student_src(&conn, 1, &view(true, true), Some("hj1"));
+        assert!(src.contains("#let einzelnoten = ()"), "HJ2-Einzelnote noch da: {src}");
+        assert!(src.contains("datum: \"10.01.2024\""), "HJ1-Klausur fehlt: {src}");
+        // Kopf enthält keine Halbjahres-Kennzeichnung (Kopf: Fach · Klasse · Schuljahr · Stand).
+        assert!(!src.contains("Halbjahr 1") && !src.contains("Ganzjährig"), "{src}");
 
-        // Aktiviert, Filter hj1: „Halbjahr 1“ im Kopf; HJ2-Einzelnote (2024-03-01) entfällt.
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj1")).unwrap();
-        assert!(src.contains("Halbjahr 1 · Exportdatum: 29.11.2026"), "{src}");
-        assert!(!src.contains("Ganzjährig"));
-        assert!(src.contains("Keine Einzelnoten erfasst."), "HJ2-Einzelnote noch da: {src}");
-        // Klausur (HJ1) bleibt in der Leistungsliste.
-        assert!(src.contains("=== Leistungen"));
-
-        // Filter hj2: „Halbjahr 2“, Klausur entfällt, Einzelnote bleibt.
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj2")).unwrap();
-        assert!(src.contains("Halbjahr 2 · Exportdatum: 29.11.2026"));
-        assert!(src.contains("Einzelnoten"));
-        // Keine HJ1-Leistung mehr: Hinweis auf leere Leistungsliste.
-        assert!(src.contains("Keine Leistungen in dieser Klasse angelegt."), "{src}");
-
-        // Deaktiviert nach Re-Aktivierung: wieder kein Label.
-        crate::terms::save_term_settings(&conn, false, "01-31").unwrap();
-        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj1")).unwrap();
-        assert!(!src.contains("Halbjahr 1") && !src.contains("Ganzjährig"));
+        // Filter hj2: Klausur (HJ1) entfällt -> keine Leistungen, Endnote ohne Noten.
+        let src = build_student_src(&conn, 1, &view(true, true), Some("hj2"));
+        assert!(src.contains("#let leistungen = ()"), "HJ1-Klausur noch da: {src}");
+        assert!(src.contains("#let endnote = none"), "{src}");
+        assert!(src.contains("#let einzelnoten = ("), "HJ2-Einzelnote fehlt: {src}");
     }
 
     #[test]
@@ -936,5 +978,4 @@ mod tests {
         assert!(res.path.ends_with("score-hj1.pdf"));
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }

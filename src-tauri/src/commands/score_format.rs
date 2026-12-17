@@ -54,15 +54,6 @@ pub(crate) fn fmt_weighting(w: f64) -> String {
     format!("{w}").replace('.', ",")
 }
 
-/// `formatWeightingWithPercent` (weighting-model.ts): „2 (50 %)“; percent None → nur die Zahl.
-pub(crate) fn fmt_weighting_pct(w: f64, percent: Option<f64>) -> String {
-    let base = fmt_weighting(w);
-    match percent {
-        Some(p) if p.is_finite() => format!("{base} ({} %)", (p * 100.0).round()),
-        _ => base,
-    }
-}
-
 /// `formatPercent` der Schüler-Score-Seite: „83,3 %“ bzw. „–“.
 pub(crate) fn fmt_percent(p: Option<f64>) -> String {
     match p {
@@ -126,42 +117,11 @@ pub(crate) fn color_level(kind: SchemeKind, min: f64, max: f64, value: Option<f6
     Some(SCORE_COLOR_LEVEL_COUNT - 1)
 }
 
-/// Hintergrund-Farben der Stufen g0..g5 als Hex (gespiegelt zu den 500er-Tönen mit Alpha
-/// aus dem bisherigen HTML-Export / SCORE_COLOR_LEVELS; hier als deckende RGB + transparentize).
-pub(crate) const LEVEL_BG: [&str; SCORE_COLOR_LEVEL_COUNT] =
-    ["#22c55e", "#84cc16", "#eab308", "#f59e0b", "#f97316", "#ef4444"];
-/// Deckungsgrad (Alpha) der Hintergrund-Farben 0..1 (Rest transparent).
-pub(crate) const LEVEL_BG_ALPHA: [f64; SCORE_COLOR_LEVEL_COUNT] =
-    [0.12, 0.14, 0.16, 0.16, 0.16, 0.12];
 /// Text-Farben der Stufen g0..g5 als Hex (700er-Töne wie bisher).
 pub(crate) const LEVEL_FG: [&str; SCORE_COLOR_LEVEL_COUNT] =
     ["#15803d", "#4d7c0f", "#a16207", "#b45309", "#c2410c", "#b91c1c"];
 
 // ---------- Typst-Escaping & Farben ----------
-
-/// Escape für Typst-Markup: jedes Zeichen, das im Markup eine Sonderbedeutung hat
-/// (Code `#`, Mathe `$`, Referenzen `@`, Labels `<…>`, Content-Blöcke `[…]`, Strong `*`,
-/// Emph `_`, Raw `` ` ``, nbsp `~`, Aufzählung `-`/`+`, Trennlinie `|`, Kommentar `//`,
-/// Zuweisung `=`, Backslash, Anführungszeichen), wird mit Backslash escaped.
-pub(crate) fn typst_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' | '#' | '$' | '@' | '[' | ']' | '<' | '>' | '*' | '_' | '`' | '~' | '+' | '-'
-            | '|' | '/' | '=' | '"' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Wie typst_escape, erhält aber Zeilenumbrüche als `#linebreak()` (für Kommentar-Boxen).
-pub(crate) fn typst_escape_lines(s: &str) -> String {
-    typst_escape(s).replace('\n', "#linebreak()")
-}
 
 /// Escape für einen Typst-String-Literal (z. B. `document(title: "…")`).
 pub(crate) fn typst_string_escape(s: &str) -> String {
@@ -208,9 +168,6 @@ mod tests {
         assert_eq!(fmt_num_de(2.5, 4), "2,5");
         assert_eq!(fmt_num_de(87.5, 1), "87,5");
         assert_eq!(fmt_num_de(0.25, 4), "0,25");
-        // formatWeightingWithPercent
-        assert_eq!(fmt_weighting_pct(2.0, Some(0.5)), "2 (50 %)");
-        assert_eq!(fmt_weighting_pct(1.5, None), "1,5");
         // formatPercent
         assert_eq!(fmt_percent(Some(83.33)), "83,3 %");
         assert_eq!(fmt_percent(None), "–");
@@ -230,15 +187,10 @@ mod tests {
     }
 
     #[test]
-    fn typst_escape_covers_all_markup_specials() {
-        assert_eq!(
-            typst_escape("*fett* _k_ $x$ #h @r <l> [b] `r` ~ + - | / // = \"q\" \\ a/b"),
-            "\\*fett\\* \\_k\\_ \\$x\\$ \\#h \\@r \\<l\\> \\[b\\] \\`r\\` \\~ \\+ \\- \\| \\/ \\/\\/ \\= \\\"q\\\" \\\\ a\\/b"
-        );
-        // Umlaute und „deutsche“ Anführungszeichen bleiben unberührt.
-        assert_eq!(typst_escape("äöü ß „Zitat“ – —"), "äöü ß „Zitat“ – —");
-        assert_eq!(typst_escape_lines("a\nb"), "a#linebreak()b");
+    fn typst_string_escape_covers_string_literal_specials() {
         assert_eq!(typst_string_escape("a\"b\\c"), "a\\\"b\\\\c");
+        // Umlaute und „deutsche“ Anführungszeichen bleiben unberührt.
+        assert_eq!(typst_string_escape("äöü ß „Zitat“ – —"), "äöü ß „Zitat“ – —");
     }
 
     #[test]
