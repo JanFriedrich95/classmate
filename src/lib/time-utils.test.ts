@@ -4,6 +4,7 @@
  */
 import {
   addDaysIso,
+  addMinutesHhmm,
   blockGeometry,
   clickToTimeWindow,
   DAY_END_HOUR,
@@ -137,6 +138,14 @@ eq("resizeEdgeMinutes top klemmt oben", resizeEdgeMinutes(100, 600, "top"), 420)
 eq("windowsOverlap true", windowsOverlap(480, 540, 510, 600), true);
 eq("windowsOverlap false (Berührung)", windowsOverlap(480, 540, 540, 600), false);
 eq("windowsOverlap false (davor)", windowsOverlap(480, 540, 420, 480), false);
+
+// addMinutesHhmm: Endzeit = Start + Dauer (mod 24 h)
+eq("addMinutesHhmm normal", addMinutesHhmm("10:00", 90), "11:30");
+eq("addMinutesHhmm Mitternachtüberschreitung", addMinutesHhmm("23:30", 60), "00:30");
+eq("addMinutesHhmm Mitternacht genau", addMinutesHhmm("23:00", 60), "00:00");
+eq("addMinutesHhmm Fenster konsistent zur Dauer", timeWindowMinutes("23:30", addMinutesHhmm("23:30", 60)), 60);
+eq("addMinutesHhmm Fenster konsistent (grosses Fenster)", timeWindowMinutes("22:00", addMinutesHhmm("22:00", 300)), 300);
+eq("addMinutesHhmm null Minuten", addMinutesHhmm("08:15", 0), "08:15");
 
 if (failures > 0) {
   throw new Error(`time-utils: ${failures} Check(s) fehlgeschlagen`);

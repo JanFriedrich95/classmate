@@ -27,6 +27,7 @@
   } from "$lib/assessment-views.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import FacetFilter from "$lib/components/facet-filter.svelte";
+  import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -44,6 +45,7 @@
     TableRow,
   } from "$lib/components/ui/table/index.js";
   import PlusIcon from "@lucide/svelte/icons/plus";
+  import ClockIcon from "@lucide/svelte/icons/clock";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
   import XIcon from "@lucide/svelte/icons/x";
   import BookmarkIcon from "@lucide/svelte/icons/bookmark";
@@ -297,6 +299,15 @@
 
   function openDetail(assessment: Exam) {
     void goto(`/assessments/${assessment.id}`);
+  }
+
+  // Quick-Erfassung „Korrekturzeit" (Sheet) für eine Zeile.
+  let timeSheetOpen = $state(false);
+  let timeSheetExam = $state<Exam | null>(null);
+
+  function openTimeSheet(assessment: Exam) {
+    timeSheetExam = assessment;
+    timeSheetOpen = true;
   }
 
   /** Öffnet den Lösch-Dialog einer Zeile und lädt die Anzahl der betroffenen Noten nach. */
@@ -603,6 +614,21 @@
               <Button
                 variant="ghost"
                 size="icon-sm"
+                onclick={(event) => {
+                  // Zeilen-Klick (Detail öffnen) unterdrücken.
+                  event.stopPropagation();
+                  event.preventDefault();
+                  openTimeSheet(assessment);
+                }}
+                onkeydown={(event) => event.stopPropagation()}
+                aria-label={`Korrekturzeit erfassen: ${assessmentLabel(assessment)}`}
+                title="Korrekturzeit erfassen"
+              >
+                <ClockIcon />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
                 class="text-destructive hover:bg-destructive/10 hover:text-destructive"
                 onclick={(event) => {
                   // Zeilen-Klick (Detail öffnen) unterdrücken.
@@ -791,4 +817,12 @@
   label={deleteTarget ? assessmentLabel(deleteTarget) : ""}
   gradeCount={deleteGradeCount}
   onDeleted={() => void handleExamDeleted()}
+/>
+
+<QuickTimeEntrySheet
+  bind:open={timeSheetOpen}
+  exam={timeSheetExam}
+  subtitle={timeSheetExam
+    ? `${assessmentLabel(timeSheetExam)} — Klasse ${className(timeSheetExam.class_id)}`
+    : ""}
 />

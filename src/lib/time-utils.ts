@@ -134,6 +134,16 @@ export function timeWindowMinutes(start: string, end: string): number {
   return window;
 }
 
+/**
+ * Addiert `minutes` auf eine HH:MM-Uhrzeit (mod 24 h, Mitternachtüberschreitung inklusive)
+ * und liefert HH:MM zurück. Für 0 < minutes < 1440 hat das Fenster start–Ergebnis exakt
+ * `minutes` Länge (timeWindowMinutes) — konsistent zur Backend-Validierung, die das
+ * Fenster end < start als +24 h wertet.
+ */
+export function addMinutesHhmm(hhmm: string, minutes: number): string {
+  return minutesToHhmm((hhmmToMinutes(hhmm) + minutes) % 1440);
+}
+
 /** Rundet Minuten seit Mitternacht auf das 15-Minuten-Raster (kaufmännisch). */
 export function roundToQuarterHour(minutes: number): number {
   return Math.round(minutes / 15) * 15;
