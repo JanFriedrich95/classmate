@@ -17,10 +17,12 @@ mod backup;
 pub use backup::{
     create_backup, delete_entity, deletion_preview, export_csv, reset_database, restore_backup,
 };
+mod class_export;
 mod exam_export;
 mod score_export;
 mod score_format;
 mod statistics;
+pub use class_export::export_class_pdf;
 pub use exam_export::export_exam_pdf;
 pub use score_export::export_score_pdf;
 pub use statistics::{exam_statistics, task_statistics};

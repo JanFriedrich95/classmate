@@ -431,7 +431,7 @@ fn exam_export_data_impl(
 
 /// Schuljahr aus einem ISO-Datum (JJJJ-MM-TT) nach App-Term-Logik (August–Juli):
 /// Monat >= August -> „JJJJ/JJJJ+1“, sonst „JJJJ-1/JJJJ“ (z. B. 17.12.2026 -> „2026/27“).
-fn schuljahr_of_date(date: &str) -> String {
+pub(crate) fn schuljahr_of_date(date: &str) -> String {
     let year: i64 = date
         .get(0..4)
         .and_then(|s| s.parse().ok())
@@ -450,7 +450,7 @@ fn schuljahr_of_date(date: &str) -> String {
 /// Alle darstellbaren Schema-Werte (min_value bis max_value im Schritt `step`), beste Note
 /// zuerst — gespiegelt zu distributionAxis im Frontend: 'grade' aufsteigend (beste = kleinste
 /// Note zuerst), 'points' absteigend (beste = meiste Punkte zuerst).
-fn schema_values_best_first(scheme: &GradingScheme) -> Vec<f64> {
+pub(crate) fn schema_values_best_first(scheme: &GradingScheme) -> Vec<f64> {
     let steps = if scheme.step > 0.0 {
         ((scheme.max_value - scheme.min_value) / scheme.step).round() as i64
     } else {
@@ -501,7 +501,7 @@ fn pop_stddev(values: &[f64]) -> Option<f64> {
 
 /// Echter Export-Zeitpunkt in der Zeitzone Europe/Berlin, deutsches Format
 /// („TT.MM.JJJJ, HH:MM Uhr“) — jiff bringt die IANA-Tz gebündelt mit (kein System-tz nötig).
-fn export_timestamp_berlin() -> String {
+pub(crate) fn export_timestamp_berlin() -> String {
     let now = jiff::ZonedDateTime::now();
     let berlin = match jiff::tz::TimeZone::get("Europe/Berlin") {
         Ok(tz) => now.with_time_zone(tz),
@@ -595,7 +595,7 @@ fn sort_rows_de(rows: &mut [ExamExportRow], name_mode: &str) {
 }
 
 /// Schülername im gewählten Namensmodus — gespiegelt zu `formatStudentName` (student-name.ts).
-fn format_student_name(first: &str, last: &str, name_mode: &str) -> String {
+pub(crate) fn format_student_name(first: &str, last: &str, name_mode: &str) -> String {
     if name_mode == "firstLast" {
         format!("{first} {last}")
     } else {
@@ -604,14 +604,14 @@ fn format_student_name(first: &str, last: &str, name_mode: &str) -> String {
 }
 
 /// Durchschnitt mit zwei Nachkommastellen, deutsches Komma (wie formatAvg der Detailansicht).
-fn fmt_avg_de(n: f64) -> String {
+pub(crate) fn fmt_avg_de(n: f64) -> String {
     to_fixed(n, 2).replace('.', ",")
 }
 
 // ---------- Typst-Quellgenerierung ----------
 
 /// f64 als Typst-Zahl (Rust-Display nutzt nie Exponentschreibweise).
-fn typst_num(v: f64) -> String {
+pub(crate) fn typst_num(v: f64) -> String {
     format!("{v}")
 }
 
