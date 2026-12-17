@@ -78,7 +78,7 @@
       <Button variant="ghost" size="sm" onclick={onEdit}>
         <PencilIcon /> Bearbeiten
       </Button>
-      <Separator orientation="vertical" class="h-5" />
+      <Separator orientation="vertical" class="h-5 self-center" />
       <Button
         variant="ghost"
         size="sm"
@@ -103,7 +103,7 @@
       >
         <PrinterIcon /> PDF exportieren
       </Button>
-      <Separator orientation="vertical" class="h-5" />
+      <Separator orientation="vertical" class="h-5 self-center" />
       <Button
         variant="ghost"
         size="icon-sm"

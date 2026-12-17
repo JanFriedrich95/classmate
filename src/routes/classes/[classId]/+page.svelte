@@ -1636,7 +1636,7 @@
                     Nur Schüler mit fehlenden Noten
                   </Label>
                 </div>
-                <Separator orientation="vertical" class="h-5" aria-hidden="true" />
+                <Separator orientation="vertical" class="h-5 self-center" aria-hidden="true" />
                 <!-- Sortierung als segmentierte Gruppe (dreistufig: asc → desc → Standard). -->
                 <div
                   class="flex items-center gap-0.5 rounded-md border bg-background p-0.5"
