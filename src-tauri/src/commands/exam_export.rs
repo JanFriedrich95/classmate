@@ -847,6 +847,17 @@ mod tests {
         (res.path, pdf, src)
     }
 
+    /// Sammelt allen Text aus den gelayouteten Frames (Render-Ebene, nicht nur Quelle).
+    fn frame_text(frame: &typst::layout::Frame, out: &mut String) {
+        for (_, item) in frame.items() {
+            match item {
+                typst::layout::FrameItem::Text(t) => out.push_str(t.text.as_str()),
+                typst::layout::FrameItem::Group(g) => frame_text(&g.frame, out),
+                _ => {}
+            }
+        }
+    }
+
     /// Die Testleistung fürs Qualitäts-Gate: 6 Schüler, 4 Aufgaben à 10 P (total 40),
     /// Nicht-15-Punkte-Schema (Default „Noten (1-6)“), ein Bonus (> max), ein Schüler ohne
     /// Punkte, Bestehensgrenze 4,0 gesetzt. Liefert (Daten, Typst-Quelle, PDF-Dokument).
@@ -964,6 +975,21 @@ mod tests {
         assert!(!doc.pages().is_empty());
         let pdf = typst_pdf::pdf(&doc, &typst_pdf::PdfOptions::default()).unwrap();
         assert!(pdf.starts_with(b"%PDF-") && pdf.len() > 1000);
+        // Render-Ebene: Die Noten-Spalte muss die Noten-Labels liefern — ein nicht
+        // aufgelöster Funktionsaufruf (z. B. „text(notenfarben.at(…))“ als Klartext)
+        // darf nirgends im gerenderten Text landen.
+        let mut rendered = String::new();
+        for page in doc.pages() {
+            frame_text(&page.frame, &mut rendered);
+        }
+        assert!(rendered.contains("1,0"), "Note 1,0 fehlt im Render: {rendered}");
+        assert!(rendered.contains("5,0"), "Note 5,0 fehlt im Render: {rendered}");
+        assert!(!rendered.contains("notenfarben"), "Funktionsaufruf als Klartext im Render: {rendered}");
+        assert!(!rendered.contains("note_idx"), "unaufgelöster Ausdruck im Render: {rendered}");
+        // Quell-Ebene: Content-Blöcke mit Funktionsaufruf brauchen „#“ (Markup-Modus).
+        assert!(src.contains("[#text(notenfarben.at(note_idx), weight: \"bold\")[#note_label]]"), "Noten-Zelle ohne # : {src}");
+        assert!(src.contains("[#text(weight: \"bold\")[#oe_note]]"), "Ø-Noten-Zelle ohne #: {src}");
+        assert!(!src.contains("[text("), "Content-Block mit nacktem Funktionsaufruf: {src}");
 
         // Manuelle Gegenprüfung: bei CLASSMATE_DUMP_EXPORT werden Quelle + PDF abgelegt.
         if let Ok(dir) = std::env::var("CLASSMATE_DUMP_EXPORT") {

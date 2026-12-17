@@ -70,14 +70,14 @@
   }
   row.push(if summe == none [–] else [#de(calc.round(summe, digits: 4))])
   row.push(if pct == none [–] else [#de(calc.round(pct, digits: 1))])
-  row.push(if note_idx == none [–] else [text(notenfarben.at(note_idx), weight: "bold")[#note_label]])
+  row.push(if note_idx == none [–] else [#text(notenfarben.at(note_idx), weight: "bold")[#note_label]])
   row
 }
 
 // Nur Name + Note (Direktnoten ohne Aufgaben).
 #let noten_zeile = ((name, punkte, summe, pct, note_idx, note_label)) => {
   (align(left, name),
-   if note_idx == none [–] else [text(notenfarben.at(note_idx), weight: "bold")[#note_label]])
+   if note_idx == none [–] else [#text(notenfarben.at(note_idx), weight: "bold")[#note_label]])
 }
 
 #let spiegel_block = [
@@ -124,7 +124,7 @@
     ..schueler.map(raster_zeile).flatten(),
     align(left)[*Ø*],
     ..oe_aufgaben.map(x => [#x]),
-    [#oe_sum], [#oe_pct], [text(weight: "bold")[#oe_note]])
+    [#oe_sum], [#oe_pct], [#text(weight: "bold")[#oe_note]])
   text(7.5pt, grau)[\* enthält Bonuspunkte]
 } else {
   table(columns: (2.6fr, 1fr),
