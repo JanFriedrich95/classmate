@@ -303,6 +303,35 @@
 }
 
 /*
+ * Einmaliger, dezenter Aufmerksamkeitspuls auf dem PDF-Export-Button der Leistungs-Detailansicht,
+ * genau beim Übergang zu „vollständig“ (Klasse .export-ready-pulse, gesetzt über die State-Weiche
+ * exportPulse in +page.svelte; Dauer 1600 ms — passend zum EXPORT_PULSE_MS-Timer dort).
+ * Expanding-Ring in der Akzentfarbe (--primary, Default Indigo), kein dauerhaftes Pulsieren.
+ * Global (nicht scoped), weil die Klasse dynamisch per cn() gesetzt wird — Svelte würde einen
+ * scoped-Selektor sonst als „unused“ prunen (gleiches Muster wie .cell-flash oben).
+ */
+@keyframes export-ready-pulse {
+	from {
+		box-shadow: 0 0 0 0 color-mix(in oklab, var(--primary) 55%, transparent);
+	}
+	to {
+		box-shadow: 0 0 0 14px transparent;
+	}
+}
+
+@layer utilities {
+	.export-ready-pulse {
+		animation: export-ready-pulse 1600ms ease-out;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.export-ready-pulse {
+		animation: none;
+	}
+}
+
+/*
  * Zeilen-Hinweis „zuletzt bearbeitet“ im Punkte-Raster (Klasse auf dem <tr>, Selektor
  * .row-hint). Passend zum App-Design: flache Flächen statt Rahmen — wie hover:bg-muted/50
  * auf Zeilen und bg-accent auf ausgewählten Listbox-Einträgen. Dezente Akzent-Füllung der

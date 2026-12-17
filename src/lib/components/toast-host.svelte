@@ -1,14 +1,21 @@
 <script lang="ts">
-  import { currentToast, dismissToast } from "$lib/toast.svelte.js";
+  import { currentToast, currentToastKind, dismissToast } from "$lib/toast.svelte.js";
+  import { cn } from "$lib/utils.js";
   import XIcon from "@lucide/svelte/icons/x";
 
   const message = $derived(currentToast());
+  const kind = $derived(currentToastKind());
 </script>
 
 {#if message !== null}
   <div
-    role="alert"
-    class="fixed right-4 bottom-4 z-[100] flex max-w-sm items-start gap-2 rounded-md border border-destructive/40 bg-background px-3 py-2 text-sm text-destructive"
+    role={kind === "error" ? "alert" : "status"}
+    class={cn(
+      "fixed right-4 bottom-4 z-[100] flex max-w-sm items-start gap-2 rounded-md border bg-background px-3 py-2 text-sm",
+      kind === "error"
+        ? "border-destructive/40 text-destructive"
+        : "border-primary/40 text-foreground",
+    )}
   >
     <span class="flex-1">{message}</span>
     <button

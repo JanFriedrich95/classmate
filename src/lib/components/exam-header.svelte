@@ -3,6 +3,7 @@
   import { formatDateDe } from "$lib/date-format.js";
   import { formatWeightingWithPercent } from "$lib/weighting-model.js";
   import WeightingInfo from "$lib/components/weighting-info.svelte";
+  import { cn } from "$lib/utils.js";
   import { Button } from "$lib/components/ui/button/index.js";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import PrinterIcon from "@lucide/svelte/icons/printer";
@@ -18,6 +19,8 @@
     onDelete,
     onExportPdf,
     exportBusy = false,
+    exportReady = false,
+    exportPulse = false,
   }: {
     /** Die angezeigte Leistung (nicht null — der Aufrufer guardet). */
     assessment: Exam;
@@ -37,6 +40,12 @@
     onExportPdf: () => void;
     /** true während der PDF-Export läuft (Button disabled). */
     exportBusy?: boolean;
+    /** true, sobald alle Werte der Leistung erfasst sind — der Export-Button wird
+     *  dauerhaft in der Akzentfarbe hervorgehoben (gefüllte Variante). */
+    exportReady?: boolean;
+    /** true kurz nach dem Übergang zu „vollständig“ — löst den einmaligen Pulse aus
+     *  (State-Weiche, kein document-Zugriff; Dauer siehe EXPORT_PULSE_MS unten). */
+    exportPulse?: boolean;
   } = $props();
 
   // Titel-Deduplizierung: Thema allein, sonst Leistungsart + Datum als Fallback.
@@ -59,10 +68,16 @@
         <PencilIcon /> Bearbeiten
       </Button>
       <Button
-        variant="outline"
+        variant={exportReady ? "default" : "outline"}
         onclick={onExportPdf}
         disabled={exportBusy}
-        title="Leistungsübersicht als PDF exportieren"
+        title={exportReady
+          ? "Alle Werte erfasst — Leistung ist bereit zum PDF-Export"
+          : "Leistungsübersicht als PDF exportieren"}
+        aria-label={exportReady
+          ? "PDF exportieren — alle Werte erfasst, bereit zum Export"
+          : "Leistungsübersicht als PDF exportieren"}
+        class={cn(exportPulse && "export-ready-pulse")}
       >
         <PrinterIcon /> PDF exportieren
       </Button>

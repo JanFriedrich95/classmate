@@ -66,7 +66,9 @@
   import { sortStudents } from "$lib/utils/sortStudents.js";
   import { formatStudentName, type NameDisplayMode } from "$lib/utils/student-name.js";
   import { exportExam, type ScoreExportStatus } from "$lib/exam-export.js";
+  import { currentToast, currentToastKind, showToast } from "$lib/toast.svelte.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
+  import ToastHost from "$lib/components/toast-host.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
   import ExamGradingParams from "$lib/components/exam-grading-params.svelte";
   import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
@@ -190,6 +192,7 @@
       clearTimeout(highlightTimer);
       clearTimeout(lastRowHintTimer);
       clearTimeout(flashTimer);
+      clearTimeout(exportPulseTimer);
     };
   });
 
@@ -451,6 +454,59 @@
   // Trennschärfe erst ab etwa 10 erfassten Schülern aussagekräftig — Kriterium ist der
   // Erfassungsstand der Arbeit (kpis.recorded), keine eigene Zähllogik.
   const fewRecorded = $derived(kpis !== null && kpis.recorded < 10);
+
+  // ---------- Vollständigkeit der Leistung (gemeinsame Basis für Toast + Export-Button) ----------
+
+  // Vollständig ⇔ für jeden Schüler der Klasse ein Wert erfasst (total > 0 && recorded === total).
+  // Gleiche Datenbasis wie die KPI-Karten (recorded/total): bei 'points' die vollständigen
+  // Zeilen der Punkte-Übersicht (isRowComplete — reine Wert-Vollständigkeit, bewusst unabhängig
+  // von row_state „locked“), bei 'average'/'direct' die Schüler mit grades-Zeile der Leistung.
+  // Rein reaktiv: fällt zurück, wenn ein Wert entfernt oder ein Schüler hinzugefügt wird.
+  const completeness = $derived.by(() => {
+    const o = overview;
+    const total = o?.rows.length ?? 0;
+    let recorded = 0;
+    if (assessment?.input_mode === "points") {
+      recorded = (o?.rows ?? []).filter((r) => isRowComplete(r)).length;
+    } else {
+      recorded = new Set(avgEntries.map((g) => g.student_id)).size;
+    }
+    return { recorded, total };
+  });
+  const assessmentComplete = $derived(
+    completeness.total > 0 && completeness.recorded === completeness.total,
+  );
+
+  // Einmal-Pulse auf dem Export-Button beim Übergang zu „vollständig“ (State-Weiche, Dauer
+  // 1600 ms passend zu export-ready-pulse in exam-header.svelte; kein dauerhaftes Pulsieren).
+  const EXPORT_PULSE_MS = 1600;
+  let exportPulse = $state(false);
+  let exportPulseTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Vergleich des Vollständigkeitszustands vor/nach einem Speichervorgang: feuert den
+   * Vollständigkeits-Toast genau einmal beim Übergang „unvollständig → vollständig“
+   * (beim erneuten Übergang nach einem Rückfall erneut; nie beim Seitenladen, da der
+   * Aufruf nur aus den Speicherpfaden heraus erfolgt). Eine laufende Fehlermeldung im
+   * Toast hat Vorrang — dann wird kein Info-Toast ausgelöst.
+   */
+  function notifyCompletenessTransition(wasComplete: boolean) {
+    if (wasComplete || !assessmentComplete) return;
+    // Pulse über State-Weiche neu starten (Klasse kurz entfernen, dann wieder setzen).
+    exportPulse = false;
+    requestAnimationFrame(() => {
+      exportPulse = true;
+    });
+    clearTimeout(exportPulseTimer);
+    exportPulseTimer = setTimeout(() => (exportPulse = false), EXPORT_PULSE_MS);
+    if (currentToast() !== null && currentToastKind() === "error") return;
+    showToast(
+      assessment?.input_mode === "points"
+        ? "Alle Punkte erfasst. Diese Leistung kann jetzt als PDF exportiert werden."
+        : "Alle Noten erfasst. Diese Leistung kann jetzt als PDF exportiert werden.",
+      "info",
+    );
+  }
 
   // Darstellungsmodus des Notenspiegels: Balkendiagramm (Standard beim Laden) oder Dot-Plot.
   // Reiner UI-Zustand — bewusst nicht persistiert (kein localStorage).
@@ -894,6 +950,8 @@
     }
     const date = gradeDialogDate.trim() || todayIso();
     const note = gradeDialogNote.trim();
+    // Vollständigkeitszustand VOR dem Speichern merken (Toast nur beim Übergang, nie beim Laden).
+    const wasComplete = assessmentComplete;
     try {
       const entry = await addGrade(current.id, studentId, value, date, note === "" ? null : note);
       gradeDialogOpen = false;
@@ -901,6 +959,7 @@
       error = null;
       insertAvgEntry(entry);
       recomputeAvgRow(studentId);
+      notifyCompletenessTransition(wasComplete);
       await refreshGradeAverage();
     } catch (e) {
       gradeDialogError = errorMessage(e);
@@ -999,6 +1058,8 @@
       avgError = scheme ? schemeValueError(scheme) : "Notenwert ist ungültig.";
       return false;
     }
+    // Vollständigkeitszustand VOR dem Speichern merken (Toast nur beim Übergang, nie beim Laden).
+    const wasComplete = assessmentComplete;
     try {
       const entry = await addGrade(current.id, studentId, value, todayIso(), null);
       batchCaptured = new Set(batchCaptured).add(studentId);
@@ -1007,6 +1068,7 @@
       error = null;
       insertAvgEntry(entry);
       recomputeAvgRow(studentId);
+      notifyCompletenessTransition(wasComplete);
       await refreshGradeAverage();
       return true;
     } catch (e) {
@@ -1389,11 +1451,14 @@
       pointError = null;
       return;
     }
+    // Vollständigkeitszustand VOR dem Speichern merken (Toast nur beim Übergang, nie beim Laden).
+    const wasComplete = assessmentComplete;
     try {
       await setTaskPoints(task.id, row.student_id, value);
       row.points[taskIndex] = value;
       recomputeRow(row);
       drafts[key] = value === null ? "" : formatNum(value);
+      notifyCompletenessTransition(wasComplete);
       // Notendurchschnitt live mitführen (Backend-Rechnung, kein Reload nötig).
       gradeAverage = await examGradeAverage(o.exam_id).catch(() => gradeAverage);
       // Zeile soeben vollständig geworden: sofort persistent sperren (nicht erst beim
@@ -1454,6 +1519,8 @@
     onDelete={() => (deleteTarget = assessment)}
     onExportPdf={() => void handleExportPdf()}
     exportBusy={exportBusy}
+    exportReady={assessmentComplete}
+    exportPulse={exportPulse}
   />
 
   {#if isAverage}
@@ -2460,3 +2527,6 @@
   taskPointCount={affectedTaskPoints}
   onDeleted={() => void handleExamDeleted()}
 />
+
+<!-- Toast-Host (Vollständigkeits-Hinweis beim Erreichen der Vollständigkeit). -->
+<ToastHost />
