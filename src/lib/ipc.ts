@@ -1161,7 +1161,7 @@ export interface ScorePdfExportResult {
   path: string;
 }
 
-/** Export-Variante: "class" = Klassen-Score (id = Klassen-ID), "student" = Schüler-Score (id = Schüler-ID). */
+/** Export-Variante für export_score_pdf: nur noch "student" (id = Schüler-ID). Der Klassen-PDF-Export („Notenübersicht Fach · Klasse“) läuft über exportClassPdf/export_class_pdf. */
 export type ScoreExportVariant = "class" | "student";
 
 /**
@@ -1193,6 +1193,32 @@ export function exportScorePdf(
     colorGrades,
     stichtag,
     term: term ?? null,
+  });
+}
+
+/** Ergebnis von export_class_pdf: der tatsächlich geschriebene Pfad (ggf. um `.pdf` ergänzt). */
+export interface ClassPdfExportResult {
+  path: string;
+}
+
+/**
+ * Exportiert die Klassenübersicht (Notenübersicht Fach · Klasse, Template
+ * klassenuebersicht.typ) direkt als PDF-Datei an `targetPath` (Rust-seitig via Typst
+ * in-process kompiliert). `classId` ist die Klassen-ID (eine Klasse = ein Fach),
+ * `nameMode` das aktuell gewählte Namensformat („lastFirst“/„firstLast“), `colorGrades`
+ * spiegelt die Farb-Einstellung.
+ */
+export function exportClassPdf(
+  targetPath: string,
+  classId: number,
+  nameMode: NameDisplayMode,
+  colorGrades: boolean,
+): Promise<ClassPdfExportResult> {
+  return call<ClassPdfExportResult>("export_class_pdf", {
+    targetPath,
+    classId,
+    nameMode,
+    colorGrades,
   });
 }
 

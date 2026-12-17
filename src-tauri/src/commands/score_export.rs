@@ -2,11 +2,12 @@
 //! und den früheren HTML-Datei-Export).
 //!
 //! **Design:**
-//! - `export_score_pdf(target_path, variant, id, ...)` baut die Daten über DIESELBEN
-//!   read-only Impls der Score-Seiten auf (`class_score_overview_impl` /
-//!   `student_score_overview_impl`) — keine neuen Queries, keine Logik-Duplizierung.
-//!   Beim `variant = "student"` ist `id` die Schüler-ID; die Klasse wird aus
-//!   `students.class_id` aufgelöst (eindeutig).
+//! - `export_score_pdf(target_path, variant, id, ...)` exportiert die Schüler-Score-Seite
+//!   (`variant = "student"`, `id` = Schüler-ID; die Klasse wird über `students.class_id`
+//!   aufgelöst) über dieselbe read-only Impl wie die Score-Seite
+//!   (`student_score_overview_impl`) — keine neuen Queries, keine Logik-Duplizierung.
+//!   Der Klassen-PDF-Export („Notenübersicht Fach · Klasse“) läuft separat über
+//!   `export_class_pdf` (class_export.rs, eigenes Template klassenuebersicht.typ).
 //! - Aus den DTOs wird eine Typst-Quelle generiert (lokal kompiliert, keine Pakete,
 //!   kein Netzwerk) und in-process per `typst_pdf::pdf` zu einer PDF-Datei exportiert —
 //!   identische Ausgabe auf allen Plattformen, unabhängig vom App-Theme (Dark Mode).
@@ -40,12 +41,12 @@ use typst::{Library, LibraryExt, World};
 
 use super::score_format::{
     LEVEL_BG, LEVEL_BG_ALPHA, LEVEL_FG, color_level, fmt_date_de, fmt_num_de, fmt_percent,
-    fmt_scheme_value, fmt_weighting, fmt_weighting_pct, grade_type_label, hex_rgb_expr,
+    fmt_scheme_value, fmt_weighting_pct, grade_type_label, hex_rgb_expr,
     typst_escape, typst_escape_lines, typst_string_escape,
 };
 use super::{
-    ClassScoreOverview, GradingScheme, StudentScoreOverview, class_score_overview_impl_term,
-    lock_conn, student_score_overview_impl_term, to_err, valid_date,
+    GradingScheme, StudentScoreOverview, lock_conn, student_score_overview_impl_term, to_err,
+    valid_date,
 };
 use crate::grading::{InputMode, effective_max_points};
 use crate::state::AppState;
@@ -152,8 +153,9 @@ pub(crate) struct ExportView {
     pub(crate) term_label: Option<&'static str>,
 }
 
-/// Exportiert die Score-Seite als PDF-Datei an `target_path` (in-process via Typst).
-/// `variant`: "class" (id = Klassen-ID) oder "student" (id = Schüler-ID, Klasse via students.class_id).
+/// Exportiert die Schüler-Score-Seite als PDF-Datei an `target_path` (in-process via Typst).
+/// `variant`: nur noch "student" (id = Schüler-ID, Klasse via students.class_id) — der
+/// Klassen-Export („Notenübersicht“) läuft über `export_class_pdf` (class_export.rs).
 /// `term` (optional, „hj1“/„hj2“): Halbjahres-Filter — wie in den Score-Commands; bei
 /// aktivierter Funktion erscheint die Kennzeichnung („Halbjahr 1“/„Halbjahr 2“, ohne Filter
 /// „Ganzjährig“) im PDF-Kopf und die Daten sind entsprechend gefiltert; bei deaktivierter
@@ -228,10 +230,6 @@ pub(crate) fn build_typst_source(
         ..view.clone()
     };
     match variant {
-        "class" => Ok(build_class_typst(
-            &class_score_overview_impl_term(conn, id, term)?,
-            &view,
-        )),
         "student" => {
             let class_id: i64 = conn
                 .query_row(
@@ -248,7 +246,7 @@ pub(crate) fn build_typst_source(
             ))
         }
         other => Err(format!(
-            "Unbekannte Export-Variante „{other}“ (erwartet: „class“ oder „student“)."
+            "Unbekannte Export-Variante „{other}“ (erwartet: „student“; der Klassen-Export läuft über „export_class_pdf“)."
         )),
     }
 }
@@ -409,228 +407,9 @@ pub(crate) fn effective_color_expr(class_color: &Option<String>, subject_color: 
     hex_rgb_expr(class_color.as_deref().unwrap_or(subject_color))
 }
 
-/// Schüler-Namenszelle (optional mit Kommentar-Zeile darunter, nur bei show_comments).
-fn student_name_cell(name: &str, comment: &Option<String>, view: &ExportView) -> String {
-    let mut inner = format!("#text(weight: \"bold\")[{}]", typst_escape(name));
-    if view.show_comments
-        && let Some(c) = comment
-        && !c.is_empty()
-    {
-        inner.push_str(&format!(
-            "#linebreak()#text(size: 8pt, fill: c-muted)[{}]",
-            typst_escape(c)
-        ));
-    }
-    format!("table.cell[{inner}]")
-}
-
-/// "Archiviert"-Badge als Typst-Code, leer wenn nicht archiviert.
-pub(crate) fn archived_badge(archived: bool) -> &'static str {
-    if archived { "#badge-archived " } else { "" }
-}
-
 /// Kleiner dezenterner Text unter einer Zelle (z. B. Punktesumme oder Kommentar).
 pub(crate) fn sub_line(text: &str) -> String {
     format!("#linebreak()#text(size: 7pt, fill: c-muted)[{}]", typst_escape(text))
-}
-
-// ---------- Klassen-Score ----------
-
-fn build_class_typst(ov: &ClassScoreOverview, view: &ExportView) -> String {
-    let scheme = &ov.scheme;
-    let color = effective_color_expr(&ov.class_color, &ov.subject_color);
-    let mut s = prelude(
-        &format!(
-            "ClassMate — Score · Klasse {} — {}",
-            ov.class_name, ov.subject_name
-        ),
-        &format!("Score · Klasse {} · Exportdatum: {}", ov.class_name, view.stichtag),
-        &view.stichtag,
-    );
-
-    // Kopf: Klasse + Fach (mit Farbpunkt), Schülerzahl, Halbjahr (falls aktiv), Exportdatum.
-    s.push_str(&format!(
-        "= #dot({color}) Klasse {} — {}\n",
-        typst_escape(&ov.class_name),
-        typst_escape(&ov.subject_name)
-    ));
-    let badge = archived_badge(ov.archived);
-    // Halbjahres-Kennzeichnung nur bei aktivierter Funktion (term_label = None sonst).
-    let term_part = view
-        .term_label
-        .map(|l| format!("{l} · "))
-        .unwrap_or_default();
-    s.push_str(&format!(
-        "#text(size: 9pt, fill: c-muted)[{badge}{} Schüler · {term_part}Exportdatum: {}]\n",
-        ov.students.len(),
-        typst_escape(&view.stichtag)
-    ));
-
-    let has_any_grades = ov.students.iter().any(|s| s.overall_average.is_some());
-
-    // Notenliste: Schüler als Zeilen, voraussichtliche Endnote.
-    s.push_str("== Notenliste\n");
-    s.push_str("#text(size: 8pt, fill: c-muted)[— voraussichtliche Endnote (gewichteter Schnitt der Noten des Schülers)]\n");
-    if ov.students.is_empty() {
-        s.push_str("#text(size: 9pt, fill: c-muted)[In dieser Klasse sind keine Schüler angelegt.]\n");
-    } else {
-        s.push_str("#table(\n  columns: (1fr, 16%),\n  table.header(hcell([Schüler]), hcell-c([Endnote #linebreak() #text(size: 7pt, fill: c-muted)[vorauss.]])),\n");
-        for student in &ov.students {
-            let name = format!("{}, {}", student.last_name, student.first_name);
-            s.push_str(&format!(
-                "  {},\n  table.cell(align: center)[{}],\n",
-                student_name_cell(&name, &student.comment, view),
-                chip_call(scheme, student.overall_average, view.color_grades)
-            ));
-        }
-        s.push_str(")\n");
-    }
-
-    if !has_any_grades {
-        s.push_str(&format!(
-            "#box(inset: 10pt, width: 100%, stroke: (paint: c-cellline, thickness: 0.5pt, dash: \"dashed\"), radius: 4pt, align: center)[#text(size: 9pt, fill: c-muted)[Für die Klasse {} sind noch keine Noten erfasst.]]\n",
-            typst_escape(&ov.class_name)
-        ));
-    }
-
-    build_class_matrix(ov, view, &mut s);
-    s
-}
-
-fn build_class_matrix(ov: &ClassScoreOverview, view: &ExportView, s: &mut String) {
-    let scheme = &ov.scheme;
-    let meta = format!(
-        "{} {}{}",
-        ov.columns.len(),
-        if ov.columns.len() == 1 { "Leistung" } else { "Leistungen" },
-        if ov.individual_grades.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " · {} {}",
-                ov.individual_grades.len(),
-                if ov.individual_grades.len() == 1 { "Einzelnote" } else { "Einzelnoten" }
-            )
-        }
-    );
-    s.push_str(&format!(
-        "== Notenmatrix — {}\n#text(size: 8pt, fill: c-muted)[{}]\n",
-        typst_escape(&ov.subject_name),
-        typst_escape(&meta)
-    ));
-
-    if ov.columns.is_empty() {
-        s.push_str("#text(size: 9pt, fill: c-muted)[Keine Leistungen in dieser Klasse angelegt.]\n");
-    } else {
-        // Matrix: Spalten = Leistungen, Zeilen = Schüler; Kopfzeile wiederholt sich je Seite.
-        let mut cols = String::from("  columns: (18%");
-        for _ in &ov.columns {
-            cols.push_str(", 1fr");
-        }
-        cols.push_str(", 12%),\n");
-        s.push_str(&format!("#table(\n{cols}  table.header(hcell([Schüler])"));
-        for col in &ov.columns {
-            let mut head = format!(
-                "#text(size: 7pt)[{}]{}",
-                typst_escape(&fmt_date_de(&col.date)),
-                sub_line(&format!(
-                    "{}{}",
-                    col.kind,
-                    col.title
-                        .as_deref()
-                        .map(|t| format!(" — {t}"))
-                        .unwrap_or_default()
-                ))
-            );
-            if col.input_mode == InputMode::Direct {
-                head.push_str(" #badge-direct");
-            }
-            head.push_str(&sub_line(&format!("Gew. {}", fmt_weighting(col.weighting))));
-            s.push_str(&format!(", hcell-c([{head}])"));
-        }
-        s.push_str(", hcell-c([Endnote #linebreak() #text(size: 7pt, fill: c-muted)[vorauss.]])),\n");
-        for (i, student) in ov.students.iter().enumerate() {
-            let row = &ov.matrix[i];
-            let name = format!("{}, {}", student.last_name, student.first_name);
-            let mut cells = vec![student_name_cell(&name, &student.comment, view)];
-            for (k, cell) in row.iter().enumerate() {
-                let col = &ov.columns[k];
-                let mut content = match cell {
-                    None => "#ndash".to_string(),
-                    Some(cell) => match cell.value {
-                        None => "#ndash".to_string(),
-                        Some(v) => chip_call(scheme, Some(v), view.color_grades),
-                    },
-                };
-                if let Some(cell) = cell
-                    && let (Some(sum), Some(denom)) = (cell.sum_points, col.points_denominator)
-                    && sum.is_finite()
-                    && denom.is_finite()
-                    && denom > 0.0
-                {
-                    content.push_str(&sub_line(&format!(
-                        "{} / {}",
-                        fmt_num_de(sum, 4),
-                        fmt_num_de(denom, 4)
-                    )));
-                }
-                if let Some(cell) = cell
-                    && view.show_comments
-                    && let Some(note) = &cell.note
-                    && !note.is_empty()
-                {
-                    content.push_str(&sub_line(note));
-                }
-                cells.push(format!("table.cell(align: center)[{content}]"));
-            }
-            cells.push(format!(
-                "table.cell(align: center)[{}]",
-                chip_call(scheme, student.overall_average, view.color_grades)
-            ));
-            s.push_str(&format!("  {},\n", cells.join(", ")));
-        }
-        s.push_str(")\n");
-    }
-
-    // Einzelnoten der Klasse.
-    if !ov.individual_grades.is_empty() {
-        let comment_col = if view.show_comments { ", 1fr" } else { "" };
-        s.push_str(&format!(
-            "=== Einzelnoten\n#table(\n  columns: (1fr, 12%, 12%, 10%{comment_col}, 12%),\n  table.header(hcell([Schüler]), hcell([Datum]), hcell([Typ]), hcell-r([Note]){}, hcell-r([Gewichtung])),\n",
-            if view.show_comments { ", hcell([Kommentar])" } else { "" },
-        ));
-        for g in &ov.individual_grades {
-            let name = format!("{}, {}", g.last_name, g.first_name);
-            let mut cells = vec![
-                format!("table.cell([{}])", typst_escape(&name)),
-                format!(
-                    "table.cell[#text(size: 9pt, features: (\"tnum\",))[{}]]",
-                    typst_escape(&fmt_date_de(&g.grade.date))
-                ),
-                format!(
-                    "table.cell([{}])",
-                    typst_escape(grade_type_label(&g.grade.grade_type))
-                ),
-                format!(
-                    "table.cell(align: right)[{}]",
-                    chip_call(scheme, Some(g.grade.value), view.color_grades)
-                ),
-            ];
-            if view.show_comments {
-                let note = g.grade.note.as_deref().unwrap_or("");
-                cells.push(format!(
-                    "table.cell[#text(size: 8pt, fill: c-muted)[{}]]",
-                    typst_escape(note)
-                ));
-            }
-            cells.push(format!(
-                "table.cell(align: right)[#text(size: 9pt, features: (\"tnum\",))[{}]]",
-                typst_escape(&fmt_weighting_pct(g.grade.weighting, g.weight_percent))
-            ));
-            s.push_str(&format!("  {},\n", cells.join(", ")));
-        }
-        s.push_str(")\n");
-    }
 }
 
 // ---------- Schüler-Score ----------
@@ -956,7 +735,7 @@ mod tests {
     fn compile_produces_nonempty_pdf_without_warnings() {
         let conn = seeded_rich_conn();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
         let (doc, warnings) = compile_doc(&src).unwrap();
         assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
         assert!(!doc.pages().is_empty());
@@ -966,59 +745,6 @@ mod tests {
         // Fonts eingebettet?
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("Inter-Regular") && text.contains("Inter-Bold"));
-    }
-
-    #[test]
-    fn export_class_pdf_content_and_structure() {
-        let conn = seeded_two_students_conn();
-        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
-        // DTO-Ebene (Typst-Eingabedaten): Kopf, Fach, Exportdatum, Schüler, Noten.
-        assert!(src.contains("Klasse 10a"), "Klasse fehlt");
-        assert!(src.contains("Mathe"), "Fach fehlt");
-        assert!(src.contains("Notenliste"));
-        assert!(src.contains("Notenmatrix"));
-        assert!(src.contains("Lovelace, Ada"));
-        assert!(src.contains("Turing, Alan"));
-        // Kopf wie im Schüler-Template: Klasse + Fach ohne Klammern, kein „Score“-Kicker,
-        // keine Schema-Zeile; überall „Exportdatum“ statt „Stichtag“, ohne App-Namen im Fuß.
-        assert!(src.contains("= #dot("), "Überschrift ohne Klammern fehlt");
-        assert!(!src.contains("= [#dot("), "Klammern um die Überschrift noch da");
-        assert!(!src.contains("Score · Klassenliste"), "„Score“-Kicker noch da");
-        assert!(!src.contains("Schema „"), "Schema-Zeile noch da");
-        assert!(!src.contains("Stichtag"), "„Stichtag“ noch im Template");
-        assert!(src.contains("Exportdatum: 29.11.2026"), "Exportdatum fehlt");
-        assert!(!src.contains("ClassMate ·"), "App-Name im Footer noch da");
-        // Farbskala an: Note 1,0 (Ada) ist Stufe 0, Note 4,25 (Alan) ist Stufe 3.
-        assert!(src.contains("#chip(\"1,0\", 0)"), "g0-Chip fehlt: {src}");
-        assert!(src.contains("#chip(\"4,25\", 3)"), "g3-Chip fehlt");
-        // Punktesumme in der Matrix: 40 / 40 bzw. 15 / 40.
-        assert!(src.contains("40 \\/ 40"));
-        assert!(src.contains("15 \\/ 40"));
-        // Einzelnote mit Kommentar (Kommentare an).
-        assert!(src.contains("Einzelnoten"));
-        assert!(src.contains("Einzelnoten\\-Kommentar"));
-        // Tabellenkopf wiederholt sich je Seite.
-        assert!(src.contains("table.header("));
-        // PDF schreiben + Magic Bytes.
-        let (path, pdf) = export_to_temp(&conn, "class", 1, true, true);
-        assert!(path.ends_with("score-test.pdf"), "Pfad: {path}");
-        assert!(pdf.starts_with(b"%PDF-") && !pdf.is_empty());
-    }
-
-    #[test]
-    fn export_class_hides_comments_and_colors_when_disabled() {
-        let conn = seeded_two_students_conn();
-        crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(false, false), None).unwrap();
-        assert!(!src.contains("Einzelnoten\\-Kommentar"));
-        // Neutrale Darstellung: Stufe none statt 0/3.
-        assert!(src.contains("#chip(\"1,0\", none)"));
-        assert!(!src.contains("#chip(\"1,0\", 0)"));
-        // Struktur bleibt: Tabellen und Namen drin.
-        assert!(src.contains("Notenliste") && src.contains("Lovelace, Ada"));
-        let (_path, pdf) = export_to_temp(&conn, "class", 1, false, false);
-        assert!(pdf.starts_with(b"%PDF-"));
     }
 
     #[test]
@@ -1073,36 +799,49 @@ mod tests {
     }
 
     #[test]
-    fn export_rejects_unknown_variant_empty_path_and_bad_date() {
+    fn export_rejects_unknown_variant_class_variant_empty_path_and_bad_date() {
         let conn = seeded_rich_conn();
+        // Unbekannte Variante -> Fehler nennt die einzige gültige Variante „student“.
         assert!(
             export_score_pdf_impl(&conn, "/tmp/x.pdf", "klasse", 1, true, true, "2026-11-29", None)
                 .unwrap_err()
-                .contains("class")
+                .contains("student")
+        );
+        // Die frühere Klassen-Variante ist rausgereicht: Klassen-PDF läuft über export_class_pdf.
+        assert!(
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 1, true, true, "2026-11-29", None)
+                .unwrap_err()
+                .contains("export_class_pdf")
         );
         assert!(
-            export_score_pdf_impl(&conn, "   ", "class", 1, true, true, "2026-11-29", None).is_err()
+            export_score_pdf_impl(&conn, "   ", "student", 1, true, true, "2026-11-29", None).is_err()
         );
         assert!(
-            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 1, true, true, "29.11.2026", None).is_err()
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "student", 1, true, true, "29.11.2026", None).is_err()
         );
         assert!(
-            export_score_pdf_impl(&conn, "/tmp/x.pdf", "class", 999, true, true, "2026-11-29", None).is_err()
+            export_score_pdf_impl(&conn, "/tmp/x.pdf", "student", 999, true, true, "2026-11-29", None).is_err()
         );
     }
 
     #[test]
-    fn many_students_produce_multiple_pages() {
+    fn many_exams_produce_multiple_pages() {
         let conn = seeded_rich_conn();
-        for i in 4..80 {
+        // 40 Direkt-Leistungen mit je einer Note für Schüler 1 -> Schüler-PDF wird mehrseitig.
+        for i in 2..42 {
             conn.execute(
-                "INSERT INTO students (id, class_id, first_name, last_name) VALUES (?1, 1, ?2, ?3)",
-                params![i, format!("Vor{i:02}"), format!("Nach{i:02}")],
+                "INSERT INTO exams (id, class_id, date, kind, weighting, input_mode) VALUES (?1, 1, ?2, 'Test', 1.0, 'direct')",
+                params![i, format!("2024-04-{:02}", (i % 28) + 1)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO grades (class_id, student_id, exam_id, value, date) VALUES (1, 1, ?1, 2.0, '2024-04-01')",
+                params![i],
             )
             .unwrap();
         }
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
         let (doc, warnings) = compile_doc(&src).unwrap();
         assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
         assert!(doc.pages().len() > 1, "erwartet mehrseitig, got {}", doc.pages().len());
@@ -1125,7 +864,7 @@ mod tests {
         )
         .unwrap();
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
-        for variant in ["class", "student"] {
+        for variant in ["student"] {
             let src = build_typst_source(&conn, variant, 1, &view(true, true), None).unwrap();
             let (doc, warnings) = compile_doc(&src).unwrap();
             assert!(warnings.is_empty(), "Warnungen bei {variant}: {warnings:?}");
@@ -1141,39 +880,35 @@ mod tests {
         crate::commands::recompute_all_exam_grades(&conn, 1).unwrap();
 
         // Deaktiviert (Default): kein Halbjahr-Label im Kopf, term-Parameter ist No-Op.
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj1")).unwrap();
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj1")).unwrap();
         assert!(!src.contains("Halbjahr 1"), "Label bei deaktivierter Funktion: {src}");
         assert!(!src.contains("Ganzjährig"));
-        assert!(src.contains("2 Schüler · Exportdatum:")); // ungefiltert
+        assert!(src.contains("Einzelnoten")); // ungefiltert
 
         // Aktiviert, ohne Filter: „Ganzjährig“ im Kopf, alle Daten.
         crate::terms::save_term_settings(&conn, true, "01-31").unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), None).unwrap();
-        assert!(src.contains("2 Schüler · Ganzjährig · Exportdatum: 29.11.2026"));
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), None).unwrap();
+        assert!(src.contains("Ganzjährig · Exportdatum: 29.11.2026"));
         assert!(src.contains("Einzelnoten"));
 
         // Aktiviert, Filter hj1: „Halbjahr 1“ im Kopf; HJ2-Einzelnote (2024-03-01) entfällt.
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj1")).unwrap();
-        assert!(src.contains("2 Schüler · Halbjahr 1 · Exportdatum: 29.11.2026"), "{src}");
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj1")).unwrap();
+        assert!(src.contains("Halbjahr 1 · Exportdatum: 29.11.2026"), "{src}");
         assert!(!src.contains("Ganzjährig"));
-        assert!(!src.contains("Einzelnoten"), "HJ2-Einzelnote noch da: {src}");
-        // Klausur (HJ1) bleibt in der Matrix.
-        assert!(src.contains("Notenmatrix"));
+        assert!(src.contains("Keine Einzelnoten erfasst."), "HJ2-Einzelnote noch da: {src}");
+        // Klausur (HJ1) bleibt in der Leistungsliste.
+        assert!(src.contains("=== Leistungen"));
 
-        // Filter hj2: „Halbjahr 2“, Klausur-Spalte entfällt, Einzelnote bleibt.
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj2")).unwrap();
+        // Filter hj2: „Halbjahr 2“, Klausur entfällt, Einzelnote bleibt.
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj2")).unwrap();
         assert!(src.contains("Halbjahr 2 · Exportdatum: 29.11.2026"));
         assert!(src.contains("Einzelnoten"));
-        // Keine HJ1-Leistung mehr als Spalte: Matrix ohne Klausur-Spalte (0 Leistungen).
-        assert!(src.contains("0 Leistungen"), "{src}");
-
-        // Schüler-Variante: gleiches Label im Kopf.
-        let src = build_typst_source(&conn, "student", 2, &view(true, true), Some("hj2")).unwrap();
-        assert!(src.contains("Halbjahr 2 · Exportdatum: 29.11.2026"), "{src}");
+        // Keine HJ1-Leistung mehr: Hinweis auf leere Leistungsliste.
+        assert!(src.contains("Keine Leistungen in dieser Klasse angelegt."), "{src}");
 
         // Deaktiviert nach Re-Aktivierung: wieder kein Label.
         crate::terms::save_term_settings(&conn, false, "01-31").unwrap();
-        let src = build_typst_source(&conn, "class", 1, &view(true, true), Some("hj1")).unwrap();
+        let src = build_typst_source(&conn, "student", 1, &view(true, true), Some("hj1")).unwrap();
         assert!(!src.contains("Halbjahr 1") && !src.contains("Ganzjährig"));
     }
 
@@ -1188,7 +923,7 @@ mod tests {
         let res = export_score_pdf_impl(
             &conn,
             target.to_str().unwrap(),
-            "class",
+            "student",
             1,
             true,
             true,
