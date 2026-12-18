@@ -1785,6 +1785,24 @@ fn recompute_scheme_grades(conn: &Connection, scheme_id: i64) -> Result<(), Stri
     Ok(())
 }
 
+/// Berechnet die Noten aller Leistungen einer Klasse neu (z. B. nach einem
+/// Schema-Wechsel der Klasse in update_class — AGENTS.md-Konsistenzregel).
+fn recompute_class_grades(conn: &Connection, class_id: i64) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM exams WHERE class_id = ?1 ORDER BY id")
+        .map_err(to_err)?;
+    let exam_ids = stmt
+        .query_map(params![class_id], |row| row.get::<_, i64>(0))
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+    for exam_id in exam_ids {
+        recompute_all_exam_grades(conn, exam_id)?;
+    }
+    Ok(())
+}
+
 // ---------- Klassen ----------
 
 /// Klassenliste. Standardmäßig nur aktive Klassen (`archived = 0`) — archivierte Klassen
@@ -1882,7 +1900,10 @@ fn add_class_impl(
 /// sofort zum neuen Fach der Klasse, siehe Migration 0010). Die Farbe ändert dieser
 /// Command nicht (eigenes `update_class_color`). Ein Schema-Wechsel ist erlaubt, auch
 /// wenn bestehende Noten danach außerhalb des neuen Wertebereichs liegen — die Auswirkung
-/// kann vorher über `class_scheme_impact` geprüft werden (Warnung im UI).
+/// kann vorher über `class_scheme_impact` geprüft werden (Warnung im UI). Wechselt
+/// `grading_scheme_id` tatsächlich, werden die Noten aller Leistungen der Klasse in
+/// derselben Transaktion neu berechnet (AGENTS.md-Konsistenzregel, analog
+/// update_grading_scheme); ohne Schema-Wechsel läuft kein Recompute.
 #[tauri::command]
 pub fn update_class(
     state: State<'_, AppState>,
@@ -1918,11 +1939,25 @@ fn update_class_impl(
         ));
     }
     let tx = conn.transaction().map_err(to_err)?;
+    // Schema-Wechsel erkennen: nur bei tatsächlichem Wechsel der grading_scheme_id
+    // werden die Noten der Klasse neu berechnet (kein unnötiger Recompute sonst).
+    let old_scheme_id: i64 = tx
+        .query_row(
+            "SELECT grading_scheme_id FROM classes WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
     tx.execute(
         "UPDATE classes SET name = ?1, grading_scheme_id = ?2, subject_id = ?3 WHERE id = ?4",
         params![name, grading_scheme_id, subject_id, id],
     )
     .map_err(db_err(DbContext::Class))?;
+    if old_scheme_id != grading_scheme_id {
+        // AGENTS.md-Konsistenzregel: Schema-Wechsel zieht den Recompute der betroffenen
+        // grades-Zeilen in derselben Transaktion nach sich.
+        recompute_class_grades(&tx, id)?;
+    }
     let class = load_class(&tx, id)?;
     tx.commit().map_err(to_err)?;
     Ok(class)
@@ -11406,6 +11441,50 @@ mod tests {
         assert_eq!(c.color, None);
         // Unbekannte Klasse -> Fehler.
         assert!(update_class_color_impl(&mut conn, 999, None).is_err());
+    }
+
+    /// Schema-Wechsel über update_class: die grades-Zeilen der Klasse werden in derselben
+    /// Transaktion neu berechnet (Noten 1-6 -> KMK-Punkte 15-0: 100 % -> 15 P, 37,5 % -> 3 P).
+    #[test]
+    fn update_class_recomputes_grades_when_grading_scheme_changes() {
+        let mut conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Schema 1 (Noten 1-6): Ada 40/40 = 100 % -> 1,0; Alan 15/40 = 37,5 % -> 4,25;
+        // Grace unvollständig -> keine Note.
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 3), None);
+
+        // Schema-Wechsel auf Punkte-Schema 2 (KMK 15-0) über update_class.
+        let c = update_class_impl(&mut conn, 1, "10a", 1, 2).unwrap();
+        assert_eq!(c.grading_scheme_id, 2);
+        // Noten konsistent zum neuen Schema: 100 % -> 15 Punkte, 37,5 % -> 3 Punkte.
+        assert_eq!(grade_value(&conn, 1, 1), Some(15.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(3.0));
+        assert_eq!(grade_value(&conn, 1, 3), None);
+    }
+
+    /// Kontrollfall: update_class OHNE Schema-Wechsel darf keinen Recompute auslösen —
+    /// eine manuell verzerrte Note bleibt unverändert.
+    #[test]
+    fn update_class_without_scheme_change_leaves_grades_untouched() {
+        let mut conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Manuell verzerrte Note (Ada hätte berechnet 1,0): ohne Schema-Wechsel darf
+        // kein Recompute laufen.
+        conn.execute(
+            "UPDATE grades SET value = 5.0 WHERE exam_id = 1 AND student_id = 1",
+            [],
+        )
+        .unwrap();
+
+        let c = update_class_impl(&mut conn, 1, "10a umbenannt", 1, 1).unwrap();
+        assert_eq!(c.name, "10a umbenannt");
+        assert_eq!(c.grading_scheme_id, 1);
+        // Noten unverändert (verzerrte 5,0 bleibt, kein Recompute).
+        assert_eq!(grade_value(&conn, 1, 1), Some(5.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 3), None);
     }
 
     #[test]
