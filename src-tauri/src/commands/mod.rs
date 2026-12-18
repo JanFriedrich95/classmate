@@ -1999,10 +1999,29 @@ fn update_class_color_impl(
 #[tauri::command]
 pub fn delete_class(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let mut conn = lock_conn(&state)?;
-    if !class_exists(&conn, id)? {
+    delete_class_impl(&mut conn, id)
+}
+
+/// Löscht eine Klasse samt Schülern/Leistungen/Noten (ON DELETE CASCADE). Zeiteinträge
+/// (time_entries) bleiben als Journal erhalten: die Verknüpfungen class_id sowie exam_id
+/// der Leistungen dieser Klasse werden auf NULL gesetzt (ab Migration 0023 per
+/// ON DELETE SET NULL, hier zusätzlich explizit — greift auch ohne aktives FK-Pragma).
+fn delete_class_impl(conn: &mut Connection, id: i64) -> Result<(), String> {
+    if !class_exists(conn, id)? {
         return Err(format!("Keine Klasse mit der ID {id} gefunden."));
     }
     let tx = conn.transaction().map_err(to_err)?;
+    // Zeiteinträge der Klasse bzw. ihrer Leistungen lösen (vor dem Löschen der Leistungen).
+    tx.execute(
+        "UPDATE time_entries SET exam_id = NULL WHERE exam_id IN (SELECT id FROM exams WHERE class_id = ?1)",
+        params![id],
+    )
+    .map_err(db_err(DbContext::TimeEntry))?;
+    tx.execute(
+        "UPDATE time_entries SET class_id = NULL WHERE class_id = ?1",
+        params![id],
+    )
+    .map_err(db_err(DbContext::TimeEntry))?;
     // Schüler, Leistungen und Noten werden über ON DELETE CASCADE entfernt.
     tx.execute("DELETE FROM classes WHERE id = ?1", params![id])
         .map_err(db_err(DbContext::Class))?;
@@ -2493,6 +2512,14 @@ fn delete_subject_impl(conn: &mut Connection, id: i64) -> Result<(), String> {
         });
     }
     let tx = conn.transaction().map_err(to_err)?;
+    // Zeiteinträge, die das Fach direkt verknüpfen, bleiben als Journal erhalten und
+    // verlieren nur die Verknüpfung (ab Migration 0023 per ON DELETE SET NULL, hier
+    // zusätzlich explizit — greift auch ohne aktives FK-Pragma).
+    tx.execute(
+        "UPDATE time_entries SET subject_id = NULL WHERE subject_id = ?1",
+        params![id],
+    )
+    .map_err(db_err(DbContext::TimeEntry))?;
     tx.execute("DELETE FROM subjects WHERE id = ?1", params![id])
         .map_err(db_err(DbContext::Subject))?;
     tx.commit().map_err(to_err)?;
@@ -3327,6 +3354,14 @@ fn delete_exam_tx(conn: &mut Connection, id: i64) -> Result<(), String> {
         .map_err(db_err(DbContext::ExamTask))?;
     tx.execute("DELETE FROM grades WHERE exam_id = ?1", params![id])
         .map_err(db_err(DbContext::Grade))?;
+    // Zeiteinträge der Leistung bleiben als Journal erhalten und verlieren nur die
+    // Verknüpfung (ab Migration 0023 per ON DELETE SET NULL, hier zusätzlich explizit —
+    // greift auch ohne aktives FK-Pragma).
+    tx.execute(
+        "UPDATE time_entries SET exam_id = NULL WHERE exam_id = ?1",
+        params![id],
+    )
+    .map_err(db_err(DbContext::TimeEntry))?;
     tx.execute("DELETE FROM exams WHERE id = ?1", params![id])
         .map_err(db_err(DbContext::Exam))?;
     tx.commit().map_err(to_err)?;
@@ -8503,6 +8538,117 @@ mod tests {
         assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 1);
     }
 
+    /// B1: delete_class_impl löscht die Klasse ohne FK-Fehler, obwohl Zeiteinträge sie
+    /// verknüpfen — die Einträge bleiben als Journal erhalten, class_id/exam_id werden NULL.
+    #[test]
+    fn delete_class_keeps_time_entries_and_nulls_references() {
+        let mut conn = seeded_points_conn();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, class_id, subject_id, exam_id)
+             VALUES (1, '2024-01-10', 45, 1, 1, 1, 1), (2, '2024-01-11', 30, 6, 1, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+
+        delete_class_impl(&mut conn, 1).unwrap();
+
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM classes"), 0);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 0);
+        // Zeiteinträge bleiben erhalten; class_id/exam_id sind NULL, subject_id unberührt.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM time_entries"), 2);
+        let refs: (Option<i64>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT MAX(class_id), MAX(subject_id), MAX(exam_id) FROM time_entries",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(refs, (None, Some(1), None));
+    }
+
+    /// B1: gleicher Pfad ohne aktives PRAGMA foreign_keys — die expliziten UPDATEs in
+    /// delete_class_impl stellen sicher, dass keine Verknüpfung hängen bleibt.
+    #[test]
+    fn delete_class_keeps_time_entries_even_without_foreign_keys_pragma() {
+        let mut conn = seeded_points_conn();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, class_id, exam_id)
+             VALUES (1, '2024-01-10', 45, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        delete_class_impl(&mut conn, 1).unwrap();
+
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM time_entries"), 1);
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                "SELECT COUNT(*) FROM time_entries WHERE class_id IS NULL AND exam_id IS NULL"
+            ),
+            1
+        );
+    }
+
+    /// B1: delete_subject_impl erhält Zeiteinträge, die das Fach verknüpfen — subject_id
+    /// wird NULL, kein FK-Fehler.
+    #[test]
+    fn delete_subject_keeps_time_entries_and_nulls_reference() {
+        let mut conn = seeded_points_conn();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (2, 'Sport')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, subject_id)
+             VALUES (1, '2024-01-10', 45, 1, 2)",
+            [],
+        )
+        .unwrap();
+
+        delete_subject_impl(&mut conn, 2).unwrap();
+
+        assert_eq!(
+            scalar_i64(&conn, "SELECT COUNT(*) FROM subjects WHERE id = 2"),
+            0
+        );
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM time_entries"), 1);
+        let subject_ref: Option<i64> = conn
+            .query_row(
+                "SELECT subject_id FROM time_entries WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(subject_ref, None);
+    }
+
+    /// B1: delete_exam_tx erhält Zeiteinträge der Leistung — exam_id wird NULL,
+    /// class_id-Verknüpfung bleibt unberührt.
+    #[test]
+    fn delete_exam_keeps_time_entries_and_nulls_exam_reference() {
+        let mut conn = seeded_points_conn();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, class_id, exam_id)
+             VALUES (1, '2024-01-10', 45, 4, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        delete_exam_tx(&mut conn, 1).unwrap();
+
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 0);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM time_entries"), 1);
+        let (exam_ref, class_ref): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT exam_id, class_id FROM time_entries WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(exam_ref, None);
+        assert_eq!(class_ref, Some(1));
+    }
+
     #[test]
     fn recompute_uses_task_max_sum_as_denominator_without_max_points() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -10241,7 +10387,7 @@ mod tests {
             db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
         assert_eq!(stats.db_path, "/nonexistent/classmate.db");
         assert_eq!(stats.db_size_bytes, 0);
-        assert_eq!(stats.user_version, 22);
+        assert_eq!(stats.user_version, 23);
         let counts: std::collections::HashMap<&str, i64> = stats
             .tables
             .iter()
@@ -10259,7 +10405,7 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(stats.migrations.len(), 22);
+        assert_eq!(stats.migrations.len(), 23);
         assert!(stats.migrations.iter().all(|m| m.applied));
         assert_eq!(stats.migrations[0].name, "0001_baseline");
         assert_eq!(stats.migrations[6].version, 7);
@@ -10281,7 +10427,7 @@ mod tests {
 
     #[test]
     fn db_stats_marks_unapplied_migrations_and_reads_file_size() {
-        // DB nur bis Version 2 migriert -> Migrationen 3..=19 als nicht angewendet.
+        // DB nur bis Version 2 migriert -> Migrationen 3..=23 als nicht angewendet.
         let mut conn = Connection::open_in_memory().unwrap();
         rusqlite_migration::Migrations::from_slice(&crate::migrations::MIGRATIONS[..2])
             .to_latest(&mut conn)
@@ -10304,7 +10450,7 @@ mod tests {
             .map(|m| m.version)
             .collect();
         assert_eq!(applied, vec![1, 2]);
-        assert_eq!(stats.migrations.len(), 22);
+        assert_eq!(stats.migrations.len(), 23);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

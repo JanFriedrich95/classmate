@@ -146,9 +146,17 @@ mod tests {
 
     #[test]
     fn migration_0022_down_removes_the_key() {
-        let mut conn = migrated_conn();
-        // Down-Migration von 0022 ausführen (zurück auf Stand 0021).
-        migrations().to_version(&mut conn, 21).unwrap();
+        // Bestand auf Stand 0022, dann Down-Migration von 0022 (zurück auf Stand 0021).
+        // Slice bewusst auf 0022 begrenzt: 0023 (Table-Rebuild) hat wie die übrigen
+        // Rebuild-Migrationen (0010/0017/0019) kein Down.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        Migrations::from_slice(&MIGRATIONS[..22])
+            .to_latest(&mut conn)
+            .unwrap();
+        Migrations::from_slice(&MIGRATIONS[..22])
+            .to_version(&mut conn, 21)
+            .unwrap();
         let result = read_settings(&conn, &["pass_fallback_percent".to_string()]).unwrap();
         assert_eq!(result, vec![("pass_fallback_percent".to_string(), None)]);
     }

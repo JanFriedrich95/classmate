@@ -129,6 +129,10 @@ pub struct DeletionPreview {
     pub grades: i64,
     pub exam_tasks: i64,
     pub task_points: i64,
+    /// Betroffene Zeiteinträge (time_entries): bleiben als Journal erhalten, verlieren
+    /// beim Löschen aber die Verknüpfung (class_id/subject_id/exam_id werden NULL,
+    /// Migration 0023 ON DELETE SET NULL).
+    pub time_entries: i64,
     /// Anzahl der Klassen, die die Einheit verwenden (bei grading_scheme: Schema in
     /// Benutzung; bei subject ab Migration 0010: Klassen mit diesem Fach — dort blockiert
     /// die Löschung, weil classes.subject_id NOT NULL + FK ist).
@@ -866,6 +870,24 @@ fn deletion_preview_impl(
             (label, 0, 0, 0, 0, 0, in_use, blocked, block_reason)
         }
     };
+    // Betroffene Zeiteinträge: sie bleiben als Journal erhalten, verlieren beim Löschen
+    // aber die Verknüpfung (class_id/subject_id/exam_id -> NULL, Migration 0023).
+    let time_entries = match k {
+        DeletionKind::Class => scalar_i64(
+            conn,
+            "SELECT COUNT(*) FROM time_entries
+             WHERE class_id = ?1 OR exam_id IN (SELECT id FROM exams WHERE class_id = ?1)",
+            params![id],
+        )?,
+        DeletionKind::Subject => scalar_i64(
+            conn,
+            "SELECT COUNT(*) FROM time_entries
+             WHERE subject_id = ?1
+                OR exam_id IN (SELECT e.id FROM exams e JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1)",
+            params![id],
+        )?,
+        DeletionKind::GradingScheme => 0,
+    };
     Ok(DeletionPreview {
         kind: k.as_str().to_string(),
         id,
@@ -876,6 +898,7 @@ fn deletion_preview_impl(
         grades,
         exam_tasks: tasks,
         task_points: points,
+        time_entries,
         in_use_classes: in_use,
         blocked,
         block_reason,
@@ -912,6 +935,18 @@ fn delete_entity_impl(
     // die ON-DELETE-CASCADE-FKs sind der Backstop.
     match k {
         DeletionKind::Class => {
+            // Zeiteinträge bleiben als Journal erhalten: Verknüpfungen zu den Leistungen
+            // dieser Klasse und zur Klasse selbst werden auf NULL gesetzt (0023 SET NULL).
+            tx.execute(
+                "UPDATE time_entries SET exam_id = NULL WHERE exam_id IN (SELECT id FROM exams WHERE class_id = ?1)",
+                params![id],
+            )
+            .map_err(to_err)?;
+            tx.execute(
+                "UPDATE time_entries SET class_id = NULL WHERE class_id = ?1",
+                params![id],
+            )
+            .map_err(to_err)?;
             // Klasse → Schüler, Leistungen, Noten, Aufgaben, Punkte (alles kaskadiert).
             tx.execute(
                 "DELETE FROM task_points WHERE task_id IN (SELECT t.id FROM exam_tasks t JOIN exams e ON e.id = t.exam_id WHERE e.class_id = ?1)",
@@ -938,6 +973,18 @@ fn delete_entity_impl(
             // classes.subject_id (exams/grades haben keine Fach-Spalte mehr); der Normal-Flow
             // blockiert in delete_subject, solange eine Klasse das Fach verwendet — hier wird
             // die Kaskade explizit über die Klasse ausgelöst.
+            // Zeiteinträge bleiben als Journal erhalten: Verknüpfungen zu Leistungen der
+            // betroffenen Klassen und zum Fach selbst werden auf NULL gesetzt (0023 SET NULL).
+            tx.execute(
+                "UPDATE time_entries SET exam_id = NULL WHERE exam_id IN (SELECT e.id FROM exams e JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1)",
+                params![id],
+            )
+            .map_err(to_err)?;
+            tx.execute(
+                "UPDATE time_entries SET subject_id = NULL WHERE subject_id = ?1",
+                params![id],
+            )
+            .map_err(to_err)?;
             tx.execute(
                 "DELETE FROM task_points WHERE task_id IN (SELECT t.id FROM exam_tasks t JOIN exams e ON e.id = t.exam_id JOIN classes c ON c.id = e.class_id WHERE c.subject_id = ?1)",
                 params![id],
@@ -1175,8 +1222,8 @@ mod tests {
 
         // Restore aus dem Backup.
         let res = restore_impl(&state, &backup_path).unwrap();
-        assert_eq!(res.backup_user_version, 22);
-        assert_eq!(res.user_version, 22);
+        assert_eq!(res.backup_user_version, 23);
+        assert_eq!(res.user_version, 23);
         // Sicherheits-Backup wurde im App-Data-Dir (hier: TempDir) angelegt.
         let safety = PathBuf::from(&res.safety_backup_path);
         assert!(safety.is_file());
@@ -1537,7 +1584,7 @@ mod tests {
 
         let res = restore_impl(&state, &old_path).unwrap();
         assert_eq!(res.backup_user_version, 1);
-        assert_eq!(res.user_version, 22);
+        assert_eq!(res.user_version, 23);
 
         let conn = state.db.lock().unwrap();
         // Daten erhalten …
@@ -1614,7 +1661,7 @@ mod tests {
 
         let res = restore_impl(&state, &old_path).unwrap();
         assert_eq!(res.backup_user_version, 10);
-        assert_eq!(res.user_version, 22);
+        assert_eq!(res.user_version, 23);
 
         let conn = state.db.lock().unwrap();
         // Migrationen 0011/0012 wurden nachgezogen: Legacy-Spalten weg, exam_kinds geseeded.
@@ -1670,7 +1717,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 22);
+        assert_eq!(v, 23);
         let fk: i64 = conn
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
@@ -1748,7 +1795,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 22);
+        assert_eq!(v, 23);
         assert_eq!(
             main_db_file(&conn),
             state.db_path.to_string_lossy(),
@@ -1891,6 +1938,125 @@ mod tests {
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM subjects"), 2);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM classes"), 2);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM exams"), 2);
+        assert_eq!(fk_violations(&conn), 0);
+    }
+
+    /// B1: deletion_preview zählt die betroffenen Zeiteinträge (class_id/subject_id direkt
+    /// oder exam_id über die Leistungen der Einheit) — sie bleiben beim Löschen als
+    /// Journal erhalten und verlieren nur die Verknüpfung.
+    #[test]
+    fn deletion_preview_counts_affected_time_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = file_backed_state(&dir);
+        let conn = state.db.lock().unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, class_id, exam_id)
+             VALUES (1, '2024-01-10', 45, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, class_id)
+             VALUES (2, '2024-01-11', 30, 6, 1)",
+            [],
+        )
+        .unwrap();
+        // Fach 2 (Klasse 2) direkt verknüpft + über Leistung 2 der Klasse 2.
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, subject_id)
+             VALUES (3, '2024-03-01', 60, 2, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, exam_id)
+             VALUES (4, '2024-03-02', 20, 5, 2)",
+            [],
+        )
+        .unwrap();
+
+        // Klasse 1: Einträge 1 (class_id UND exam_id der Klasse) und 2 -> 2 betroffene.
+        let preview = deletion_preview_impl(&conn, "class", 1).unwrap();
+        assert_eq!(preview.time_entries, 2);
+        // Fach 2: Einträge 3 (subject_id) und 4 (exam_id über Klasse 2) -> 2 betroffene.
+        let preview = deletion_preview_impl(&conn, "subject", 2).unwrap();
+        assert_eq!(preview.time_entries, 2);
+        // Notenschema: keine Zeiteinträge betroffen.
+        let preview = deletion_preview_impl(&conn, "grading_scheme", 1).unwrap();
+        assert_eq!(preview.time_entries, 0);
+    }
+
+    /// B1: delete_entity_impl("class") erhält Zeiteinträge als Journal — class_id/exam_id
+    /// werden NULL, kein FK-Fehler, keine FK-Verletzungen.
+    #[test]
+    fn delete_entity_class_keeps_time_entries_and_nulls_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = file_backed_state(&dir);
+        let mut conn = state.db.lock().unwrap();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, class_id, subject_id, exam_id)
+             VALUES (1, '2024-01-10', 45, 1, 1, 1, 1), (2, '2024-01-11', 30, 6, 1, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+
+        let preview = delete_entity_impl(&mut conn, "class", 1).unwrap();
+        assert_eq!(preview.time_entries, 2);
+
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM classes WHERE id = 1"), 0);
+        // Zeiteinträge erhalten, Verknüpfungen zur Klasse/Leistung NULL, Fach-Link bleibt.
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM time_entries"), 2);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM time_entries WHERE class_id IS NULL AND exam_id IS NULL"
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM time_entries WHERE subject_id = 1"
+            ),
+            1
+        );
+        assert_eq!(fk_violations(&conn), 0);
+    }
+
+    /// B1: delete_entity_impl("subject") erhält Zeiteinträge — subject_id wird NULL.
+    #[test]
+    fn delete_entity_subject_keeps_time_entries_and_nulls_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = file_backed_state(&dir);
+        let mut conn = state.db.lock().unwrap();
+        seed(&conn);
+        conn.execute("INSERT INTO subjects (id, name) VALUES (3, 'Sport')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, subject_id)
+             VALUES (1, '2024-01-10', 45, 1, 3)",
+            [],
+        )
+        .unwrap();
+
+        let preview = deletion_preview_impl(&conn, "subject", 3).unwrap();
+        assert_eq!(preview.time_entries, 1);
+        delete_entity_impl(&mut conn, "subject", 3).unwrap();
+
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM subjects WHERE id = 3"),
+            0
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM time_entries"), 1);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM time_entries WHERE subject_id IS NULL"
+            ),
+            1
+        );
         assert_eq!(fk_violations(&conn), 0);
     }
 
