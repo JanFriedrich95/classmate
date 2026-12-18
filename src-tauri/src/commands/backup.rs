@@ -31,6 +31,14 @@
 //!   fehl, wird die Live-Connection neu geöffnet in den Mutex gehängt. Auf jedem Fehlerpfad
 //!   bleibt die bisherige Live-DB vollständig erhalten und benutzbar; der Mutex enthält nach
 //!   dem Command nie eine leere In-Memory-Connection. Das Frontend lädt danach die App neu.
+//! - **Reset (sicher)**: Vor dem Löschen der Live-DB und ihrer Sidecar-Dateien wird zwingend
+//!   ein Sicherheits-Backup der aktuellen DB im App-Data-Dir angelegt (Backup API). Die
+//!   Live-Connection wird per `mem::replace` geschlossen; als Platzhalter dient eine
+//!   READ-ONLY dateibasierte Connection auf das Sicherheits-Backup — auf jedem Fehlerpfad
+//!   bleibt der Mutex dateibasiert (nie eine leere In-Memory-Connection) und der Safety-Backup-
+//!   Pfad geht nicht verloren. Erst nach erfolgreichem Neuaufbau (Datei gelöscht, frisch
+//!   angelegt, migriert) landet eine schreibbare dateibasierte Connection auf die neue DB im
+//!   Mutex.
 //! - **Danger Zone / Kaskaden**: Löschen läuft transaktional mit EXPLIZITEN Child-DELETEs
 //!   (Härtungs-Konvention wie `delete_exam_tx`: funktioniert auch ohne FK-Pragma);
 //!   die bestehenden `ON DELETE CASCADE`-FKs (grades.exam_id/student_id/class_id,
@@ -640,8 +648,12 @@ fn csv_value(v: ValueRef<'_>) -> String {
 }
 
 /// Löscht ALLE Daten und spielt alle Migrationen von null ab (frisches Schema).
-/// Transaktional über Datei-Neuanlage: alte DB wird geschlossen, Datei gelöscht,
-/// neu angelegt und migriert. Das Frontend lädt danach die App neu.
+/// Sicherheit (analog Restore): VOR dem Löschen der Live-DB und der Sidecar-Dateien wird
+/// zwingend ein Sicherheits-Backup der aktuellen DB im App-Data-Dir angelegt (Backup API).
+/// Die Live-Connection wird per `mem::replace` geschlossen; als Platzhalter dient eine
+/// READ-ONLY dateibasierte Connection auf das Sicherheits-Backup — auf keinem Fehlerpfad
+/// landet eine leere In-Memory-Connection im Mutex und der Safety-Backup-Pfad bleibt
+/// erhalten. Das Frontend lädt danach die App neu.
 #[tauri::command]
 pub fn reset_database(state: State<'_, AppState>) -> Result<(), String> {
     reset_impl(state.inner())
@@ -649,30 +661,64 @@ pub fn reset_database(state: State<'_, AppState>) -> Result<(), String> {
 
 fn reset_impl(state: &AppState) -> Result<(), String> {
     let mut guard = lock_conn(state)?;
-    // Connection schließen (aus dem Mutex tauschen, Lock bleibt gehalten).
-    let old = std::mem::replace(&mut *guard, Connection::open_in_memory().map_err(to_err)?);
+    let dir = state
+        .db_path
+        .parent()
+        .ok_or("Der DB-Pfad hat kein übergeordnetes Verzeichnis.")?
+        .to_path_buf();
+    // 1) Zwingend: Sicherheits-Backup der Live-DB ins App-Data-Dir (Backup API), BEVOR
+    //    die Live-DB gelöscht wird. Fehler hier: nichts verändert, der Guard hält
+    //    weiterhin die Live-Connection.
+    let safety = unique_safety_path(&dir);
+    backup_conn_to(&guard, &safety)?;
+    // 2) Live-Connection schließen (aus dem Mutex tauschen, Lock bleibt gehalten).
+    //    Platzhalter: READ-ONLY dateibasierte Connection auf das Sicherheits-Backup —
+    //    niemals eine In-Memory-Connection, damit auf keinem Fehlerpfad Schreibzugriffe
+    //    in eine leere In-Memory-DB gehen können.
+    let placeholder =
+        Connection::open_with_flags(&safety, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(to_err)?;
+    let old = std::mem::replace(&mut *guard, placeholder);
     drop(old);
-    // DB-Datei und Journal-Sidecar-Dateien entfernen.
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let mut os = state.db_path.clone().into_os_string();
-        os.push(suffix);
-        let p = PathBuf::from(os);
-        if p.exists() {
-            std::fs::remove_file(&p)
-                .map_err(|e| format!("Löschen von {} fehlgeschlagen: {e}", p.display()))?;
+    // 3) DB-Datei und Sidecar-Dateien entfernen, frische DB anlegen und alle Migrationen
+    //    von null abspielen. Fehler hier: kein In-Memory-Platzhalter im Mutex lassen,
+    //    sondern eine dateibasierte Connection auf die Live-Datei (bzw. die frische Datei)
+    //    in den Mutex hängen — das Sicherheits-Backup bleibt unter `safety` erhalten.
+    let result = (|| -> Result<Connection, String> {
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let p = sidecar_path(&state.db_path, suffix);
+            if p.exists() {
+                std::fs::remove_file(&p)
+                    .map_err(|e| format!("Löschen von {} fehlgeschlagen: {e}", p.display()))?;
+            }
+        }
+        let mut conn = Connection::open(&state.db_path).map_err(to_err)?;
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .map_err(to_err)?;
+        crate::migrations::migrations()
+            .to_latest(&mut conn)
+            .map_err(|e| format!("Migrationen beim Zurücksetzen fehlgeschlagen: {e}"))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(to_err)?;
+        Ok(conn)
+    })();
+    match result {
+        Ok(conn) => {
+            *guard = conn;
+            Ok(())
+        }
+        Err(e) => {
+            // Fehlerpfad: dateibasierte Connection auf die Live-Datei in den Mutex
+            // hängen (bei fehlgeschlagenem Löschen ist das die alte DB, sonst die
+            // frische Datei). Schlägt das erneute Öffnen fehl, bleibt der READ-ONLY-
+            // Platzhalter auf dem Sicherheits-Backup im Mutex — nie eine leere
+            // In-Memory-Connection.
+            if let Ok(conn) = Connection::open(&state.db_path) {
+                let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+                *guard = conn;
+            }
+            Err(e)
         }
     }
-    // Frische DB anlegen und alle Migrationen von null abspielen.
-    let mut conn = Connection::open(&state.db_path).map_err(to_err)?;
-    conn.execute_batch("PRAGMA foreign_keys = OFF;")
-        .map_err(to_err)?;
-    crate::migrations::migrations()
-        .to_latest(&mut conn)
-        .map_err(|e| format!("Migrationen beim Zurücksetzen fehlgeschlagen: {e}"))?;
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(to_err)?;
-    *guard = conn;
-    Ok(())
 }
 
 /// Vorschau einer gezielten Löschung (Zahlen aus der DB für den Bestätigungsdialog).
@@ -1629,6 +1675,14 @@ mod tests {
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+        // Schema gültig (quick_check) und Connection dateibasiert auf die Live-DB —
+        // keine In-Memory-Connection im Mutex.
+        let check: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        assert_eq!(main_db_file(&conn), state.db_path.to_string_lossy());
+        assert_ne!(main_db_file(&conn), "");
         // DB ist weiter benutzbar: neues Fach + neue Klasse anlegbar.
         drop(conn);
         let conn = state.db.lock().unwrap();
@@ -1640,6 +1694,77 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM classes"), 1);
+    }
+
+    /// Reset legt VOR dem Löschen zwingend ein Sicherheits-Backup im App-Data-Dir an,
+    /// das die ALTEN Daten enthält (2 Klassen, 2 Noten, Schüler „Müller“); danach ist
+    /// die Live-DB neu initialisiert, schema-gültig, dateibasiert und schreibbar — der
+    /// Mutex enthält keine In-Memory-Connection.
+    #[test]
+    fn reset_database_creates_safety_backup_with_old_data_and_stays_file_backed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = file_backed_state(&dir);
+        {
+            let conn = state.db.lock().unwrap();
+            seed(&conn);
+        }
+
+        reset_impl(&state).unwrap();
+
+        // Genau ein Sicherheits-Backup im App-Data-Dir (hier: TempDir), mit den alten Daten.
+        let safety: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("classmate-safety-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(safety.len(), 1, "genau ein Sicherheits-Backup erwartet");
+        let s = Connection::open(&safety[0]).unwrap();
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM classes"), 2);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM grades"), 2);
+        assert_eq!(count(&s, "SELECT COUNT(*) FROM students"), 2);
+        let name: String = s
+            .query_row("SELECT last_name FROM students WHERE id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "Müller");
+        let check: String = s.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(check, "ok");
+        drop(s);
+
+        // Live-DB nach dem Reset: neu initialisiert, schema-gültig, dateibasiert, schreibbar.
+        let conn = state.db.lock().unwrap();
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM classes"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM grades"), 0);
+        let check: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 22);
+        assert_eq!(
+            main_db_file(&conn),
+            state.db_path.to_string_lossy(),
+            "Connection darf keine In-Memory-Connection sein"
+        );
+        assert_ne!(main_db_file(&conn), "");
+        // Schreibzugriff auf die neu initialisierte dateibasierte DB funktioniert.
+        conn.execute("INSERT INTO subjects (name) VALUES ('Sport')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO classes (name, subject_id) VALUES ('frisch', 1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM classes"), 1);
+        assert_eq!(fk_violations(&conn), 0);
     }
 
     #[test]
