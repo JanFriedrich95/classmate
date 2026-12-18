@@ -68,7 +68,6 @@
   import { exportExam, type ScoreExportStatus } from "$lib/exam-export.js";
   import { currentToast, currentToastKind, showToast } from "$lib/toast.svelte.js";
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
-  import ToastHost from "$lib/components/toast-host.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
   import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
   import ExamGradingParams from "$lib/components/exam-grading-params.svelte";
@@ -2544,6 +2543,3 @@
     subtitle={`${assessmentLabel(assessment)} — Klasse ${className(assessment.class_id)}`}
   />
 {/if}
-
-<!-- Toast-Host (Vollständigkeits-Hinweis beim Erreichen der Vollständigkeit). -->
-<ToastHost />

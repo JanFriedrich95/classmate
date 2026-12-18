@@ -1468,6 +1468,8 @@ export interface DeletionPreview {
   grades: number;
   exam_tasks: number;
   task_points: number;
+  /** Betroffene Zeiteinträge (time_entries): bleiben als Journal erhalten, verlieren aber die Verknüpfung. */
+  time_entries: number;
   /** Nur bei grading_scheme: Anzahl der Klassen, die das Schema verwenden. */
   in_use_classes: number;
   /** true, wenn die Löschung blockiert ist (z. B. Notenschema in Benutzung). */

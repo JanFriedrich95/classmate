@@ -3,7 +3,6 @@
   import GradeColorsSection from "$lib/components/config/grade-colors-section.svelte";
   import QuarterCharsSection from "$lib/components/config/quarter-chars-section.svelte";
   import StartViewSection from "$lib/components/config/start-view-section.svelte";
-  import ToastHost from "$lib/components/toast-host.svelte";
 </script>
 
 <svelte:head>
@@ -17,4 +16,3 @@
   <GradeColorsSection />
   <QuarterCharsSection />
 </div>
-<ToastHost />

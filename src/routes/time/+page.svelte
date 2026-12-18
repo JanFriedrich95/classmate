@@ -15,7 +15,6 @@
     type TimeEntryFilter,
   } from "$lib/ipc";
   import { showToast } from "$lib/toast.svelte.js";
-  import ToastHost from "$lib/components/toast-host.svelte";
   import { formatDateDe } from "$lib/date-format.js";
   import {
     addDaysIso,
@@ -430,5 +429,3 @@
   {categories}
   onChanged={() => void reload()}
 />
-
-<ToastHost />

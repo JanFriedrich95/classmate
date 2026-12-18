@@ -5,6 +5,7 @@
   import * as Sidebar from "$lib/components/ui/sidebar/index.js";
   import AppSidebar from "$lib/components/app-sidebar.svelte";
   import ThemeToggle from "$lib/components/theme-toggle.svelte";
+  import ToastHost from "$lib/components/toast-host.svelte";
   import { sidebarState } from "$lib/sidebar-state.svelte.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { loadQuarterChars } from "$lib/quarter-chars.svelte.js";
@@ -65,3 +66,6 @@
     </div>
   </Sidebar.Inset>
 </Sidebar.Provider>
+
+<!-- Globaler Toast-Host: einmalig hier, damit Toasts auf allen Seiten (inkl. /assessments und /config/*) sichtbar sind. -->
+<ToastHost />
