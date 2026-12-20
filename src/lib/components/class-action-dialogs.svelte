@@ -196,7 +196,7 @@
       <form class="mt-3 flex flex-col gap-3" onsubmit={actions.handlePromote}>
         <div class="flex flex-col gap-1.5">
           <Label for="promote-name" class="text-xs text-muted-foreground">
-            Name der neuen Klasse (muss sich von „{state.promoteTarget.name}“ unterscheiden)
+            Name der neuen Klasse (darf unverändert bleiben)
           </Label>
           <Input
             id="promote-name"

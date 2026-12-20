@@ -334,12 +334,13 @@
                   </Sidebar.MenuSubButton>
                 </Sidebar.MenuSubItem>
                 {#each classesState.active as cls (cls.id)}
+                  {@const subjectName = classesState.subjectById(cls.subject_id)?.name}
                   <Sidebar.MenuSubItem>
                     <Sidebar.MenuSubButton
                       class={NAV_SUB_CLASS}
                       href={`/classes/${cls.id}`}
                       isActive={page.url.pathname === `/classes/${cls.id}`}
-                      title={`${cls.name} — ${classesState.subjectById(cls.subject_id)?.name ?? ""}`}
+                      title={`${cls.name} — ${subjectName ?? ""}`}
                     >
                       <!-- Farbpunkt in der effektiven Klassenfarbe (Override ?? Fachfarbe) -->
                       <span
@@ -347,7 +348,12 @@
                         style:background-color={classesState.colorOf(cls)}
                         aria-hidden="true"
                       ></span>
-                      <span class="truncate">{cls.name}</span>
+                      <!-- Fachname immer mit anzeigen (Klassennamen sind nicht eindeutig,
+                           Migration 0024): „10a · Mathematik“. -->
+                      <span class="truncate"
+                        >{cls.name}{#if subjectName}
+                          <span class="text-muted-foreground"> · {subjectName}</span>{/if}</span
+                      >
                     </Sidebar.MenuSubButton>
                   </Sidebar.MenuSubItem>
                 {/each}

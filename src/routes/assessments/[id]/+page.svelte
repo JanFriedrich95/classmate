@@ -604,6 +604,13 @@
     return allClasses.find((c) => c.id === id)?.name ?? classes.find((c) => c.id === id)?.name ?? "—";
   }
 
+  /** Klassen-Label mit Fachname (Klassennamen sind nicht eindeutig, Migration 0024) —
+   *  nutzt die bereits geladene Fächerliste, keine zusätzliche Abfrage. */
+  function classLabel(c: Class): string {
+    const subject = subjects.find((s) => s.id === c.subject_id)?.name;
+    return subject ? `${c.name} · ${subject}` : c.name;
+  }
+
   /** Klasse der Leistung archiviert? (Badge im Kopf; die Leistung bleibt über das Archiv erreichbar.) */
   const assessmentClassArchived = $derived(
     allClasses.find((c) => c.id === assessment?.class_id)?.archived ?? false,
@@ -2196,7 +2203,7 @@
           <Label for="edit-class" class="text-xs text-muted-foreground">Klasse</Label>
           <Select.Root
             type="single"
-            items={classes.map((c) => ({ value: String(c.id), label: c.name }))}
+            items={classes.map((c) => ({ value: String(c.id), label: classLabel(c) }))}
             value={idToValue(editClassId)}
             onValueChange={handleEditClassChange}
           >
@@ -2205,7 +2212,7 @@
             </Select.Trigger>
             <Select.Content>
               {#each classes as cls (cls.id)}
-                <Select.Item value={String(cls.id)} label={cls.name}>{cls.name}</Select.Item>
+                <Select.Item value={String(cls.id)} label={classLabel(cls)}>{classLabel(cls)}</Select.Item>
               {/each}
             </Select.Content>
           </Select.Root>

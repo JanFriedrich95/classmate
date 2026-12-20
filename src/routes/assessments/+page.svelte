@@ -125,6 +125,13 @@
     return classes.find((c) => c.id === id)?.name ?? "—";
   }
 
+  /** Klassen-Label mit Fachname (Klassennamen sind nicht eindeutig, Migration 0024) —
+   *  nutzt die bereits geladene Fächerliste, keine zusätzliche Abfrage. */
+  function classLabel(c: Class): string {
+    const subject = subjects.find((s) => s.id === c.subject_id)?.name;
+    return subject ? `${c.name} · ${subject}` : c.name;
+  }
+
   function subjectName(id: number): string {
     return subjects.find((s) => s.id === id)?.name ?? "—";
   }
@@ -436,7 +443,7 @@
     <Label class="text-xs text-muted-foreground">Klasse</Label>
     <FacetFilter
       label="Klasse"
-      options={classes.map((c) => ({ value: c.id, label: c.name }))}
+      options={classes.map((c) => ({ value: c.id, label: classLabel(c) }))}
       bind:selected={assessmentViews.classIds}
       bind:mode={assessmentViews.classMode}
     />
@@ -669,7 +676,7 @@
           <Label for="create-class" class="text-xs text-muted-foreground">Klasse</Label>
           <Select.Root
             type="single"
-            items={classes.map((c) => ({ value: String(c.id), label: c.name }))}
+            items={classes.map((c) => ({ value: String(c.id), label: classLabel(c) }))}
             value={idToValue(formClassId)}
             disabled={createClassLocked}
             onValueChange={(value) => {
@@ -682,7 +689,7 @@
             </Select.Trigger>
             <Select.Content>
               {#each classes as cls (cls.id)}
-                <Select.Item value={String(cls.id)} label={cls.name}>{cls.name}</Select.Item>
+                <Select.Item value={String(cls.id)} label={classLabel(cls)}>{classLabel(cls)}</Select.Item>
               {/each}
             </Select.Content>
           </Select.Root>

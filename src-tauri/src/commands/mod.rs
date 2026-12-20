@@ -648,7 +648,9 @@ enum DbContext {
 impl DbContext {
     fn unique_message(self) -> &'static str {
         match self {
-            DbContext::Class => "Eine Klasse mit diesem Namen existiert bereits.",
+            // DbContext::Class hat keinen eigenen UNIQUE-Klartext mehr: seit Migration 0024
+            // ist `classes.name` nicht mehr UNIQUE (die Klasse wird über ihre ID
+            // identifiziert) — UNIQUE-Verstöße auf classes sind nicht mehr möglich.
             DbContext::Subject => "Ein Fach mit diesem Namen existiert bereits.",
             DbContext::GradingScheme => "Ein Notenschema mit diesem Namen existiert bereits.",
             DbContext::ExamKind => "Eine Leistungsart mit diesem Namen existiert bereits.",
@@ -853,18 +855,6 @@ pub(crate) fn scheme_dto(s: &LoadedScheme) -> GradingScheme {
 /// Dezimalzahl mit deutschem Komma (1.0 -> „1“, 0.25 -> „0,25“) für Fehlermeldungen.
 fn fmt_de(x: f64) -> String {
     format!("{x}").replace('.', ",")
-}
-
-fn class_name_taken(
-    conn: &Connection,
-    name: &str,
-    exclude_id: Option<i64>,
-) -> Result<bool, String> {
-    row_exists(
-        conn,
-        "SELECT EXISTS(SELECT 1 FROM classes WHERE name = ?1 AND (?2 IS NULL OR id != ?2))",
-        params![name, exclude_id],
-    )
 }
 
 fn subject_name_taken(
@@ -1867,9 +1857,6 @@ fn add_class_impl(
 ) -> Result<Class, String> {
     let name = required_text(name, MAX_CLASS_NAME_LEN, "Klassenname")?;
     let color = valid_hex_color(color, "Klassenfarbe")?;
-    if class_name_taken(conn, &name, None)? {
-        return Err(format!("Eine Klasse namens „{name}“ existiert bereits."));
-    }
     if !subject_exists(conn, subject_id)? {
         return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
     }
@@ -1926,9 +1913,6 @@ fn update_class_impl(
     let name = required_text(name, MAX_CLASS_NAME_LEN, "Klassenname")?;
     if !class_exists(conn, id)? {
         return Err(format!("Keine Klasse mit der ID {id} gefunden."));
-    }
-    if class_name_taken(conn, &name, Some(id))? {
-        return Err(format!("Eine Klasse namens „{name}“ existiert bereits."));
     }
     if !subject_exists(conn, subject_id)? {
         return Err(format!("Kein Fach mit der ID {subject_id} gefunden."));
@@ -2030,10 +2014,9 @@ fn delete_class_impl(conn: &mut Connection, id: i64) -> Result<(), String> {
 }
 
 /// Schaltet das Archiv-Flag einer Klasse um (archivieren / wiederherstellen).
-/// Validierung: die Klasse muss existieren. Beim Wiederherstellen (archived = 0) kann
-/// `classes.name UNIQUE` kollidieren, wenn der Name inzwischen von einer anderen Klasse
-/// belegt ist — der Constraint-Fehler wird als Klartext ausgegeben und die Transaktion
-/// rollt zurück (der alte Zustand bleibt unverändert).
+/// Validierung: die Klasse muss existieren. Eine namensbedingte Sperre beim
+/// Wiederherstellen gibt es nicht mehr (Migration 0024: Klassennamen sind nicht
+/// eindeutig) — der Name darf auch dann derselbe sein wie den einer anderen Klasse.
 #[tauri::command]
 pub fn set_class_archived(
     state: State<'_, AppState>,
@@ -2067,8 +2050,8 @@ fn set_class_archived_impl(
 /// alles oder nichts:
 /// 1. neue Klasse mit `new_name`, gleichem `grading_scheme_id`, gleichem Fach
 ///    (`subject_id`, Migration 0010) und gleicher Farbübersteuerung (`color`),
-///    `archived = 0` anlegen (UNIQUE(name) wird geprüft; derselbe Name wie die
-///    Quellklasse ist unzulässig),
+///    `archived = 0` anlegen (der Name darf unverändert bleiben oder bereits
+///    vergeben sein — Migration 0024: Klassennamen sind nicht eindeutig),
 /// 2. alle Schüler der Quellklasse als NEUE Datensätze in die neue Klasse kopieren
 ///    (keine Wiederverwendung von Schüler-IDs über Klassen hinweg) — inklusive des
 ///    Schüler-Kommentars (`students.comment`),
@@ -2118,16 +2101,6 @@ fn promote_class_impl(
     if src_archived {
         return Err(format!(
             "Die Klasse „{src_name}“ ist bereits archiviert und kann nicht erneut hochgestuft werden."
-        ));
-    }
-    if new_name == src_name {
-        return Err(format!(
-            "Der Name der neuen Klasse muss sich von „{src_name}“ unterscheiden — bitte einen anderen Namen wählen (z. B. die nächsthöhere Jahrgangsstufe)."
-        ));
-    }
-    if class_name_taken(conn, &new_name, None)? {
-        return Err(format!(
-            "Eine Klasse namens „{new_name}“ existiert bereits."
         ));
     }
     let tx = conn.transaction().map_err(to_err)?;
@@ -7330,19 +7303,22 @@ mod tests {
 
     #[test]
     fn unique_violation_is_translated() {
+        // Fächer haben weiterhin UNIQUE auf dem Namen (Migration 0024 entfernt das
+        // UNIQUE nur von classes.name); classes selbst kann keinen UNIQUE-Verstoß
+        // mehr erzeugen.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE classes (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);",
+            "CREATE TABLE subjects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);",
         )
         .unwrap();
-        conn.execute("INSERT INTO classes (name) VALUES ('10a')", [])
+        conn.execute("INSERT INTO subjects (name) VALUES ('Mathe')", [])
             .unwrap();
         let err = conn
-            .execute("INSERT INTO classes (name) VALUES ('10a')", [])
+            .execute("INSERT INTO subjects (name) VALUES ('Mathe')", [])
             .unwrap_err();
         assert_eq!(
-            db_err(DbContext::Class)(err),
-            "Eine Klasse mit diesem Namen existiert bereits."
+            db_err(DbContext::Subject)(err),
+            "Ein Fach mit diesem Namen existiert bereits."
         );
     }
 
@@ -10387,7 +10363,7 @@ mod tests {
             db_stats_impl(&conn, std::path::Path::new("/nonexistent/classmate.db")).unwrap();
         assert_eq!(stats.db_path, "/nonexistent/classmate.db");
         assert_eq!(stats.db_size_bytes, 0);
-        assert_eq!(stats.user_version, 23);
+        assert_eq!(stats.user_version, 24);
         let counts: std::collections::HashMap<&str, i64> = stats
             .tables
             .iter()
@@ -10405,7 +10381,7 @@ mod tests {
             .into_iter()
             .collect()
         );
-        assert_eq!(stats.migrations.len(), 23);
+        assert_eq!(stats.migrations.len(), 24);
         assert!(stats.migrations.iter().all(|m| m.applied));
         assert_eq!(stats.migrations[0].name, "0001_baseline");
         assert_eq!(stats.migrations[6].version, 7);
@@ -10427,7 +10403,7 @@ mod tests {
 
     #[test]
     fn db_stats_marks_unapplied_migrations_and_reads_file_size() {
-        // DB nur bis Version 2 migriert -> Migrationen 3..=23 als nicht angewendet.
+        // DB nur bis Version 2 migriert -> Migrationen 3..=24 als nicht angewendet.
         let mut conn = Connection::open_in_memory().unwrap();
         rusqlite_migration::Migrations::from_slice(&crate::migrations::MIGRATIONS[..2])
             .to_latest(&mut conn)
@@ -10450,7 +10426,7 @@ mod tests {
             .map(|m| m.version)
             .collect();
         assert_eq!(applied, vec![1, 2]);
-        assert_eq!(stats.migrations.len(), 23);
+        assert_eq!(stats.migrations.len(), 24);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -10886,15 +10862,6 @@ mod tests {
                 .unwrap_err()
                 .contains("Keine Klasse mit der ID 99")
         );
-        // Derselbe Name wie die Quellklasse -> Klartext-Hinweis.
-        let err = promote_class_impl(&mut conn, 1, "10a").unwrap_err();
-        assert!(err.contains("unterscheiden"), "unerwarteter Fehler: {err}");
-        // Name bereits vergeben (aktive Klasse 9b).
-        assert!(
-            promote_class_impl(&mut conn, 1, "9b")
-                .unwrap_err()
-                .contains("existiert bereits")
-        );
         // Leerer Name.
         assert!(promote_class_impl(&mut conn, 1, "   ").is_err());
         // Bereits archivierte Quellklasse.
@@ -10909,6 +10876,85 @@ mod tests {
         assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM students"), 2);
         assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades"), 2);
         assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 1);
+    }
+
+    /// Hochstufen mit UNVERÄNDERTEM Namen ist seit Migration 0024 erlaubt (Namen sind
+    /// nicht mehr eindeutig): neue Klasse mit gleichem Namen/Fach/Schema, Schüler werden
+    /// als neue Datensätze kopiert, Quellklasse wird archiviert — Leistungen/Noten
+    /// bleiben an der Quelle. Auch ein bereits vergebener Name ist erlaubt.
+    #[test]
+    fn promote_class_allows_unchanged_and_duplicate_names() {
+        let mut conn = seeded_archive_conn();
+        // Unveränderter Name wie die Quellklasse.
+        let new_class = promote_class_impl(&mut conn, 1, "10a").unwrap();
+        assert_eq!(new_class.name, "10a");
+        assert_eq!(new_class.subject_id, 1);
+        assert!(!new_class.archived);
+        assert_ne!(new_class.id, 1);
+        // Quellklasse ist archiviert.
+        assert!(load_class(&conn, 1).unwrap().archived);
+        // Schüler als NEUE Datensätze kopiert (alte IDs bleiben an der Quelle).
+        let count_for = |class_id: i64| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM students WHERE class_id = ?1",
+                params![class_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count_for(1), 2);
+        assert_eq!(count_for(new_class.id), 2);
+        let id_list = |class_id: i64| -> Vec<i64> {
+            let mut stmt = conn
+                .prepare("SELECT id FROM students WHERE class_id = ?1 ORDER BY id")
+                .unwrap();
+            stmt.query_map(params![class_id], |r| r.get(0)).unwrap()
+                .collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let old_ids = id_list(1);
+        let new_ids = id_list(new_class.id);
+        assert!(!old_ids.iter().any(|id| new_ids.contains(id)));
+        // Leistungen/Noten bleiben an der Quelle, werden nicht kopiert.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 1"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE class_id = 1"), 2);
+        let new_exams: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM exams WHERE class_id = ?1",
+                params![new_class.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_exams, 0);
+        // Bereits vergebener Name (aktive Klasse 9b) ist ebenfalls erlaubt.
+        let other = promote_class_impl(&mut conn, new_class.id, "9b").unwrap();
+        assert_eq!(other.name, "9b");
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM classes WHERE name = '9b'"), 2);
+    }
+
+    /// Seit Migration 0024 sind Klassennamen nicht mehr eindeutig: Umbenennen auf den
+    /// Namen einer anderen Klasse (gleiches Fach eingeschlossen) und Wiederherstellen
+    /// einer archivierten Klasse trotz Namensgleichheit sind erlaubt — die Klasse wird
+    /// über ihre ID identifiziert.
+    #[test]
+    fn class_names_may_collide_on_rename_and_restore() {
+        let mut conn = seeded_archive_conn();
+        // Umbenennen auf den Namen der anderen Klasse (9b, gleiches Fach).
+        let c = update_class_impl(&mut conn, 1, "9b", 1, 1).unwrap();
+        assert_eq!(c.name, "9b");
+        assert_eq!(c.id, 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM classes WHERE name = '9b'"), 2);
+        // Umbenennen auf den eigenen Namen (No-Op) funktioniert ebenfalls.
+        let c = update_class_impl(&mut conn, 1, "9b", 1, 1).unwrap();
+        assert_eq!(c.id, 1);
+        // Archivieren und Wiederherstellen trotz Namensgleichheit.
+        set_class_archived_impl(&mut conn, 1, true).unwrap();
+        let restored = set_class_archived_impl(&mut conn, 1, false).unwrap();
+        assert!(!restored.archived);
+        assert_eq!(restored.name, "9b");
+        // Zwei aktive Klassen mit gleichem Namen und gleichem Fach sind beide gelistet.
+        let active = list_classes_impl(&conn, false).unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().all(|c| c.name == "9b" && c.subject_id == 1));
     }
 
     #[test]
@@ -11548,11 +11594,13 @@ mod tests {
         assert_eq!(c1.color, None);
         let c2 = add_class_impl(&mut conn, "10a-M", 1, None, Some("#E11D48".into())).unwrap();
         assert_eq!(c2.color.as_deref(), Some("#e11d48"));
-        // Gleiche Klasse im selben Fach doppelt -> Name kollidiert (unabhängig vom Fach).
-        assert!(add_class_impl(&mut conn, "10a", 1, None, None).is_err());
+        // Gleicher Name im selben Fach ist seit Migration 0024 erlaubt (Klasse wird
+        // über ihre ID identifiziert, nicht über den Namen).
+        let c3 = add_class_impl(&mut conn, "10a", 1, None, None).unwrap();
+        assert_ne!(c3.id, c1.id);
         // list_classes liefert subject_id + color mit.
         let classes = list_classes_impl(&conn, false).unwrap();
-        assert_eq!(classes.len(), 2);
+        assert_eq!(classes.len(), 3);
         assert!(classes.iter().all(|c| c.subject_id == 1));
         assert_eq!(classes.iter().find(|c| c.name == "10a-M").unwrap().color.as_deref(), Some("#e11d48"));
     }

@@ -82,6 +82,13 @@
     return `${formatDateDe(exam.date)} — ${exam.kind}${title}`;
   }
 
+  /** Klassen-Label mit Fachname (Klassennamen sind nicht eindeutig, Migration 0024) —
+   *  nutzt die bereits übergebenen Fächer, keine zusätzliche Abfrage. */
+  function classLabel(c: Class): string {
+    const subject = subjects.find((s) => s.id === c.subject_id)?.name;
+    return subject ? `${c.name} · ${subject}` : c.name;
+  }
+
   /** Setzt das Formular auf die Vorbelegung (create) bzw. den Eintrag (edit) zurück. */
   function resetForm() {
     formError = null;
@@ -281,7 +288,7 @@
           <Label for="time-class" class="text-xs text-muted-foreground">Klasse (optional)</Label>
           <Select.Root
             type="single"
-            items={[{ value: NONE, label: "—" }, ...classes.map((c) => ({ value: String(c.id), label: c.name }))]}
+            items={[{ value: NONE, label: "—" }, ...classes.map((c) => ({ value: String(c.id), label: classLabel(c) }))]}
             bind:value={formClassId}
           >
             <Select.Trigger id="time-class" size="sm" class="w-full">
@@ -290,7 +297,7 @@
             <Select.Content>
               <Select.Item value={NONE} label="—">—</Select.Item>
               {#each classes as cls (cls.id)}
-                <Select.Item value={String(cls.id)} label={cls.name}>{cls.name}</Select.Item>
+                <Select.Item value={String(cls.id)} label={classLabel(cls)}>{classLabel(cls)}</Select.Item>
               {/each}
             </Select.Content>
           </Select.Root>

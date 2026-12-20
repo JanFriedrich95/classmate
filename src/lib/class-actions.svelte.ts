@@ -221,10 +221,8 @@ export function createClassActions(options: ClassActionsOptions = {}) {
       state.promoteError = "Bitte einen Namen für die neue Klasse eingeben.";
       return;
     }
-    if (newName === cls.name) {
-      state.promoteError = `Der Name muss sich von „${cls.name}“ unterscheiden — bitte z. B. die nächsthöhere Jahrgangsstufe wählen.`;
-      return;
-    }
+    // Kein Namens-Vergleich mit der Quellklasse und keine Dublettenprüfung:
+    // Klassennamen sind seit Migration 0024 nicht mehr eindeutig.
     state.promoteSaving = true;
     state.promoteError = null;
     try {
@@ -240,8 +238,9 @@ export function createClassActions(options: ClassActionsOptions = {}) {
   }
 
   /**
-   * Wiederherstellen: setzt archived zurück auf 0. Ist der Name inzwischen an eine andere
-   * Klasse vergeben, meldet das Backend den UNIQUE-Konflikt als Fehlermeldung im Dialog.
+   * Wiederherstellen: setzt archived zurück auf 0. Eine namensbedingte Sperre gibt es
+   * nicht (Migration 0024: Klassennamen sind nicht mehr eindeutig) — der Name darf
+   * auch dann derselbe sein wie den einer anderen Klasse.
    */
   async function handleRestore() {
     const cls = state.restoreTarget;

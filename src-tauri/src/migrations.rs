@@ -616,6 +616,45 @@ CREATE INDEX IF NOT EXISTS idx_exam_tasks_exam ON exam_tasks(exam_id);
 CREATE INDEX IF NOT EXISTS idx_task_points_task_student ON task_points(task_id, student_id);
 ";
 
+/// Migration 0024: Klassennamen sind nicht mehr eindeutig — `classes.name` verliert das
+/// UNIQUE-Constraint. Die Klasse wird ausschließlich über ihre ID identifiziert; gleiche
+/// Namen sind erlaubt (aktiv/archiviert, auch innerhalb desselben Fachs). Das ist eine
+/// Fachentscheidung: Zwei Klassen mit gleichem Namen UND gleichem Fach dürfen identisch
+/// beschriftet sein — es werden keine zusätzlichen Unterscheidungsmerkmale eingeführt.
+///
+/// Aufhebung der Designentscheidung aus Migration 0007 (dort noch GLOBAL UNIQUE
+/// begründet): 0007 blieb bewusst ein einfaches ADD COLUMN ohne Rebuild; diese Migration
+/// holt den Rebuild nach, der für die Aufhebung des Constraints nötig ist.
+///
+/// Table-Rebuild (Muster wie 0010/0017/0019/0023): SQLite kann UNIQUE-Constraints nicht
+/// per ALTER entfernen. Neue Tabelle ohne UNIQUE auf `name`, Daten 1:1 kopieren (IDs,
+/// grading_scheme_id, archived, subject_id, color inkl. Defaults und CHECK), alte Tabelle
+/// droppen, umbenennen. Einziger entfernter Index ist der UNIQUE-Autoindex auf `name` —
+/// es gibt keine weiteren expliziten Indizes auf `classes`. Die Child-Tabellen
+/// (students/exams/grades/time_entries) referenzieren `classes(id)` weiterhin per Name
+/// und lösen nach dem RENAME auf die neue Tabelle auf.
+///
+/// PRAGMA foreign_keys: wie bei allen Rebuild-Migrationen setzen die Aufrufstellen
+/// (lib.rs, backup.rs) foreign_keys VOR `to_latest()` auf OFF und DANACH auf ON — das
+/// DROP TABLE darf ohne FK-Prüfung keine Child-Zeilen kaskadieren. `defer_foreign_keys`
+/// bleibt als harmlose Absicherung. Nach dem Rebuild wird per `PRAGMA foreign_key_check`
+/// verifiziert, dass keine Fremdschlüsselverletzungen entstanden sind (Test unten).
+const CLASS_NAME_NOT_UNIQUE_SQL: &str = "
+PRAGMA defer_foreign_keys = ON;
+CREATE TABLE classes_new (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    grading_scheme_id INTEGER NOT NULL DEFAULT 1,
+    archived INTEGER NOT NULL DEFAULT 0,
+    subject_id INTEGER NOT NULL REFERENCES subjects(id),
+    color TEXT CHECK (color IS NULL OR color GLOB '#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]')
+);
+INSERT INTO classes_new (id, name, grading_scheme_id, archived, subject_id, color)
+    SELECT id, name, grading_scheme_id, archived, subject_id, color FROM classes;
+DROP TABLE classes;
+ALTER TABLE classes_new RENAME TO classes;
+";
+
 pub(crate) const MIGRATIONS: &[M] = &[
     M::up(BASELINE_SQL).comment("0001_baseline"),
     M::up(DROP_CLASS_SUBJECTS_SQL).comment("0002_drop_class_subjects"),
@@ -644,6 +683,7 @@ pub(crate) const MIGRATIONS: &[M] = &[
         .down(PASS_FALLBACK_PERCENT_DOWN_SQL)
         .comment("0022_pass_fallback_percent"),
     M::up(TIME_ENTRIES_FK_SET_NULL_SQL).comment("0023_time_entries_fk_set_null"),
+    M::up(CLASS_NAME_NOT_UNIQUE_SQL).comment("0024_classes_name_not_unique"),
 ];
 
 /// Alle Schema-Migrationen der App, aufsteigend sortiert.
@@ -678,6 +718,7 @@ pub const MIGRATION_NAMES: &[&str] = &[
     "0021_seed_scheme_names",
     "0022_pass_fallback_percent",
     "0023_time_entries_fk_set_null",
+    "0024_classes_name_not_unique",
 ];
 
 /// Alle Migrationen als (version, name); rusqlite_migration wendet strikt sequenziell
@@ -741,7 +782,7 @@ mod tests {
         assert_eq!(names[0], (1, "0001_baseline"));
         assert_eq!(
             names.last().copied(),
-            Some((MIGRATIONS.len() as i64, "0023_time_entries_fk_set_null"))
+            Some((MIGRATIONS.len() as i64, "0024_classes_name_not_unique"))
         );
     }
 
@@ -762,7 +803,7 @@ mod tests {
         // das Noten-Schema bleibt unverändert, die IDs bleiben stabil.
         let mut conn = Connection::open_in_memory().unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert_eq!(
             scheme_names(&conn),
             vec![
@@ -789,7 +830,7 @@ mod tests {
 
         migrations().to_latest(&mut conn).unwrap();
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert_eq!(
             scheme_names(&conn),
             vec![
@@ -833,7 +874,7 @@ mod tests {
     fn fresh_db_gets_complete_schema() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         for table in [
             "classes",
             "students",
@@ -1161,7 +1202,7 @@ mod tests {
         .unwrap();
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let scheme_count2: i64 = conn
             .query_row("SELECT COUNT(*) FROM grading_schemes", [], |row| row.get(0))
             .unwrap();
@@ -1233,7 +1274,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         // Nur class_subjects fällt weg, alle anderen Daten bleiben erhalten.
         assert!(!table_exists(&conn, "class_subjects"));
         assert_v1_data_intact(&conn);
@@ -1303,7 +1344,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         // Alle bisherigen Daten bleiben erhalten.
         assert_v1_data_intact(&conn);
         let grade_value: f64 = conn
@@ -1337,7 +1378,7 @@ mod tests {
         assert_eq!(max_points, None);
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
     }
 
     /// Befüllt eine DB im Stand von Migration 0003 (user_version = 3) mit Daten,
@@ -1380,7 +1421,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         // Alle bisherigen Daten bleiben erhalten.
         assert_v1_data_intact(&conn);
         let (grade_value, weighting, grade_type): (f64, f64, String) = conn
@@ -1430,7 +1471,7 @@ mod tests {
         assert_eq!(scheme_id, 1);
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
     }
 
     /// Befüllt eine DB im Stand von Migration 0005 (user_version = 5) mit Daten,
@@ -1474,7 +1515,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         // Die gespeicherte Note bleibt nutzbar und unverändert.
         let grade_value: f64 = conn
             .query_row("SELECT value FROM grades WHERE id = 1", [], |row| {
@@ -1510,7 +1551,7 @@ mod tests {
         assert_eq!(scheme_count, 3);
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
     }
 
     #[test]
@@ -1539,7 +1580,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(!table_exists(&conn, "class_subjects"));
         assert_v1_data_intact(&conn);
         for column in ["weighting", "grade_type"] {
@@ -1589,7 +1630,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(column_exists(&conn, "classes", "archived"));
         // Bestehende Klasse ist nach der Migration aktiv (archived = 0).
         let archived: i64 = conn
@@ -1610,7 +1651,7 @@ mod tests {
         conn.execute("UPDATE classes SET archived = 1 WHERE id = 1", [])
             .unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let archived2: i64 = conn
             .query_row("SELECT archived FROM classes WHERE id = 1", [], |row| {
                 row.get(0)
@@ -1671,7 +1712,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         for column in ["input_mode", "grade1_from", "grade6_upto"] {
             assert!(column_exists(&conn, "exams", column));
         }
@@ -1730,7 +1771,7 @@ mod tests {
         .unwrap();
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM exams"), 3);
     }
 
@@ -1776,7 +1817,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(column_exists(&conn, "students", "comment"));
         // Bestehender Schüler: comment ist NULL (unberührt), Name unverändert.
         let (first_name, comment): (String, Option<String>) = conn
@@ -1807,7 +1848,7 @@ mod tests {
         assert_eq!(comment2.as_deref(), Some("ruft Eltern an"));
         // Idempotenz: erneuter Lauf ist ein No-Op und überschreibt comment nicht.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let comment3: Option<String> = conn
             .query_row("SELECT comment FROM students WHERE id = 1", [], |row| {
                 row.get(0)
@@ -1873,7 +1914,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(column_exists(&conn, "subjects", "color"));
         assert!(column_exists(&conn, "classes", "subject_id"));
         assert!(column_exists(&conn, "classes", "color"));
@@ -1946,7 +1987,7 @@ mod tests {
         conn.execute("UPDATE classes SET color = '#123456' WHERE id = 2", [])
             .unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let color2: Option<String> = conn
             .query_row("SELECT color FROM classes WHERE id = 2", [], |row| row.get(0))
             .unwrap();
@@ -1968,7 +2009,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let (name, color): (String, String) = conn
             .query_row("SELECT name, color FROM subjects ORDER BY id LIMIT 1", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -2027,7 +2068,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         // PRAGMA table_info: exams und grades haben kein subject_id mehr.
         assert!(!column_exists(&conn, "exams", "subject_id"));
         assert!(!column_exists(&conn, "grades", "subject_id"));
@@ -2055,7 +2096,7 @@ mod tests {
         assert_eq!(fk_count, 0);
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
     }
 
     /// Befüllt eine DB im Stand von Migration 0011 (user_version = 11) mit Klasse, Fach,
@@ -2095,7 +2136,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(table_exists(&conn, "exam_kinds"));
         // Seed: exakt die bisherige Festwertliste, sort_order 0..5.
         let seeded: Vec<String> = {
@@ -2119,7 +2160,7 @@ mod tests {
         assert_v1_data_intact(&conn);
         // Idempotenz: erneuter Lauf ist ein No-Op, Seed wird nicht dupliziert.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM exam_kinds"), 6);
     }
 
@@ -2129,11 +2170,11 @@ mod tests {
     fn migration_0013_creates_exam_row_locks_idempotently() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(table_exists(&conn, "exam_row_locks"));
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
 
         // FK-Verhalten: Eintrag nur mit existierender Leistung und existierendem Schüler.
         conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe')", [])
@@ -2189,7 +2230,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(table_exists(&conn, "exam_row_locks"));
         assert!(column_exists(&conn, "exam_kinds", "icon"));
         let icons: Vec<(String, Option<String>)> = {
@@ -2217,7 +2258,7 @@ mod tests {
         conn.execute("UPDATE exam_kinds SET icon = 'star' WHERE name = 'Projekt'", [])
             .unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let projekt_icon: Option<String> = conn
             .query_row(
                 "SELECT icon FROM exam_kinds WHERE name = 'Projekt'",
@@ -2249,7 +2290,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(column_exists(&conn, "subjects", "sort_order"));
         let order: Vec<(String, i64)> = {
             let mut stmt = conn
@@ -2271,7 +2312,7 @@ mod tests {
         // Idempotenz: erneuter Lauf ändert nichts (sort_order ist NOT NULL mit Default,
         // der Backfill würde bei einem No-Op-Lauf ohnehin dieselben Werte liefern).
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
     }
 
     /// Migration 0017: input_mode 'average' per Table-Rebuild. Bestandsdaten (inkl.
@@ -2317,7 +2358,7 @@ mod tests {
         conn.pragma_update(None, "user_version", 16).unwrap();
 
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         // Bestand unverändert: input_mode 'direct' erhalten.
         let input_mode: String = conn
             .query_row("SELECT input_mode FROM exams WHERE id = 1", [], |row| {
@@ -2343,7 +2384,7 @@ mod tests {
         );
         // Idempotenz: erneuter Lauf ändert nichts.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM exams"), 2);
     }
 
@@ -2353,7 +2394,7 @@ mod tests {
     fn migration_0016_seeds_quarter_char_defaults_idempotently() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let seeded: Vec<(String, String)> = {
             let mut stmt = conn
                 .prepare(
@@ -2380,7 +2421,7 @@ mod tests {
         )
         .unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let kept: String = conn
             .query_row(
                 "SELECT value FROM app_settings WHERE key = 'quarter_char_25'",
@@ -2436,7 +2477,7 @@ mod tests {
 
         migrate_to_latest(&mut conn);
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert!(!column_exists(&conn, "time_entries", "category"));
         assert!(column_exists(&conn, "time_entries", "category_id"));
         // Backfill über die Seed-Namen: unterricht -> 1, korrektur -> 4, sonstiges -> 6.
@@ -2480,7 +2521,7 @@ mod tests {
         );
         // Idempotenz: erneuter Lauf ist ein No-Op.
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM time_categories"), 6);
     }
 
@@ -2532,7 +2573,7 @@ mod tests {
         migrations().to_latest(&mut conn).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let fk: i64 = conn
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
@@ -2613,7 +2654,7 @@ mod tests {
     fn migration_0023_adds_missing_fk_indexes() {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate_to_latest(&mut conn);
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let indexes: Vec<(String, String)> = {
             let mut stmt = conn
                 .prepare(
@@ -2769,7 +2810,7 @@ mod tests {
         conn.execute_batch(TIME_ENTRIES_FK_SET_NULL_SQL).unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
 
-        assert_eq!(user_version(&conn), 23);
+        assert_eq!(user_version(&conn), 24);
         let (count, note, class_ref): (i64, Option<String>, Option<i64>) = conn
             .query_row(
                 "SELECT COUNT(*), MAX(note), MAX(class_id) FROM time_entries",
@@ -2780,5 +2821,179 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(note, Some("Journal".to_string()));
         assert_eq!(class_ref, Some(1));
+    }
+
+    /// Migration 0024 (Upgrade): von Version 23 mit realistischen Bestandsdaten auf den
+    /// neuesten Stand. Alle Klassen-Daten (IDs, Spalten, Defaults) und die Child-Daten
+    /// (students/exams/grades/time_entries) bleiben 1:1 erhalten, die Child-FKs zeigen
+    /// nach dem Rebuild weiter auf die neue classes-Tabelle (foreign_key_check leer).
+    /// Danach sind gleiche Klassennamen erlaubt — auch im selben Fach und mit
+    /// unterschiedlichem Archivstatus.
+    #[test]
+    fn migration_0024_upgrade_preserves_data_and_allows_duplicate_names() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        Migrations::from_slice(&MIGRATIONS[..23])
+            .to_latest(&mut conn)
+            .unwrap();
+        assert_eq!(user_version(&conn), 23);
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe'), (2, 'Deutsch')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1), (2, '10b', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name) VALUES
+             (1, 1, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing'), (3, 2, 'Grace', 'Hopper')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exams (id, class_id, date, kind) VALUES (1, 1, '2024-01-10', 'Klausur')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO grades (id, class_id, student_id, exam_id, value, date)
+             VALUES (1, 1, 1, 1, 1.0, '2024-01-10'), (2, 1, 2, 1, 2.5, '2024-01-10')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO time_entries (id, date, duration_minutes, category_id, class_id, exam_id)
+             VALUES (1, '2024-01-10', 45, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Wie die App (lib.rs/backup.rs): FK OFF während der Migration, danach ON.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+
+        assert_eq!(user_version(&conn), 24);
+        // Klassen 1:1 inkl. Defaults (grading_scheme_id 1, archived 0, color NULL).
+        let classes: Vec<(i64, String, i64, i64, i64, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT id, name, grading_scheme_id, archived, subject_id, color FROM classes ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            classes,
+            vec![
+                (1, "10a".to_string(), 1, 0, 1, None),
+                (2, "10b".to_string(), 1, 0, 1, None),
+            ]
+        );
+        // Child-Daten und Verknüpfungen über die Klassen-ID intakt.
+        assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM students"), 3);
+        assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM exams"), 1);
+        assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM grades"), 2);
+        assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM time_entries"), 1);
+        let joined: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM students s JOIN classes c ON c.id = s.class_id
+                 WHERE c.name = '10a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(joined, 2);
+        // Schema: kein UNIQUE mehr auf classes (einziger entfernter Index war der
+        // UNIQUE-Autoindex auf name); CHECK auf color und Defaults bleiben.
+        let schema: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'classes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!schema.contains("UNIQUE"), "Schema enthält noch UNIQUE: {schema}");
+        assert!(schema.contains("grading_scheme_id INTEGER NOT NULL DEFAULT 1"));
+        assert!(schema.contains("archived INTEGER NOT NULL DEFAULT 0"));
+        assert!(schema.contains("REFERENCES subjects(id)"));
+        assert!(schema.contains("GLOB"));
+        // Bestehende Indizes auf den Child-Tabellen bleiben bestehen.
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('idx_students_class', 'idx_exams_class', 'idx_grades_exam_student_class',
+                              'idx_time_entries_class_subject_exam')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 4);
+        // Gleiche Namen jetzt erlaubt: same Fach, anderer Archivstatus, anderes Fach.
+        conn.execute(
+            "INSERT INTO classes (id, name, subject_id) VALUES (3, '10a', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO classes (id, name, archived, subject_id) VALUES (4, '10a', 1, 2)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM classes WHERE name = '10a'"), 3);
+        // Keine Fremdschlüsselverletzungen durch den Rebuild.
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations = stmt.query_map([], |_| Ok(())).unwrap().count();
+        assert_eq!(violations, 0);
+    }
+
+    /// Migration 0024 (Neuinstallation): frisches Schema erlaubt mehrere Klassen mit
+    /// identischem Namen — auch im selben Fach und mit unterschiedlichem Archivstatus —
+    /// und Defaults/CHECK/FK der classes-Tabelle greifen weiterhin.
+    #[test]
+    fn migration_0024_fresh_install_allows_duplicate_class_names() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_to_latest(&mut conn);
+        assert_eq!(user_version(&conn), 24);
+        conn.execute("INSERT INTO subjects (id, name) VALUES (1, 'Mathe'), (2, 'Deutsch')", [])
+            .unwrap();
+        // Gleicher Name, gleiches Fach, unterschiedliche Archivstatus.
+        conn.execute(
+            "INSERT INTO classes (id, name, subject_id) VALUES (1, '10a', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO classes (id, name, archived, subject_id) VALUES (2, '10a', 1, 1)",
+            [],
+        )
+        .unwrap();
+        // Gleicher Name, anderes Fach.
+        conn.execute(
+            "INSERT INTO classes (id, name, subject_id) VALUES (3, '10a', 2)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM classes WHERE name = '10a'"), 3);
+        // Defaults greifen (grading_scheme_id 1, archived 0, color NULL).
+        let (scheme, archived, color): (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT grading_scheme_id, archived, color FROM classes WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((scheme, archived, color), (1, 0, None));
+        // FK auf subjects bleibt aktiv: unbekanntes Fach wird abgelehnt.
+        assert!(conn
+            .execute("INSERT INTO classes (name, subject_id) VALUES ('9a', 99)", [])
+            .is_err());
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+        let violations = stmt.query_map([], |_| Ok(())).unwrap().count();
+        assert_eq!(violations, 0);
     }
 }

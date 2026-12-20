@@ -247,9 +247,11 @@
         <div class="flex flex-col gap-1">
           <h3 class="text-xs font-medium text-muted-foreground">Klassen (inkl. Archiv)</h3>
           {#each classes as c (c.id)}
+            {@const subjectName = subjects.find((s) => s.id === c.subject_id)?.name}
             <div class="flex items-center justify-between gap-2 rounded px-1 py-0.5">
               <span class="truncate text-sm">
-                {c.name}{#if c.archived}<span class="text-xs text-muted-foreground"> (archiviert)</span>{/if}
+                {c.name}{#if subjectName}
+                  <span class="text-muted-foreground"> · {subjectName}</span>{/if}{#if c.archived}<span class="text-xs text-muted-foreground"> (archiviert)</span>{/if}
               </span>
               <Button
                 variant="ghost"

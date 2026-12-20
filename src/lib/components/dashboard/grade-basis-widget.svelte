@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { DashboardClass, ExamKind, GradeBasis } from "$lib/ipc";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
+  import { classesState } from "$lib/classes-state.svelte.js";
 
   /**
    * Kompakte sekundäre Darstellung der Notenbasis je Klasse als horizontaler
@@ -103,6 +104,8 @@
   interface Row {
     class_id: number;
     name: string;
+    /** Fachname der Klasse (Klassennamen sind nicht eindeutig, Migration 0024). */
+    subjectName?: string;
     total: number;
     segments: RowSegment[];
     /** title-Tooltip mit absoluten Zahlen je Leistungsart. */
@@ -133,14 +136,19 @@
             kindInfos.findIndex((i) => i.key === a.key) -
             kindInfos.findIndex((i) => i.key === b.key),
         );
-      const name = classes.find((c) => c.class_id === b.class_id)?.name ?? `Klasse ${b.class_id}`;
+      const cls = classes.find((c) => c.class_id === b.class_id);
+      const name = cls?.name ?? `Klasse ${b.class_id}`;
+      // Fachname über die vorhandene subject_id auflösen (classesState ist auf dem
+      // Dashboard geladen) — keine zusätzliche Abfrage pro Zeile.
+      const subjectName = cls ? classesState.subjectById(cls.subject_id)?.name : undefined;
       return {
         class_id: b.class_id,
         name,
+        subjectName,
         total,
         segments,
         tooltip: segments.map((s) => `${s.count} ${s.label}`).join(" · "),
-        ariaLabel: `${name}: ${segments.map((s) => `${s.count} ${s.label}`).join(", ")}`,
+        ariaLabel: `${name}${subjectName ? ` (${subjectName})` : ""}: ${segments.map((s) => `${s.count} ${s.label}`).join(", ")}`,
       };
     }),
   );
@@ -175,9 +183,14 @@
         <li class="flex items-center gap-2 rounded-sm px-1.5 py-0.5 text-xs" title={row.tooltip}>
           <a
             href={`/classes/${row.class_id}`}
-            class="w-16 shrink-0 truncate rounded-sm font-medium whitespace-nowrap hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-            title={`${row.name} öffnen`}>{row.name}</a
+            class="w-24 shrink-0 rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            title={`${row.name}${row.subjectName ? ` · ${row.subjectName}` : ""} öffnen`}
           >
+            <span class="block truncate font-medium">{row.name}</span>
+            {#if row.subjectName}
+              <span class="block truncate text-[10px] font-normal text-muted-foreground">{row.subjectName}</span>
+            {/if}
+          </a>
           {#if row.total > 0}
             <span
               class="flex h-2.5 min-w-0 flex-1 overflow-hidden rounded-full"

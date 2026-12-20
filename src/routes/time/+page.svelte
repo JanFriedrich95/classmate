@@ -110,6 +110,13 @@
     return classes.find((c) => c.id === id)?.name ?? "—";
   }
 
+  /** Klassen-Label mit Fachname (Klassennamen sind nicht eindeutig, Migration 0024) —
+   *  nutzt die bereits geladene Fächerliste, keine zusätzliche Abfrage. */
+  function classLabel(c: Class): string {
+    const subject = subjects.find((s) => s.id === c.subject_id)?.name;
+    return subject ? `${c.name} · ${subject}` : c.name;
+  }
+
   function subjectName(id: number): string {
     return subjects.find((s) => s.id === id)?.name ?? "—";
   }
@@ -290,7 +297,7 @@
     <Label for="filter-class" class="text-xs text-muted-foreground">Klasse</Label>
     <Select.Root
       type="single"
-      items={[{ value: ALL, label: "Alle" }, ...classes.map((c) => ({ value: String(c.id), label: c.name }))]}
+      items={[{ value: ALL, label: "Alle" }, ...classes.map((c) => ({ value: String(c.id), label: classLabel(c) }))]}
       bind:value={filterClassId}
     >
       <Select.Trigger id="filter-class" size="sm" class="w-40">
@@ -299,7 +306,7 @@
       <Select.Content>
         <Select.Item value={ALL} label="Alle">Alle</Select.Item>
         {#each classes as cls (cls.id)}
-          <Select.Item value={String(cls.id)} label={cls.name}>{cls.name}</Select.Item>
+          <Select.Item value={String(cls.id)} label={classLabel(cls)}>{classLabel(cls)}</Select.Item>
         {/each}
       </Select.Content>
     </Select.Root>
