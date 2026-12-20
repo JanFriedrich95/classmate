@@ -56,6 +56,7 @@ export function createClassActions(options: ClassActionsOptions = {}) {
     duplicateArchiveSource: false,
     duplicateError: null as string | null,
     duplicateSaving: false,
+    duplicateCreated: false,
     duplicateConfirmOpen: false,
     // Bestätigung zum Wiederherstellen einer archivierten Klasse.
     restoreTarget: null as Class | null,
@@ -184,6 +185,7 @@ export function createClassActions(options: ClassActionsOptions = {}) {
     state.duplicateArchiveSource = false;
     state.duplicateError = null;
     state.duplicateSaving = false;
+    state.duplicateCreated = false;
     state.duplicateConfirmOpen = false;
   }
 
@@ -218,7 +220,7 @@ export function createClassActions(options: ClassActionsOptions = {}) {
   /** Führt den Backend-Aufruf aus; nur diese Funktion verändert den Klassenbestand. */
   async function persistDuplicate() {
     const cls = state.duplicateTarget;
-    if (!cls || !validDuplicateName()) return;
+    if (!cls || state.duplicateCreated || !validDuplicateName()) return;
     state.duplicateSaving = true;
     state.duplicateError = null;
     try {
@@ -229,16 +231,19 @@ export function createClassActions(options: ClassActionsOptions = {}) {
         state.duplicateCopyComments,
         state.duplicateArchiveSource,
       );
-      // Erst nach erfolgreicher Backend-Anlage schließen. Ein Fehler beim Nachladen
-      // oder Navigieren darf nicht zu einem erneuten Duplizieren führen.
-      state.duplicateTarget = null;
-      state.duplicateConfirmOpen = false;
+      // Die Klasse ist jetzt bereits angelegt. Selbst wenn Nachladen oder Navigation
+      // fehlschlagen, bleibt der Dialog mit Fehler und Eingaben offen, aber das
+      // Absenden ist gesperrt, damit kein zweites Duplikat entstehen kann.
+      state.duplicateCreated = true;
       await afterMutation();
       await options.onNavigate?.(created.id);
+      state.duplicateTarget = null;
+      state.duplicateConfirmOpen = false;
+      state.duplicateCreated = false;
     } catch (e) {
-      // Bei einem Backend-Fehler bleiben Ziel, Eingaben und Bestätigungszustand
-      // erhalten, damit der Fehler angezeigt und die Eingabe korrigiert werden kann.
-      state.duplicateError = errorMessage(e);
+      state.duplicateError = state.duplicateCreated
+        ? `Die Klasse wurde bereits angelegt. ${errorMessage(e)}`
+        : errorMessage(e);
     } finally {
       state.duplicateSaving = false;
     }
@@ -250,7 +255,7 @@ export function createClassActions(options: ClassActionsOptions = {}) {
    */
   async function handleDuplicate(event: SubmitEvent) {
     event.preventDefault();
-    if (!state.duplicateTarget || !validDuplicateName()) return;
+    if (!state.duplicateTarget || state.duplicateCreated || !validDuplicateName()) return;
     if (state.duplicateArchiveSource) {
       state.duplicateError = null;
       state.duplicateConfirmOpen = true;

@@ -275,7 +275,11 @@
           >
             Abbrechen
           </Button>
-          <Button type="submit" size="sm" disabled={state.duplicateSaving}>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={state.duplicateSaving || state.duplicateCreated}
+          >
             {state.duplicateSaving ? "Wird dupliziert …" : "Duplizieren"}
           </Button>
         </div>
@@ -333,7 +337,7 @@
           <Button
             type="button"
             size="sm"
-            disabled={state.duplicateSaving}
+            disabled={state.duplicateSaving || state.duplicateCreated}
             onclick={() => void actions.confirmDuplicateArchive()}
           >
             {state.duplicateSaving ? "Wird dupliziert …" : "Original archivieren und duplizieren"}
