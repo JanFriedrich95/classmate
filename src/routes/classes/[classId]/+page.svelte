@@ -35,7 +35,7 @@
     type TermSettings,
   } from "$lib/ipc";
   import { type TermFilter } from "$lib/terms.js";
-  import { parseStudentList, type ParsedStudent } from "$lib/student-import.js";
+  import { NAME_DELIMITER, parseStudentList, type ParsedStudent } from "$lib/student-import.js";
   import { handleGridKeydown } from "$lib/grid-navigation.js";
   import { quarterChars } from "$lib/quarter-chars.svelte.js";
   import TermFilterChips from "$lib/components/term-filter-chips.svelte";
@@ -2433,6 +2433,11 @@
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="bulk-text" class="text-xs text-muted-foreground">Schülerliste</Label>
+          <p class="text-xs text-muted-foreground">
+            Pro Zeile ein Schüler („Vorname Nachname“, bei „Nachname zuerst“ umgekehrt). Vor- und
+            Nachname optional mit „{NAME_DELIMITER}“ trennen, z.&nbsp;B. „Max{NAME_DELIMITER}van der Berg“
+            — nur ein „{NAME_DELIMITER}“ pro Zeile.
+          </p>
           <Textarea
             id="bulk-text"
             bind:value={bulkText}
@@ -2478,7 +2483,7 @@
                         </div>
                       </TableCell>
                       <TableCell class="px-2 py-1 text-sm">
-                        {student.valid ? student.lastName : "— fehlerhaft, kein Name trennbar"}
+                        {student.valid ? student.lastName : `— fehlerhaft: ${student.reason ?? "kein Name trennbar"}`}
                       </TableCell>
                     </TableRow>
                   {/each}

@@ -2,7 +2,7 @@
  * Unit-Tests für den Schüler-Listenimport-Parser (student-import.ts).
  * Laufen mit dem Node-Built-in-Testrunner: pnpm test (node --test "src/lib/*.test.ts").
  */
-import { parseStudentList } from "./student-import.ts";
+import { NAME_DELIMITER, parseStudentList } from "./student-import.ts";
 
 let failures = 0;
 
@@ -78,6 +78,52 @@ eq("Komma-Modus umgekehrt: zweiter Nachname", commaParsed[1].lastName, "Weber");
 const commaOneUnit = parseStudentList("Mustermann, Max", "comma", false);
 eq("Komma ist kein Namens-Trenner: zwei Einheiten", commaOneUnit.length, 2);
 ok("Komma ist kein Namens-Trenner: beide ungültig", commaOneUnit.every((s) => !s.valid));
+
+// --- Optionales Namens-Trennzeichen „/“ (NAME_DELIMITER) ---
+
+eq("NAME_DELIMITER ist /", NAME_DELIMITER, "/");
+
+// Genau ein „/“: Split daran, unabhängig vom Whitespace; Standardmodus links = Vorname.
+const delStd = firstOf(`Max${NAME_DELIMITER}van der Berg`, "newline", false);
+eq("Trennzeichen Standard: Vorname", delStd.firstName, "Max");
+eq("Trennzeichen Standard: Nachname", delStd.lastName, "van der Berg");
+ok("Trennzeichen Standard: gültig (auch ohne Whitespace)", delStd.valid);
+
+// Umgekehrter Modus: links = Nachname, rechts = Vorname.
+const delRev = firstOf(`van der Berg${NAME_DELIMITER}Max`, "newline", true);
+eq("Trennzeichen umgekehrt: Vorname", delRev.firstName, "Max");
+eq("Trennzeichen umgekehrt: Nachname", delRev.lastName, "van der Berg");
+ok("Trennzeichen umgekehrt: gültig", delRev.valid);
+
+// Leerzeichen um das „/“ werden getrimmt.
+const delSpaces = firstOf(`Max ${NAME_DELIMITER} van der Berg`, "newline", false);
+eq("Trennzeichen mit Leerzeichen: Vorname", delSpaces.firstName, "Max");
+eq("Trennzeichen mit Leerzeichen: Nachname", delSpaces.lastName, "van der Berg");
+
+// Mehr als ein „/“ pro Eintrag: fehlerhaft mit Reason.
+const delTwice = firstOf("Mustermann/Max/Extra", "newline", false);
+ok("zwei Trennzeichen: ungültig", !delTwice.valid);
+ok("zwei Trennzeichen: Reason vorhanden", typeof delTwice.reason === "string" && delTwice.reason.includes(NAME_DELIMITER));
+
+// Leere Seite neben dem „/“: fehlerhaft.
+const delEmptyLeft = firstOf(`${NAME_DELIMITER}Max`, "newline", false);
+ok("„/“ ohne linken Teil: ungültig", !delEmptyLeft.valid);
+const delEmptyRight = firstOf(`Max${NAME_DELIMITER}`, "newline", false);
+ok("„/“ ohne rechten Teil: ungültig", !delEmptyRight.valid);
+
+// Komma bleibt Eintragstrenner, „/“ trennt nur Vor-/Nachname innerhalb eines Eintrags.
+const delComma = parseStudentList(`Mustermann/Max, Weber/Jonas`, "comma", false);
+eq("Komma + Trennzeichen: Anzahl", delComma.length, 2);
+ok("Komma + Trennzeichen: beide gültig", delComma.every((s) => s.valid));
+eq("Komma + Trennzeichen: erster Vorname", delComma[0].firstName, "Mustermann");
+eq("Komma + Trennzeichen: erster Nachname", delComma[0].lastName, "Max");
+eq("Komma + Trennzeichen: zweiter Vorname", delComma[1].firstName, "Weber");
+eq("Komma + Trennzeichen: zweiter Nachname", delComma[1].lastName, "Jonas");
+
+// „/“ schlägt Whitespace: auch bei vorhandenem Whitespace entscheidet das „/“.
+const delOverridesWs = firstOf(`Lena Hoffmann${NAME_DELIMITER}Beispiel`, "newline", false);
+eq("Trennzeichen schlägt Whitespace: Vorname", delOverridesWs.firstName, "Lena Hoffmann");
+eq("Trennzeichen schlägt Whitespace: Nachname", delOverridesWs.lastName, "Beispiel");
 
 if (failures > 0) {
   throw new Error(`student-import: ${failures} Check(s) fehlgeschlagen`);
