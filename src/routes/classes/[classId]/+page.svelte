@@ -1515,15 +1515,25 @@
                   </p>
                   <ul class="flex max-h-72 flex-col overflow-y-auto">
                     {#each examColumnsDesc as col (col.exam_id)}
-                      <li>
+                      {@const topic = col.title?.trim() ?? ""}
+                      <li class="min-w-0">
                         <button
                           type="button"
-                          class="flex w-full items-baseline gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                          class="flex w-full min-w-0 items-baseline gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
                           onclick={() => void openExamDetail(col)}
                         >
-                          <span class="text-sm font-medium whitespace-nowrap">{col.kind}</span>
-                          <span class="truncate text-xs text-muted-foreground">
-                            {col.subject_name} · {col.date}
+                          <span
+                            class="min-w-0 truncate text-sm font-medium"
+                            title={topic || col.kind}
+                          >
+                            {topic || col.kind}
+                          </span>
+                          <span class="min-w-0 truncate text-xs text-muted-foreground">
+                            {#if topic}
+                              {col.kind} · {col.date}
+                            {:else}
+                              {col.subject_name} · {col.date}
+                            {/if}
                           </span>
                         </button>
                       </li>
