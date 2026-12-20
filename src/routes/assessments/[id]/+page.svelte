@@ -72,6 +72,7 @@
   import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
   import ExamGradingParams from "$lib/components/exam-grading-params.svelte";
   import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
+  import ExamKpiStrip from "$lib/components/exam-kpi-strip.svelte";
   import GradeDistributionDotPlot from "$lib/components/grade-distribution-dot-plot.svelte";
   import NameFormatToggle from "$lib/components/name-format-toggle.svelte";
   import StudentSearch from "$lib/components/student-search.svelte";
@@ -1539,12 +1540,11 @@
   />
 
   {#if isAverage}
-  <!-- KPI-Karten: schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis). -->
-  <ExamStatisticsCards
+  <!-- Kompakter KPI-Streifen (fünf Karten, ohne punktebasierte Karten) für Leistungen
+       ohne Aufgaben; schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis). -->
+  <ExamKpiStrip
     {kpis}
     scheme={overview?.scheme ?? null}
-    maxPoints={tasksMaxSum > 0 ? tasksMaxSum : null}
-    gradeAtHalfPoints={overview?.grade_at_half_points ?? null}
     loading={overview === null}
   />
 
@@ -2152,12 +2152,11 @@
     </div>
   </section>
   {:else}
-  <!-- KPI-Karten: schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis). -->
-  <ExamStatisticsCards
+  <!-- Kompakter KPI-Streifen (fünf Karten, ohne punktebasierte Karten) für Leistungen
+       ohne Aufgaben; schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis). -->
+  <ExamKpiStrip
     {kpis}
     scheme={overview?.scheme ?? null}
-    maxPoints={tasksMaxSum > 0 ? tasksMaxSum : null}
-    gradeAtHalfPoints={overview?.grade_at_half_points ?? null}
     loading={overview === null}
   />
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Direkte Noteneingabe">
