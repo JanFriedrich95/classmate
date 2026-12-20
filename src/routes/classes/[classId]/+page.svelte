@@ -90,6 +90,8 @@
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ChartColumnIcon from "@lucide/svelte/icons/chart-column";
   import ClipboardListIcon from "@lucide/svelte/icons/clipboard-list";
+  import CalculatorIcon from "@lucide/svelte/icons/calculator";
+  import SigmaIcon from "@lucide/svelte/icons/sigma";
 
   import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
   import EllipsisVerticalIcon from "@lucide/svelte/icons/ellipsis-vertical";
@@ -1516,23 +1518,41 @@
                   <ul class="flex max-h-72 flex-col overflow-y-auto">
                     {#each examColumnsDesc as col (col.exam_id)}
                       {@const topic = col.title?.trim() ?? ""}
+                      {@const InputModeIcon = col.input_mode === "points"
+                        ? CalculatorIcon
+                        : col.input_mode === "direct"
+                          ? NotebookPenIcon
+                          : SigmaIcon}
+                      {@const inputModeLabel = col.input_mode === "points"
+                        ? "Berechnete Leistung"
+                        : col.input_mode === "direct"
+                          ? "Einfache Leistung"
+                          : "Durchschnittsleistung"}
                       <li class="min-w-0">
                         <button
                           type="button"
-                          class="flex w-full min-w-0 items-baseline gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                          class="flex w-full min-w-0 flex-col items-stretch gap-0.5 rounded-sm px-2 py-1.5 text-left hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
                           onclick={() => void openExamDetail(col)}
                         >
-                          <span
-                            class="min-w-0 truncate text-sm font-medium"
-                            title={topic || col.kind}
-                          >
-                            {topic || col.kind}
+                          <span class="flex min-w-0 items-center gap-1.5">
+                            <InputModeIcon
+                              class="size-3.5 shrink-0 text-muted-foreground"
+                              title={inputModeLabel}
+                              aria-label={inputModeLabel}
+                              role="img"
+                            />
+                            <span
+                              class="min-w-0 truncate text-sm font-medium"
+                              title={topic || col.kind}
+                            >
+                              {topic || col.kind}
+                            </span>
                           </span>
-                          <span class="min-w-0 truncate text-xs text-muted-foreground">
+                          <span class="min-w-0 truncate pl-5 text-xs text-muted-foreground">
                             {#if topic}
                               {col.kind} · {col.date}
                             {:else}
-                              {col.subject_name} · {col.date}
+                              {col.date}
                             {/if}
                           </span>
                         </button>
