@@ -164,17 +164,18 @@ ALTER TABLE exams DROP COLUMN grade6_upto;
 /// Migration 0007: Archiv-Flag für Klassen (Schuljahreswechsel). `archived = 1` blendet die
 /// Klasse aus allen Standard-Ansichten aus (Listen, Dashboard, Dropdowns); erreichbar bleibt
 /// sie ausschließlich über den Archiv-Bereich (list_classes/list_exams mit include_archived).
-/// Alle Noten/Leistungen der archivierten Klasse bleiben vollständig erhalten; beim Hochstufen
-/// (promote_class, reiner Command — kein Schema) werden die Schüler als NEUE Datensätze in die
+/// Alle Noten/Leistungen der archivierten Klasse bleiben vollständig erhalten; beim Duplizieren
+/// (duplicate_class, reiner Command — kein Schema) werden die Schüler als NEUE Datensätze in die
 /// neue Klasse kopiert.
 ///
-/// Designentscheidung (Dokumentation): `classes.name` bleibt GLOBAL UNIQUE (kein partieller
-/// Index "UNIQUE nur je archived-Zustand"). Begründung: (1) die Migration bleibt ein einfaches,
-/// idempotentes ADD COLUMN ohne Rebuild der Tabelle; (2) beim Hochstufen ist ohnehin ein NEUER
-/// Name vorgesehen (10a -> 11a), ein Doppel-Name wäre fachlich falsch; (3) das Wiederherstellen
-/// einer archivierten Klasse, deren Name inzwischen anderweitig vergeben ist, schlägt sauber mit
-/// SQLITE_CONSTRAINT_UNIQUE fehl und wird als Klartext-Meldung ausgegeben — statt stillschweigender
-/// Dubletten. Die Kopier-Logik selbst liegt in commands::promote_class (Transaktion), nicht im Schema.
+/// Designentscheidung (historisch, durch Migration 0024 aufgehoben): `classes.name` blieb zunächst
+/// GLOBAL UNIQUE (kein partieller Index "UNIQUE nur je archived-Zustand"). Begründung: (1) die
+/// Migration blieb ein einfaches, idempotentes ADD COLUMN ohne Rebuild der Tabelle; (2) beim
+/// Duplizieren war zunächst ein NEUER Name vorgesehen (10a -> 11a), ein Doppel-Name wäre
+/// fachlich falsch gewesen; (3) das Wiederherstellen einer archivierten Klasse, deren Name
+/// inzwischen anderweitig vergeben ist, schlug sauber mit SQLITE_CONSTRAINT_UNIQUE fehl und
+/// wurde als Klartext-Meldung ausgegeben — statt stillschweigender Dubletten. Die Kopier-Logik
+/// selbst liegt in commands::duplicate_class (Transaktion), nicht im Schema.
 const ARCHIVED_CLASSES_SQL: &str =
     "ALTER TABLE classes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;";
 

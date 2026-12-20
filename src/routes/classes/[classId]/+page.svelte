@@ -97,7 +97,7 @@
   import EllipsisVerticalIcon from "@lucide/svelte/icons/ellipsis-vertical";
   import ArchiveIcon from "@lucide/svelte/icons/archive";
   import ArchiveRestoreIcon from "@lucide/svelte/icons/archive-restore";
-  import GraduationCapIcon from "@lucide/svelte/icons/graduation-cap";
+  import CopyIcon from "@lucide/svelte/icons/copy";
   import UsersIcon from "@lucide/svelte/icons/users";
   import NotebookPenIcon from "@lucide/svelte/icons/notebook-pen";
   import MessageSquareIcon from "@lucide/svelte/icons/message-square";
@@ -273,8 +273,8 @@
   const selectedIsArchived = $derived(selectedClass?.archived ?? false);
 
   // ---------- Klassen-Aktionen (Drei-Punkte-Menü oben rechts im Kopf) ----------
-  // Bearbeiten/Archivieren/Hochstufen/Löschen inkl. Dialoge über das gemeinsame Composable.
-  // Nach jeder Mutation werden die Klassendaten neu geladen; Hochstufen navigiert zur neuen
+  // Bearbeiten/Archivieren/Duplizieren/Löschen inkl. Dialoge über das gemeinsame Composable.
+  // Nach jeder Mutation werden die Klassendaten neu geladen; Duplizieren navigiert zur neuen
   // Klasse, Löschen zurück zur Klassenübersicht.
   const classActions = createClassActions({
     onChanged: () => void reloadClassData(selectedClassId),
@@ -1375,7 +1375,7 @@
           <ChartColumnIcon /> Klassen-Score
         </Button>
         <!-- Drei-Punkte-Menü: Klassen-Aktionen (Bearbeiten, Archivieren/Wiederherstellen,
-             Hochstufen, Löschen) — Dialoge rendert ClassActionDialogs am Seitenende. -->
+             Duplizieren, Löschen) — Dialoge rendert ClassActionDialogs am Seitenende. -->
         <DropdownMenu.Root>
           <DropdownMenu.Trigger
             class="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground motion-ui hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/80"
@@ -1396,8 +1396,8 @@
               <DropdownMenu.Item onclick={() => classActions.openArchiveConfirm(selectedClass)}>
                 <ArchiveIcon /> Archivieren…
               </DropdownMenu.Item>
-              <DropdownMenu.Item onclick={() => classActions.openPromote(selectedClass)}>
-                <GraduationCapIcon /> Hochstufen…
+              <DropdownMenu.Item onclick={() => classActions.openDuplicate(selectedClass)}>
+                <CopyIcon /> Klasse duplizieren…
               </DropdownMenu.Item>
             {/if}
             <DropdownMenu.Separator />
@@ -2733,7 +2733,7 @@
   </Dialog.Content>
 </Dialog.Root>
 
-<!-- Dialoge der Klassen-Aktionen (Bearbeiten/Löschen/Archivieren/Hochstufen/Wiederherstellen). -->
+<!-- Dialoge der Klassen-Aktionen (Bearbeiten/Löschen/Archivieren/Duplizieren/Wiederherstellen). -->
 <ClassActionDialogs actions={classActions} />
 
 </div>

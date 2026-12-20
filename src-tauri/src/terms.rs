@@ -1,6 +1,6 @@
 //! Halbjahre (Modell B — abgeleitet statt gespeichert).
 //!
-//! Design: Eine Klasse repräsentiert ein Schuljahr (Jahrgangswechsel via `promote_class`).
+//! Design: Eine Klasse repräsentiert ein Schuljahr (Jahrgangswechsel via `duplicate_class`).
 //! Halbjahre werden NICHT als Feld an exams/grades gespeichert, sondern aus dem Datum über
 //! eine konfigurierbare Halbjahresgrenze abgeleitet — innerhalb des SCHULJAHRES, das von
 //! August bis Juli läuft (nicht Kalenderjahr!): `Datum <= Grenze -> HJ1`, sonst `HJ2`.

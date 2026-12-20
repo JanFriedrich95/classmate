@@ -6,7 +6,7 @@ import { effectiveClassColor } from "$lib/class-colors";
  *
  * Sidebar (Klassen-Untermenü), Klassenübersicht (/classes), Archiv (/classes/archive) und
  * Dashboard lesen dieselbe reaktive Liste; nach jeder Mutation (Anlegen, Bearbeiten, Löschen,
- * Archivieren, Hochstufen, Wiederherstellen, Fachfarbe ändern) wird einmal `reload()`
+ * Archivieren, Duplizieren, Wiederherstellen, Fachfarbe ändern) wird einmal `reload()`
  * aufgerufen und alle Verbraucher aktualisieren sich.
  */
 function createClassesState() {

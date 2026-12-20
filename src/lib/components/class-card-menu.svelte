@@ -8,12 +8,12 @@
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import ArchiveIcon from "@lucide/svelte/icons/archive";
   import ArchiveRestoreIcon from "@lucide/svelte/icons/archive-restore";
-  import GraduationCapIcon from "@lucide/svelte/icons/graduation-cap";
+  import CopyIcon from "@lucide/svelte/icons/copy";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
 
   /**
    * Menü-Zugang zu den Klassen-Aktionen auf einer ClassCard: aktiv = Bearbeiten /
-   * Archivieren / Hochstufen / Löschen, archiviert = Wiederherstellen. Die Aktionen und
+   * Archivieren / Duplizieren / Löschen, archiviert = Wiederherstellen. Die Aktionen und
    * Dialoge liegen im gemeinsamen Composable (class-actions.svelte.ts).
    */
   let {
@@ -91,10 +91,10 @@
         class={itemClass}
         onclick={() => {
           open = false;
-          actions.openPromote(cls);
+          actions.openDuplicate(cls);
         }}
       >
-        <GraduationCapIcon /> Hochstufen…
+        <CopyIcon /> Klasse duplizieren…
       </button>
       <button
         type="button"

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { ClassActions } from "$lib/class-actions.svelte.js";
   import { Button } from "$lib/components/ui/button/index.js";
+  import { Checkbox } from "$lib/components/ui/checkbox/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
@@ -184,50 +185,163 @@
   </div>
 {/if}
 
-{#if state.promoteTarget}
+{#if state.duplicateTarget}
   <div
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
     role="dialog"
     aria-modal="true"
-    aria-label={`Klasse ${state.promoteTarget.name} hochstufen`}
+    aria-label={`Klasse ${state.duplicateTarget.name} duplizieren`}
   >
     <div class="w-full max-w-md rounded-md border bg-background p-4 shadow-lg">
-      <h2 class="text-sm font-semibold">Klasse „{state.promoteTarget.name}“ hochstufen</h2>
-      <form class="mt-3 flex flex-col gap-3" onsubmit={actions.handlePromote}>
+      <h2 class="text-sm font-semibold">Klasse „{state.duplicateTarget.name}“ duplizieren</h2>
+      <form class="mt-3 flex flex-col gap-3" onsubmit={actions.handleDuplicate}>
         <div class="flex flex-col gap-1.5">
-          <Label for="promote-name" class="text-xs text-muted-foreground">
-            Name der neuen Klasse (darf unverändert bleiben)
-          </Label>
+          <Label for="duplicate-name" class="text-xs text-muted-foreground">Klassenname</Label>
           <Input
-            id="promote-name"
-            bind:value={state.promoteName}
-            aria-label="Name der neuen Klasse"
+            id="duplicate-name"
+            bind:value={state.duplicateName}
+            aria-label="Klassenname"
             class="h-8"
+            maxlength={100}
+            required
           />
+          <p class="text-xs text-muted-foreground">
+            Der Name darf unverändert bleiben oder auch bei einer anderen Klasse bereits vergeben sein.
+          </p>
         </div>
-        <div class="rounded-md border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
-          <p class="font-medium text-foreground">Konsequenzen:</p>
-          <ul class="mt-1 list-disc pl-4">
-            <li>Alle Schüler werden als <strong>neue Datensätze</strong> in die neue Klasse übernommen.</li>
-            <li>Noten und Leistungen bleiben vollständig an der alten Klasse — die neue Klasse startet <strong>ohne Bewertungen</strong>.</li>
-            <li>Das Notenschema wird übernommen.</li>
-            <li>Die alte Klasse „{state.promoteTarget.name}“ wird <strong>archiviert</strong> (nur noch im Archiv sichtbar).</li>
-          </ul>
+
+        <div class="flex items-start gap-2">
+          <Checkbox id="duplicate-copy-comments" bind:checked={state.duplicateCopyComments} />
+          <div class="flex flex-col gap-1">
+            <Label for="duplicate-copy-comments" class="text-xs font-normal">
+              Schülerkommentare übernehmen
+            </Label>
+            <p class="text-xs text-muted-foreground">
+              Übernimmt ausschließlich die allgemeinen Schülerkommentare. Notizen an einzelnen Noten
+              werden bei aktivierter Leistungskopie weiterhin mitkopiert.
+            </p>
+          </div>
         </div>
-        {#if state.promoteError}
-          <p role="alert" class="text-xs text-destructive">{state.promoteError}</p>
+
+        <div class="flex items-start gap-2">
+          <Checkbox id="duplicate-copy-grades" bind:checked={state.duplicateCopyGrades} />
+          <div class="flex flex-col gap-1">
+            <Label for="duplicate-copy-grades" class="text-xs font-normal">
+              Leistungen duplizieren
+            </Label>
+            <p class="text-xs text-muted-foreground">
+              Kopiert alle Leistungen einschließlich zugehöriger Noten, Aufgaben, Aufgabenpunkte und
+              Einzelnoten. Ohne diese Option werden keine Bewertungsdaten kopiert.
+            </p>
+            {#if state.duplicateCopyGrades}
+              <p
+                role="alert"
+                class="rounded-md border border-amber-500/50 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+              >
+                Achtung: Alle Leistungen der Klasse einschließlich Noten, Aufgaben, Punkten und
+                Einzelnoten werden dupliziert.
+              </p>
+            {/if}
+          </div>
+        </div>
+
+        <div class="flex items-start gap-2">
+          <Checkbox id="duplicate-archive-source" bind:checked={state.duplicateArchiveSource} />
+          <div class="flex flex-col gap-1">
+            <Label for="duplicate-archive-source" class="text-xs font-normal">
+              Original archivieren
+            </Label>
+            <p class="text-xs text-muted-foreground">
+              Alle zur Quellklasse gehörenden Leistungen und Noten bleiben dort erhalten und werden
+              mit der archivierten Klasse aus den Standardansichten ausgeblendet. Leistungen und Noten
+              erhalten kein eigenes Archiv-Flag. Die neue Klasse bleibt in allen Fällen aktiv.
+            </p>
+          </div>
+        </div>
+
+        <p class="text-xs text-muted-foreground">
+          Schüler werden immer als neue Datensätze mit neuen IDs kopiert. Fach, Notenschema und Farbe
+          der Quellklasse werden übernommen.
+        </p>
+        {#if state.duplicateError && !state.duplicateConfirmOpen}
+          <p role="alert" class="text-xs text-destructive">{state.duplicateError}</p>
         {/if}
         <div class="flex justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" onclick={() => (state.promoteTarget = null)}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onclick={() => (state.duplicateTarget = null)}
+          >
             Abbrechen
           </Button>
-          <Button type="submit" size="sm" disabled={state.promoteSaving}>
-            {state.promoteSaving ? "Wird hochgestuft …" : "Hochstufen"}
+          <Button type="submit" size="sm" disabled={state.duplicateSaving}>
+            {state.duplicateSaving ? "Wird dupliziert …" : "Duplizieren"}
           </Button>
         </div>
       </form>
     </div>
   </div>
+
+  {#if state.duplicateConfirmOpen}
+    <div
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Originalarchivierung beim Duplizieren bestätigen"
+    >
+      <div class="w-full max-w-md rounded-md border bg-background p-4 shadow-lg">
+        <h2 class="text-sm font-semibold">Original archivieren und duplizieren?</h2>
+        <dl class="mt-3 flex flex-col gap-1.5 text-xs">
+          <div class="flex justify-between gap-3">
+            <dt class="text-muted-foreground">Quellklasse</dt>
+            <dd class="text-right font-medium">{state.duplicateTarget.name}</dd>
+          </div>
+          <div class="flex justify-between gap-3">
+            <dt class="text-muted-foreground">Neuer Klassenname</dt>
+            <dd class="text-right font-medium">{state.duplicateName}</dd>
+          </div>
+          <div class="flex justify-between gap-3">
+            <dt class="text-muted-foreground">Leistungen duplizieren</dt>
+            <dd class="text-right font-medium">{state.duplicateCopyGrades ? "Ja" : "Nein"}</dd>
+          </div>
+          <div class="flex justify-between gap-3">
+            <dt class="text-muted-foreground">Schülerkommentare übernehmen</dt>
+            <dd class="text-right font-medium">{state.duplicateCopyComments ? "Ja" : "Nein"}</dd>
+          </div>
+        </dl>
+        <p
+          role="alert"
+          class="mt-3 rounded-md border border-amber-500/50 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          Warnung: Die Originalklasse „{state.duplicateTarget.name}“ einschließlich aller zugehörigen
+          Leistungen und Noten wird archiviert.
+        </p>
+        {#if state.duplicateError}
+          <p role="alert" class="mt-2 text-xs text-destructive">{state.duplicateError}</p>
+        {/if}
+        <div class="mt-4 flex justify-end gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={state.duplicateSaving}
+            onclick={actions.cancelDuplicateArchive}
+          >
+            Abbrechen
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={state.duplicateSaving}
+            onclick={() => void actions.confirmDuplicateArchive()}
+          >
+            {state.duplicateSaving ? "Wird dupliziert …" : "Original archivieren und duplizieren"}
+          </Button>
+        </div>
+      </div>
+    </div>
+  {/if}
 {/if}
 
 {#if state.restoreTarget}

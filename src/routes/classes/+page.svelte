@@ -48,8 +48,8 @@
   let newClassColor = $state<string | null>(null);
   let createError = $state<string | null>(null);
 
-  // Klassen-Aktionen (Bearbeiten/Löschen/Archivieren/Hochstufen) inkl. Dialoge; nach
-  // Hochstufen zur Detailansicht der neuen Klasse navigieren.
+  // Klassen-Aktionen (Bearbeiten/Löschen/Archivieren/Duplizieren) inkl. Dialoge; nach
+  // Duplizieren zur Detailansicht der neuen Klasse navigieren.
   const classActions = createClassActions({
     onNavigate: (id) => void goto(`/classes/${id}`),
   });

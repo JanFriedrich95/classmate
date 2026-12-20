@@ -445,21 +445,34 @@ export function deleteClass(id: number): Promise<void> {
 
 /**
  * Schaltet das Archiv-Flag einer Klasse um (archivieren / wiederherstellen).
- * Beim Wiederherstellen kann der globale UNIQUE-Constraint auf `classes.name` greifen,
- * wenn der Name inzwischen vergeben ist — das Backend meldet dann eine Klartext-Fehlermeldung.
+ * Klassennamen sind seit Migration 0024 nicht mehr eindeutig; die Klasse wird über ihre ID
+ * identifiziert, auch beim Wiederherstellen.
  */
 export function setClassArchived(classId: number, archived: boolean): Promise<Class> {
   return call<Class>("set_class_archived", { classId, archived });
 }
 
 /**
- * Hochstufen einer Klasse (Schuljahreswechsel), transaktional im Backend (alles oder nichts):
- * neue Klasse mit `newName` und gleichem Notenschema, Schüler als NEUE Datensätze kopiert,
- * Quellklasse wird archiviert. Noten/Leistungen/Aufgaben werden NICHT kopiert — die neue
- * Klasse startet ohne Bewertungen. Liefert die neue Klasse zurück.
+ * Dupliziert eine aktive Klasse transaktional im Backend (alles oder nichts).
+ * Schüler werden immer als neue Datensätze kopiert. `copyGrades` umfasst sämtliche
+ * Leistungen inklusive Aufgaben, Punkten und Noten; `copyComments` steuert ausschließlich
+ * students.comment. Bei `archiveSource` wird die Quelle nach erfolgreicher Kopie archiviert.
+ * Liefert die neue, stets aktive Klasse zurück.
  */
-export function promoteClass(classId: number, newName: string): Promise<Class> {
-  return call<Class>("promote_class", { classId, newName });
+export function duplicateClass(
+  classId: number,
+  newName: string,
+  copyGrades: boolean,
+  copyComments: boolean,
+  archiveSource: boolean,
+): Promise<Class> {
+  return call<Class>("duplicate_class", {
+    classId,
+    newName,
+    copyGrades,
+    copyComments,
+    archiveSource,
+  });
 }
 
 // ---------- Schüler ----------

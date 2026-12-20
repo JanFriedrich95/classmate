@@ -5,7 +5,7 @@ ClassMate ist eine Desktop-App zur **Notenverwaltung für Lehrkräfte**. Alle Da
 ## Funktionen
 
 - **Dashboard** — Kennzahlen auf einen Blick: Anzahl Klassen/Schüler, kommende Klassenarbeiten, zuletzt eingetragene Noten, unvollständige Erfassungen sowie Klassen- und Fachschnitte.
-- **Klassenverwaltung** — Klassen anlegen, bearbeiten, löschen und archivieren; Jahrgang hochstufen („promote"); Fächer pro Klasse zuordnen.
+- **Klassenverwaltung** — Klassen anlegen, bearbeiten, löschen, archivieren und duplizieren (optional mit Leistungskopie und Archivierung der Quelle); Fächer pro Klasse zuordnen.
 - **Schülerverwaltung** — Schüler:innen pro Klasse einzeln oder per Bulk-Import anlegen, bearbeiten und löschen.
 - **Klassenarbeiten & Prüfungen** — Leistungen mit Datum, Fach, Aufgaben und Maximalpunkten erfassen; erreichte Punkte pro Schüler:in eintragen (Score-Ansicht).
 - **Score-Seiten (Schüler & Klasse)** — Gesamtübersicht mit voraussichtlichen Endnoten je Fach, Notenmatrix bzw. Leistungs-/Einzelnoten-Detail, optional mit Kommentaren.

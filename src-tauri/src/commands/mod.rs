@@ -2046,35 +2046,76 @@ fn set_class_archived_impl(
     Ok(class)
 }
 
-/// Hochstufen einer Klasse (Schuljahreswechsel) als EINE transaktionale Operation —
-/// alles oder nichts:
+type DuplicateExamRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    f64,
+    Option<f64>,
+    String,
+    Option<f64>,
+    Option<f64>,
+);
+type DuplicateGradeRow = (
+    i64,
+    i64,
+    Option<i64>,
+    f64,
+    String,
+    Option<String>,
+    f64,
+    String,
+);
+
+/// Dupliziert eine aktive Klasse als EINE transaktionale Operation — alles oder nichts:
 /// 1. neue Klasse mit `new_name`, gleichem `grading_scheme_id`, gleichem Fach
 ///    (`subject_id`, Migration 0010) und gleicher Farbübersteuerung (`color`),
-///    `archived = 0` anlegen (der Name darf unverändert bleiben oder bereits
-///    vergeben sein — Migration 0024: Klassennamen sind nicht eindeutig),
-/// 2. alle Schüler der Quellklasse als NEUE Datensätze in die neue Klasse kopieren
-///    (keine Wiederverwendung von Schüler-IDs über Klassen hinweg) — inklusive des
-///    Schüler-Kommentars (`students.comment`),
-/// 3. Quellklasse auf `archived = 1` setzen.
-/// Leistungen, Noten, Aufgaben und Einzelnoten werden NICHT kopiert — die neue Klasse
-/// startet ohne Bewertungen; die alten bleiben vollständig an der Archiv-Klasse.
-/// Schlägt ein Schritt fehl, rollt die Transaktion zurück und es bleibt nichts stehen.
+///    `archived = 0` anlegen. Der Name darf unverändert bleiben oder bereits vergeben
+///    sein (Migration 0024: Klassennamen sind nicht eindeutig),
+/// 2. alle Schüler als NEUE Datensätze kopieren und eine Zuordnung alter zu neuer
+///    Schüler-IDs aufbauen. `students.comment` wird nur bei `copy_comments` übernommen,
+/// 3. optional sämtliche Leistungen inklusive Aufgaben, Punkten und Noten kopieren.
+///    Dabei werden neue IDs für Klassen, Schüler, Leistungen, Aufgaben, Punkte und Noten
+///    vergeben und alle Fremdelüssel über Zuordnungstabellen umgehängt. Einzelnoten
+///    (`grades.exam_id IS NULL`) bleiben Einzelnoten,
+/// 4. optional die Quellklasse nach erfolgreicher Kopie archivieren.
+///
+/// `copy_grades` steht für die vollständige Leistungskopie (exams, exam_tasks,
+/// task_points und grades), nicht nur für einzelne Noten. Berechnete Noten kopierter
+/// punktbasierter Leistungen werden durch die vorhandenen Recompute-Funktionen in
+/// derselben Transaktion konsistent gemacht; direkte Noten und Einzelnoten bleiben
+/// unverändert. `time_entries` und `exam_row_locks` werden nicht kopiert. Schlägt ein
+/// Schritt fehl, rollt die Transaktion vollständig zurück.
 #[tauri::command]
-pub fn promote_class(
+pub fn duplicate_class(
     state: State<'_, AppState>,
     class_id: i64,
     new_name: String,
+    copy_grades: bool,
+    copy_comments: bool,
+    archive_source: bool,
 ) -> Result<Class, String> {
     let mut conn = lock_conn(&state)?;
-    promote_class_impl(&mut conn, class_id, &new_name)
+    duplicate_class_impl(
+        &mut conn,
+        class_id,
+        &new_name,
+        copy_grades,
+        copy_comments,
+        archive_source,
+    )
 }
 
-fn promote_class_impl(
+fn duplicate_class_impl(
     conn: &mut Connection,
     class_id: i64,
     new_name: &str,
+    copy_grades: bool,
+    copy_comments: bool,
+    archive_source: bool,
 ) -> Result<Class, String> {
-    let new_name = required_text(new_name, MAX_CLASS_NAME_LEN, "Name der neuen Klasse")?;
+    let new_name = required_text(new_name, MAX_CLASS_NAME_LEN, "Klassenname")?;
     let (src_name, src_scheme_id, src_archived, src_subject_id, src_color): (
         String,
         i64,
@@ -2100,9 +2141,10 @@ fn promote_class_impl(
         .ok_or_else(|| format!("Keine Klasse mit der ID {class_id} gefunden."))?;
     if src_archived {
         return Err(format!(
-            "Die Klasse „{src_name}“ ist bereits archiviert und kann nicht erneut hochgestuft werden."
+            "Die Klasse „{src_name}“ ist bereits archiviert und kann nicht dupliziert werden."
         ));
     }
+
     let tx = conn.transaction().map_err(to_err)?;
     tx.execute(
         "INSERT INTO classes (name, grading_scheme_id, archived, subject_id, color)
@@ -2111,19 +2153,249 @@ fn promote_class_impl(
     )
     .map_err(db_err(DbContext::Class))?;
     let new_id = tx.last_insert_rowid();
-    // Schüler als NEUE Datensätze kopieren (inkl. Kommentar) — alte Schüler-IDs bleiben
-    // an der Archiv-Klasse.
-    tx.execute(
-        "INSERT INTO students (class_id, first_name, last_name, comment)
-         SELECT ?1, first_name, last_name, comment FROM students WHERE class_id = ?2",
-        params![new_id, class_id],
-    )
-    .map_err(db_err(DbContext::Student))?;
-    tx.execute(
-        "UPDATE classes SET archived = 1 WHERE id = ?1",
-        params![class_id],
-    )
-    .map_err(to_err)?;
+
+    // Schüler immer als neue Datensätze kopieren; die Map wird für alle folgenden
+    // noten- und punktbezogenen Fremdelüssel benötigt.
+    let students: Vec<(i64, String, String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, first_name, last_name, comment FROM students
+                 WHERE class_id = ?1 ORDER BY id",
+            )
+            .map_err(to_err)?;
+        stmt.query_map(params![class_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?
+    };
+    let mut student_ids = std::collections::HashMap::new();
+    for (old_id, first_name, last_name, comment) in students {
+        tx.execute(
+            "INSERT INTO students (class_id, first_name, last_name, comment)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                new_id,
+                first_name,
+                last_name,
+                if copy_comments { comment } else { None }
+            ],
+        )
+        .map_err(db_err(DbContext::Student))?;
+        student_ids.insert(old_id, tx.last_insert_rowid());
+    }
+
+    if copy_grades {
+        // Leistungen mit neuen IDs und neuer class_id kopieren. Alle fachlichen
+        // Felder des lokalen Schemas bleiben erhalten.
+        let exams: Vec<DuplicateExamRow> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, date, kind, title, weighting, max_points, input_mode,
+                            grade1_from, grade6_upto
+                     FROM exams WHERE class_id = ?1 ORDER BY id",
+                )
+                .map_err(to_err)?;
+            stmt.query_map(params![class_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            })
+            .map_err(to_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(to_err)?
+        };
+        let mut exam_ids = std::collections::HashMap::new();
+        let mut copied_exam_ids = Vec::new();
+        for (
+            old_id,
+            date,
+            kind,
+            title,
+            weighting,
+            max_points,
+            input_mode,
+            grade1_from,
+            grade6_upto,
+        ) in exams
+        {
+            tx.execute(
+                "INSERT INTO exams (class_id, date, kind, title, weighting, max_points,
+                                    input_mode, grade1_from, grade6_upto)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    new_id,
+                    date,
+                    kind,
+                    title,
+                    weighting,
+                    max_points,
+                    input_mode,
+                    grade1_from,
+                    grade6_upto
+                ],
+            )
+            .map_err(db_err(DbContext::Exam))?;
+            let new_exam_id = tx.last_insert_rowid();
+            exam_ids.insert(old_id, new_exam_id);
+            copied_exam_ids.push(new_exam_id);
+        }
+
+        // Aufgaben mit neuer exam_id und eigener ID kopieren.
+        let tasks: Vec<(i64, i64, i64, Option<String>, f64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT t.id, t.exam_id, t.nr, t.title, t.max_points
+                     FROM exam_tasks t
+                     JOIN exams e ON e.id = t.exam_id
+                     WHERE e.class_id = ?1 ORDER BY t.id",
+                )
+                .map_err(to_err)?;
+            stmt.query_map(params![class_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })
+            .map_err(to_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(to_err)?
+        };
+        let mut task_ids = std::collections::HashMap::new();
+        for (old_id, old_exam_id, nr, title, max_points) in tasks {
+            let new_exam_id = exam_ids.get(&old_exam_id).copied().ok_or_else(|| {
+                format!("Leistung {old_exam_id} der Quellklasse wurde nicht gefunden.")
+            })?;
+            tx.execute(
+                "INSERT INTO exam_tasks (exam_id, nr, title, max_points)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![new_exam_id, nr, title, max_points],
+            )
+            .map_err(db_err(DbContext::ExamTask))?;
+            task_ids.insert(old_id, tx.last_insert_rowid());
+        }
+
+        // Aufgabenpunkte mit beiden Zuordnungen (aufgabe und schüler) umhängen.
+        let task_points: Vec<(i64, i64, f64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT p.task_id, p.student_id, p.points
+                     FROM task_points p
+                     JOIN exam_tasks t ON t.id = p.task_id
+                     JOIN exams e ON e.id = t.exam_id
+                     WHERE e.class_id = ?1 ORDER BY p.id",
+                )
+                .map_err(to_err)?;
+            stmt.query_map(params![class_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(to_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(to_err)?
+        };
+        for (old_task_id, old_student_id, points) in task_points {
+            let new_task_id = task_ids.get(&old_task_id).copied().ok_or_else(|| {
+                format!("Aufgabe {old_task_id} der Quellklasse wurde nicht gefunden.")
+            })?;
+            let new_student_id = student_ids.get(&old_student_id).copied().ok_or_else(|| {
+                format!("Schüler {old_student_id} der Quellklasse wurde nicht gefunden.")
+            })?;
+            tx.execute(
+                "INSERT INTO task_points (task_id, student_id, points)
+                 VALUES (?1, ?2, ?3)",
+                params![new_task_id, new_student_id, points],
+            )
+            .map_err(db_err(DbContext::TaskPoint))?;
+        }
+
+        // Sämtliche Noten des lokalen Schemas kopieren. Prüfungsnoten erhalten die
+        // neue exam_id; Einzelnoten mit exam_id = NULL bleiben Einzelnoten.
+        let grades: Vec<DuplicateGradeRow> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, student_id, exam_id, value, date, note, weighting, grade_type
+                     FROM grades WHERE class_id = ?1 ORDER BY id",
+                )
+                .map_err(to_err)?;
+            stmt.query_map(params![class_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })
+            .map_err(to_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(to_err)?
+        };
+        for (
+            _old_grade_id,
+            old_student_id,
+            old_exam_id,
+            value,
+            date,
+            note,
+            weighting,
+            grade_type,
+        ) in grades
+        {
+            let new_student_id = student_ids.get(&old_student_id).copied().ok_or_else(|| {
+                format!("Schüler {old_student_id} der Quellklasse wurde nicht gefunden.")
+            })?;
+            let new_exam_id = match old_exam_id {
+                Some(old_exam_id) => Some(
+                    exam_ids
+                        .get(&old_exam_id)
+                        .copied()
+                        .ok_or_else(|| {
+                            format!("Leistung {old_exam_id} der Quellklasse wurde nicht gefunden.")
+                        })?,
+                ),
+                None => None,
+            };
+            tx.execute(
+                "INSERT INTO grades (class_id, student_id, exam_id, value, date, note,
+                                      weighting, grade_type)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    new_id,
+                    new_student_id,
+                    new_exam_id,
+                    value,
+                    date,
+                    note,
+                    weighting,
+                    grade_type
+                ],
+            )
+            .map_err(db_err(DbContext::Grade))?;
+        }
+
+        // Nur punktbasierte Leistungen haben einen Recompute-Effekt; direct und
+        // average kehren in recompute_exam_grade unverändert zurück.
+        for new_exam_id in copied_exam_ids {
+            recompute_all_exam_grades(&tx, new_exam_id)?;
+        }
+    }
+
+    if archive_source {
+        tx.execute(
+            "UPDATE classes SET archived = 1 WHERE id = ?1",
+            params![class_id],
+        )
+        .map_err(to_err)?;
+    }
     let new_class = load_class(&tx, new_id)?;
     tx.commit().map_err(to_err)?;
     Ok(new_class)
@@ -10595,7 +10867,7 @@ mod tests {
     }
 
     /// In-Memory-DB mit Klasse 1 "10a" (2 Schüler, 1 Leistung mit Aufgabe/Punkten, 1 KA-Note,
-    /// 1 Einzelnote) und Klasse 2 "9b" (leer, dient als Namens-Kollision für promote).
+    /// 1 Einzelnote) und Klasse 2 "9b" (leer, dient als Namens-Kollision für Duplizieren).
     fn seeded_archive_conn() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         crate::migrations::migrations()
@@ -10647,67 +10919,258 @@ mod tests {
     }
 
     #[test]
-    fn promote_class_copies_students_as_new_rows_archives_source_and_keeps_grades() {
+    fn duplicate_class_supports_all_copy_and_archive_combinations() {
+        for copy_grades in [false, true] {
+            for archive_source in [false, true] {
+                let mut conn = seeded_archive_conn();
+                // Unveränderter Name ist ausdrücklich erlaubt.
+                let new = duplicate_class_impl(
+                    &mut conn,
+                    1,
+                    "10a",
+                    copy_grades,
+                    false,
+                    archive_source,
+                )
+                .unwrap();
+                assert_ne!(new.id, 1);
+                assert_eq!(new.name, "10a");
+                assert_eq!(new.subject_id, 1);
+                assert_eq!(new.grading_scheme_id, 1);
+                assert!(!new.archived);
+                assert_eq!(load_class(&conn, 1).unwrap().archived, archive_source);
+
+                // Schüler werden in jeder Kombination als neue Datensätze kopiert.
+                assert_eq!(
+                    scalar_i64(
+                        &conn,
+                        &format!("SELECT COUNT(*) FROM students WHERE class_id = {}", new.id)
+                    ),
+                    2
+                );
+                assert_eq!(
+                    scalar_i64(
+                        &conn,
+                        &format!(
+                            "SELECT COUNT(*) FROM students
+                             WHERE class_id = {} AND id IN (1, 2)",
+                            new.id
+                        )
+                    ),
+                    0
+                );
+                assert_eq!(
+                    scalar_i64(&conn, "SELECT COUNT(*) FROM students WHERE class_id = 1"),
+                    2
+                );
+
+                let expected_exams = if copy_grades { 1 } else { 0 };
+                let expected_grades = if copy_grades { 2 } else { 0 };
+                assert_eq!(
+                    scalar_i64(
+                        &conn,
+                        &format!("SELECT COUNT(*) FROM exams WHERE class_id = {}", new.id)
+                    ),
+                    expected_exams
+                );
+                assert_eq!(
+                    scalar_i64(
+                        &conn,
+                        &format!("SELECT COUNT(*) FROM grades WHERE class_id = {}", new.id)
+                    ),
+                    expected_grades
+                );
+                // Die Quelle behält ihren Bewertungsbestand in beiden Archivzuständen.
+                assert_eq!(
+                    scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 1"),
+                    1
+                );
+                assert_eq!(
+                    scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE class_id = 1"),
+                    2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_class_copies_student_comments_only_when_requested() {
+        for copy_comments in [false, true] {
+            let mut conn = seeded_archive_conn();
+            conn.execute(
+                "UPDATE students SET comment = 'Sehr engagiert, mehr Selbstständigkeit üben.' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+
+            // Auch ein bereits vergebener, geänderter Name ist erlaubt.
+            let new = duplicate_class_impl(
+                &mut conn,
+                1,
+                "9b",
+                false,
+                copy_comments,
+                false,
+            )
+            .unwrap();
+            assert_eq!(new.name, "9b");
+            assert_eq!(
+                scalar_i64(&conn, "SELECT COUNT(*) FROM classes WHERE name = '9b'"),
+                2
+            );
+
+            let comment: Option<String> = conn
+                .query_row(
+                    "SELECT comment FROM students
+                     WHERE class_id = ?1 AND first_name = 'Ada'",
+                    [new.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if copy_comments {
+                assert_eq!(
+                    comment.as_deref(),
+                    Some("Sehr engagiert, mehr Selbstständigkeit üben.")
+                );
+            } else {
+                assert_eq!(comment, None);
+            }
+            // Die Checkbox verändert ausschließlich students.comment der Kopie.
+            let source_comment: Option<String> = conn
+                .query_row("SELECT comment FROM students WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                source_comment.as_deref(),
+                Some("Sehr engagiert, mehr Selbstständigkeit üben.")
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_class_rejects_invalid_input_and_rolls_back_complete_transaction() {
         let mut conn = seeded_archive_conn();
-
-        let new = promote_class_impl(&mut conn, 1, "11a").unwrap();
-        assert_eq!(new.name, "11a");
-        assert!(!new.archived);
-        assert_eq!(new.grading_scheme_id, 1);
-
-        // Quellklasse ist archiviert, Name und ID unverändert.
-        let (src_archived, src_name): (bool, String) = conn
-            .query_row("SELECT archived, name FROM classes WHERE id = 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert!(src_archived);
-        assert_eq!(src_name, "10a");
-
-        // Schüler wurden als NEUE Datensätze kopiert: neue IDs (nicht 1/2), gleiche Namen,
-        // class_id = neue Klasse.
-        let mut stmt = conn
-            .prepare("SELECT id, class_id, first_name, last_name FROM students WHERE class_id = ?1 ORDER BY last_name")
-            .unwrap();
-        let new_students: Vec<(i64, i64, String, String)> = stmt
-            .query_map([new.id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        drop(stmt);
-        assert_eq!(new_students.len(), 2);
-        assert_eq!(new_students[0].2, "Ada");
-        assert_eq!(new_students[1].2, "Alan");
         assert!(
-            new_students
-                .iter()
-                .all(|(id, cid, ..)| *cid == new.id && *id > 2)
+            duplicate_class_impl(&mut conn, 99, "11a", false, false, false)
+                .unwrap_err()
+                .contains("Keine Klasse mit der ID 99")
         );
-        // Alte Schüler-Datensätze bleiben an der Archiv-Klasse (keine ID-Wiederverwendung).
+        assert!(duplicate_class_impl(&mut conn, 1, "   ", false, false, false).is_err());
+        assert!(duplicate_class_impl(
+            &mut conn,
+            1,
+            &"x".repeat(MAX_CLASS_NAME_LEN + 1),
+            false,
+            false,
+            false
+        )
+        .is_err());
+
+        set_class_archived_impl(&mut conn, 1, true).unwrap();
+        assert!(
+            duplicate_class_impl(&mut conn, 1, "11a", false, false, false)
+                .unwrap_err()
+                .contains("bereits archiviert")
+        );
+        set_class_archived_impl(&mut conn, 1, false).unwrap();
+
+        // Der Fehler tritt erst nach Anlage von Klasse, Schülern, Leistungen, Aufgaben
+        // und Punkten auf. Die Transaktion muss auch die Archivierung rückgängig machen.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_duplicate_grade BEFORE INSERT ON grades
+             WHEN NEW.class_id != 1
+             BEGIN SELECT RAISE(ABORT, 'forced duplicate failure'); END;",
+        )
+        .unwrap();
+        assert!(
+            duplicate_class_impl(&mut conn, 1, "11a", true, true, true).is_err()
+        );
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM classes"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM students"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM task_points"), 1);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades"), 2);
         assert_eq!(
-            scalar_i64(&conn, "SELECT COUNT(*) FROM students WHERE class_id = 1"),
+            scalar_i64(&conn, "SELECT COUNT(*) FROM classes WHERE name = '11a'"),
+            0
+        );
+        assert!(!load_class(&conn, 1).unwrap().archived);
+    }
+
+    #[test]
+    fn duplicate_class_copies_complete_assessment_graph_without_source_references() {
+        let mut conn = seeded_archive_conn();
+        conn.execute_batch(
+            "UPDATE exams SET title = 'Klausur', weighting = 2.5, max_points = 40.0,
+                              input_mode = 'points', grade1_from = NULL, grade6_upto = NULL
+             WHERE id = 1;
+             UPDATE grades SET note = 'KA-Notiz', weighting = 1.5, grade_type = 'sonstige'
+             WHERE id = 1;
+             INSERT INTO exam_tasks (id, exam_id, nr, title, max_points)
+             VALUES (2, 1, 2, 'B', 10.0);
+             INSERT INTO task_points (task_id, student_id, points) VALUES
+                 (1, 2, 20.0), (2, 1, 8.0), (2, 2, 5.0);
+             INSERT INTO exams (id, class_id, date, kind, title, weighting, max_points,
+                                input_mode, grade1_from, grade6_upto)
+             VALUES (2, 1, '2024-01-11', 'Test', 'Direkt', 1.5, NULL,
+                     'direct', 80.0, 20.0);
+             INSERT INTO grades (id, class_id, student_id, exam_id, value, date, note,
+                                 weighting, grade_type)
+             VALUES (3, 1, 1, 2, 1.5, '2024-01-11', 'Direktnotiz', 1.25, 'heft'),
+                    (4, 1, 1, NULL, 4.5, '2024-02-02', 'Einzelnotiz', 2.0, 'sonstige');
+             INSERT INTO time_entries (date, duration_minutes, category_id, class_id, exam_id, note)
+             VALUES ('2024-01-10', 30, 1, 1, 1, 'Nur Quelle');
+             INSERT INTO exam_row_locks (exam_id, student_id) VALUES (1, 1);",
+        )
+        .unwrap();
+
+        // Kommentarübernahme ist aus; Noten-Notizen müssen trotz dessen mitkopiert werden.
+        let new = duplicate_class_impl(&mut conn, 1, "10a Kopie", true, false, false).unwrap();
+        assert!(!new.archived);
+        assert!(!load_class(&conn, 1).unwrap().archived);
+
+        let copied_exam: DuplicateExamRow = conn
+            .query_row(
+                "SELECT id, date, kind, title, weighting, max_points, input_mode,
+                        grade1_from, grade6_upto
+                 FROM exams WHERE class_id = ?1 AND title = 'Klausur'",
+                [new.id],
+                |row| {
+                    Ok((
+                        row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?,
+                        row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_ne!(copied_exam.0, 1);
+        assert_eq!(copied_exam.1, "2024-01-10");
+        assert_eq!(copied_exam.2, "Klausur");
+        assert_eq!(copied_exam.3.as_deref(), Some("Klausur"));
+        assert_eq!(copied_exam.4, 2.5);
+        assert_eq!(copied_exam.5, Some(40.0));
+        assert_eq!(copied_exam.6, "points");
+        assert_eq!(copied_exam.7, None);
+        assert_eq!(copied_exam.8, None);
+        let copied_exam_id = copied_exam.0;
+
+        // Zwei Aufgaben und vier Punkte mit komplett neuen IDs und Zuordnungen.
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                &format!("SELECT COUNT(*) FROM exam_tasks WHERE exam_id = {copied_exam_id}")
+            ),
             2
         );
-
-        // Neue Klasse startet OHNE Bewertungen: keine Leistungen, Noten, Aufgaben, Punkte.
-        assert_eq!(
-            scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 999"),
-            0
-        ); // sanity
-        let new_id = new.id;
         assert_eq!(
             scalar_i64(
                 &conn,
-                &format!("SELECT COUNT(*) FROM exams WHERE class_id = {new_id}")
-            ),
-            0
-        );
-        assert_eq!(
-            scalar_i64(
-                &conn,
-                &format!("SELECT COUNT(*) FROM grades WHERE class_id = {new_id}")
+                &format!(
+                    "SELECT COUNT(*) FROM exam_tasks
+                     WHERE exam_id = {copied_exam_id} AND id IN (1, 2)"
+                )
             ),
             0
         );
@@ -10717,218 +11180,158 @@ mod tests {
                 &format!(
                     "SELECT COUNT(*) FROM task_points p
                      JOIN exam_tasks t ON t.id = p.task_id
-                     JOIN exams e ON e.id = t.exam_id
-                     WHERE e.class_id = {new_id}"
+                     WHERE t.exam_id = {copied_exam_id}"
+                )
+            ),
+            4
+        );
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                &format!(
+                    "SELECT COUNT(*) FROM task_points p
+                     JOIN exam_tasks t ON t.id = p.task_id
+                     WHERE t.exam_id = {copied_exam_id}
+                       AND (p.student_id IN (SELECT id FROM students WHERE class_id = 1)
+                            OR t.id IN (1, 2))"
                 )
             ),
             0
         );
 
-        // Archiv-Klasse behält ALLE Daten: 1 Leistung, 1 Aufgabe, 1 Punktwert, 2 Noten.
+        // Punktbasierte Noten werden neu berechnet; Notizen bleiben erhalten.
+        let scheme = class_scheme(&conn, new.id).unwrap();
+        let thresholds = exam_effective_thresholds(&scheme, InputMode::Points, None, None);
+        let expected_ada =
+            scheme_value_for_sum_thresholds(&scheme, &thresholds, 38.0, 50.0).unwrap();
+        let expected_alan =
+            scheme_value_for_sum_thresholds(&scheme, &thresholds, 25.0, 50.0).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.first_name, g.value, g.note FROM grades g
+                 JOIN students s ON s.id = g.student_id
+                 JOIN exams e ON e.id = g.exam_id
+                 WHERE e.class_id = ?1 AND e.title = 'Klausur'",
+            )
+            .unwrap();
+        let point_grades: Vec<(String, f64, Option<String>)> = stmt
+            .query_map([new.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(stmt);
+        assert_eq!(point_grades.len(), 2);
+        let ada = point_grades.iter().find(|g| g.0 == "Ada").unwrap();
+        let alan = point_grades.iter().find(|g| g.0 == "Alan").unwrap();
+        assert!((ada.1 - expected_ada).abs() < 1e-9);
+        assert!((alan.1 - expected_alan).abs() < 1e-9);
+        assert_eq!(ada.2.as_deref(), Some("KA-Notiz"));
+
+        // Direkte Noten und Einzelnoten werden nicht neu berechnet oder verändert.
+        let direct: (f64, String, Option<String>, f64, String) = conn
+            .query_row(
+                "SELECT g.value, g.date, g.note, g.weighting, g.grade_type
+                 FROM grades g JOIN exams e ON e.id = g.exam_id
+                 WHERE e.class_id = ?1 AND e.title = 'Direkt'",
+                [new.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(direct.0, 1.5);
+        assert_eq!(direct.1, "2024-01-11");
+        assert_eq!(direct.2.as_deref(), Some("Direktnotiz"));
+        assert_eq!(direct.3, 1.25);
+        assert_eq!(direct.4, "heft");
         assert_eq!(
-            scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 1"),
-            1
-        );
-        assert_eq!(
-            scalar_i64(&conn, "SELECT COUNT(*) FROM exam_tasks WHERE exam_id = 1"),
-            1
-        );
-        assert_eq!(
-            scalar_i64(&conn, "SELECT COUNT(*) FROM task_points WHERE task_id = 1"),
-            1
-        );
-        assert_eq!(
-            scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE class_id = 1"),
+            scalar_i64(
+                &conn,
+                &format!(
+                    "SELECT COUNT(*) FROM grades
+                     WHERE class_id = {} AND exam_id IS NULL",
+                    new.id
+                )
+            ),
             2
         );
-
-        // Klassen-Übersicht der neuen Klasse: alle Schüler, keine Spalten, keine Schnitte.
-        let new_overview = class_overview_impl_excluded(&conn, new_id, None).unwrap();
-        assert_eq!(new_overview.rows.len(), 2);
-        assert!(new_overview.columns.is_empty());
-        assert!(new_overview.class_average.is_none());
-        assert!(
-            new_overview.rows.iter().all(|r| r.average.is_none()
-                && r.values.is_empty()
-                && r.individual_grades.is_empty())
-        );
-        // Archiv-Klasse weiterhin voll einsehbar (Raster mit Leistung und Noten).
-        let old_overview = class_overview_impl_excluded(&conn, 1, None).unwrap();
-        assert_eq!(old_overview.columns.len(), 1);
-        assert_eq!(old_overview.rows.len(), 2);
-        assert!(old_overview.class_average.is_some());
-
-        // list_classes: Default nur aktive, include_archived liefert beide mit Flag.
-        let active = list_classes_impl(&conn, false).unwrap();
-        let mut active_names: Vec<&str> = active.iter().map(|c| c.name.as_str()).collect();
-        active_names.sort_unstable();
-        assert_eq!(active_names, vec!["11a", "9b"]);
-        assert!(active.iter().all(|c| !c.archived));
-        let all = list_classes_impl(&conn, true).unwrap();
-        assert_eq!(all.len(), 3);
-        assert!(all.iter().find(|c| c.id == 1).unwrap().archived);
-
-        // list_exams: Default ohne archivierte Klassen, mit include_archived alle.
-        assert!(
-            list_exams_impl(&conn, None, None, false)
-                .unwrap()
-                .is_empty()
-        );
-        let all_exams = list_exams_impl(&conn, None, None, true).unwrap();
-        assert_eq!(all_exams.len(), 1);
-        assert_eq!(all_exams[0].class_id, 1);
-    }
-
-    #[test]
-    fn promote_class_copies_student_comments_to_new_student_rows() {
-        let mut conn = seeded_archive_conn();
-        // In der Quellklasse: Ada mit Kommentar, Alan ohne (NULL).
-        conn.execute(
-            "UPDATE students SET comment = 'Sehr engagiert, mehr Selbstständigkeit üben.' WHERE id = 1",
-            [],
-        )
-        .unwrap();
-
-        let new = promote_class_impl(&mut conn, 1, "11a").unwrap();
-
-        // Quellklasse archiviert, neue Klasse aktiv.
-        let (src_archived, new_archived): (bool, bool) = conn
+        let individual_note: Option<String> = conn
             .query_row(
-                "SELECT (SELECT archived FROM classes WHERE id = 1),
-                        (SELECT archived FROM classes WHERE id = ?1)",
+                "SELECT g.note FROM grades g JOIN students s ON s.id = g.student_id
+                 WHERE g.class_id = ?1 AND g.exam_id IS NULL AND s.first_name = 'Ada'",
                 [new.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| row.get(0),
             )
             .unwrap();
-        assert!(src_archived);
-        assert!(!new_archived);
+        assert_eq!(individual_note.as_deref(), Some("Einzelnotiz"));
 
-        // Neue Schüler: Kommentar identisch übernommen bzw. NULL bleibt NULL.
-        let mut stmt = conn
-            .prepare("SELECT id, first_name, comment FROM students WHERE class_id = ?1 ORDER BY last_name")
-            .unwrap();
-        let new_students: Vec<(i64, String, Option<String>)> = stmt
-            .query_map([new.id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        drop(stmt);
-        assert_eq!(new_students.len(), 2);
-        assert_eq!(new_students[0].1, "Ada");
+        // Keine kopierte Zeile verweist noch auf eine Quell-ID.
         assert_eq!(
-            new_students[0].2.as_deref(),
-            Some("Sehr engagiert, mehr Selbstständigkeit üben.")
-        );
-        assert_eq!(new_students[1].1, "Alan");
-        assert_eq!(new_students[1].2, None);
-
-        // Neue Datensätze: IDs der neuen Klasse weichen von den alten (1/2) ab (kein Reuse).
-        let mut stmt = conn
-            .prepare("SELECT id FROM students WHERE class_id = 1")
-            .unwrap();
-        let old_ids: Vec<i64> = stmt
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        drop(stmt);
-        assert_eq!(old_ids, vec![1, 2]);
-        assert!(
-            new_students
-                .iter()
-                .all(|(id, ..)| !old_ids.contains(id))
+            scalar_i64(
+                &conn,
+                &format!(
+                    "SELECT COUNT(*) FROM grades g
+                     WHERE g.class_id = {0}
+                       AND (g.student_id IN (SELECT id FROM students WHERE class_id = 1)
+                            OR (g.exam_id IS NOT NULL AND
+                                g.exam_id IN (SELECT id FROM exams WHERE class_id = 1)))",
+                    new.id
+                )
+            ),
+            0
         );
 
-        // Archiv-Quellklasse behält ihren Kommentar unverändert.
-        let src_comment: Option<String> = conn
-            .query_row("SELECT comment FROM students WHERE id = 1", [], |r| {
-                r.get(0)
-            })
-            .unwrap();
+        // Zeiterfassung und transiente Zeilen-Sperren werden nicht kopiert.
         assert_eq!(
-            src_comment.as_deref(),
-            Some("Sehr engagiert, mehr Selbstständigkeit üben.")
+            scalar_i64(
+                &conn,
+                &format!("SELECT COUNT(*) FROM time_entries WHERE class_id = {}", new.id)
+            ),
+            0
         );
+        assert_eq!(
+            scalar_i64(
+                &conn,
+                &format!(
+                    "SELECT COUNT(*) FROM exam_row_locks l
+                     JOIN exams e ON e.id = l.exam_id WHERE e.class_id = {}",
+                    new.id
+                )
+            ),
+            0
+        );
+        assert_eq!(
+            scalar_i64(&conn, "SELECT COUNT(*) FROM time_entries WHERE class_id = 1"),
+            1
+        );
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exam_row_locks"), 1);
+
+        // Die Quelle bleibt inhaltlich unverändert.
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 1"), 2);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE class_id = 1"), 4);
+        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM task_points"), 8);
     }
 
     #[test]
-    fn promote_class_rejects_invalid_input_and_leaves_nothing_behind() {
+    fn duplicate_class_with_active_source_documents_dashboard_aggregation() {
         let mut conn = seeded_archive_conn();
-        // Unbekannte Quellklasse.
-        assert!(
-            promote_class_impl(&mut conn, 99, "11a")
-                .unwrap_err()
-                .contains("Keine Klasse mit der ID 99")
-        );
-        // Leerer Name.
-        assert!(promote_class_impl(&mut conn, 1, "   ").is_err());
-        // Bereits archivierte Quellklasse.
-        set_class_archived_impl(&mut conn, 1, true).unwrap();
-        assert!(
-            promote_class_impl(&mut conn, 1, "11a")
-                .unwrap_err()
-                .contains("bereits archiviert")
-        );
-        // Nach all den Fehlern: keine neue Klasse angelegt, Daten unverändert.
-        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM classes"), 2);
-        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM students"), 2);
-        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades"), 2);
-        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams"), 1);
-    }
+        // Klasse 2 aus dem Weg räumen, damit nur Quelle und Kopie aktiv sind.
+        set_class_archived_impl(&mut conn, 2, true).unwrap();
+        let new = duplicate_class_impl(&mut conn, 1, "10a", true, false, false).unwrap();
 
-    /// Hochstufen mit UNVERÄNDERTEM Namen ist seit Migration 0024 erlaubt (Namen sind
-    /// nicht mehr eindeutig): neue Klasse mit gleichem Namen/Fach/Schema, Schüler werden
-    /// als neue Datensätze kopiert, Quellklasse wird archiviert — Leistungen/Noten
-    /// bleiben an der Quelle. Auch ein bereits vergebener Name ist erlaubt.
-    #[test]
-    fn promote_class_allows_unchanged_and_duplicate_names() {
-        let mut conn = seeded_archive_conn();
-        // Unveränderter Name wie die Quellklasse.
-        let new_class = promote_class_impl(&mut conn, 1, "10a").unwrap();
-        assert_eq!(new_class.name, "10a");
-        assert_eq!(new_class.subject_id, 1);
-        assert!(!new_class.archived);
-        assert_ne!(new_class.id, 1);
-        // Quellklasse ist archiviert.
-        assert!(load_class(&conn, 1).unwrap().archived);
-        // Schüler als NEUE Datensätze kopiert (alte IDs bleiben an der Quelle).
-        let count_for = |class_id: i64| -> i64 {
-            conn.query_row(
-                "SELECT COUNT(*) FROM students WHERE class_id = ?1",
-                params![class_id],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(count_for(1), 2);
-        assert_eq!(count_for(new_class.id), 2);
-        let id_list = |class_id: i64| -> Vec<i64> {
-            let mut stmt = conn
-                .prepare("SELECT id FROM students WHERE class_id = ?1 ORDER BY id")
-                .unwrap();
-            stmt.query_map(params![class_id], |r| r.get(0)).unwrap()
-                .collect::<Result<Vec<_>, _>>().unwrap()
-        };
-        let old_ids = id_list(1);
-        let new_ids = id_list(new_class.id);
-        assert!(!old_ids.iter().any(|id| new_ids.contains(id)));
-        // Leistungen/Noten bleiben an der Quelle, werden nicht kopiert.
-        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM exams WHERE class_id = 1"), 1);
-        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM grades WHERE class_id = 1"), 2);
-        let new_exams: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM exams WHERE class_id = ?1",
-                params![new_class.id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(new_exams, 0);
-        // Bereits vergebener Name (aktive Klasse 9b) ist ebenfalls erlaubt.
-        let other = promote_class_impl(&mut conn, new_class.id, "9b").unwrap();
-        assert_eq!(other.name, "9b");
-        assert_eq!(scalar_i64(&conn, "SELECT COUNT(*) FROM classes WHERE name = '9b'"), 2);
+        let summary = dashboard_summary_impl(&conn, "2024-06-01").unwrap();
+        assert_eq!(summary.classes.len(), 2);
+        assert!(summary.classes.iter().any(|c| c.class_id == 1));
+        assert!(summary.classes.iter().any(|c| c.class_id == new.id));
+        // Dokumentierter Ist-Zustand: Das Dashboard aggregiert je aktiver Klassen-ID.
+        // Die summierte Schülerzahl im Classes-Widget enthält daher beide Bestände;
+        // upcoming/recent/grade_basis enthalten ebenfalls beide Datensätze. Eine
+        // Deduplizierung wäre eine separate fachliche Entscheidung und wird hier nicht
+        // stillschweigend in die Duplizierungs- oder Kennzahlenlogik eingebaut.
+        assert_eq!(
+            summary.classes.iter().map(|c| c.student_count).sum::<i64>(),
+            4
+        );
+        assert_eq!(summary.grade_basis.len(), 2);
+        assert!(summary.grade_basis.iter().all(|b| !b.kinds.is_empty()));
     }
 
     /// Seit Migration 0024 sind Klassennamen nicht mehr eindeutig: Umbenennen auf den

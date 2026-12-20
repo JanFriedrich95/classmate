@@ -3,7 +3,7 @@ import {
   deleteClass,
   errorMessage,
   listGradingSchemes,
-  promoteClass,
+  duplicateClass,
   setClassArchived,
   updateClass,
   updateClassColor,
@@ -24,7 +24,7 @@ export type ClassActionsOptions = {
 };
 
 /**
- * Klassen-Aktionen (Bearbeiten, Löschen, Archivieren, Hochstufen, Wiederherstellen) inkl.
+ * Klassen-Aktionen (Bearbeiten, Löschen, Archivieren, Duplizieren, Wiederherstellen) inkl.
  * Dialog-Zustand als Runes-Composable. Wird von der Klassenübersicht (/classes) und der
  * Archiv-Seite (/classes/archive) je einmal instanziiert; die Dialoge rendert die Komponente
  * `class-action-dialogs.svelte`. Nach jeder Mutation wird der gemeinsame Klassenbestand
@@ -48,11 +48,15 @@ export function createClassActions(options: ClassActionsOptions = {}) {
     // Bestätigung zum Archivieren.
     archiveTarget: null as Class | null,
     archiveError: null as string | null,
-    // Hochstufen-Dialog (neuer Name vorbelegt, z. B. 10a -> 11a).
-    promoteTarget: null as Class | null,
-    promoteName: "",
-    promoteError: null as string | null,
-    promoteSaving: false,
+    // Duplizierungs-Dialog: Defaults werden bei jedem Öffnen zurückgesetzt.
+    duplicateTarget: null as Class | null,
+    duplicateName: "",
+    duplicateCopyGrades: false,
+    duplicateCopyComments: false,
+    duplicateArchiveSource: false,
+    duplicateError: null as string | null,
+    duplicateSaving: false,
+    duplicateConfirmOpen: false,
     // Bestätigung zum Wiederherstellen einer archivierten Klasse.
     restoreTarget: null as Class | null,
     restoreError: null as string | null,
@@ -74,13 +78,6 @@ export function createClassActions(options: ClassActionsOptions = {}) {
 
   function valueToId(value: string): number | null {
     return value === "" ? null : Number(value);
-  }
-
-  /** Schlägt den Namen für das Hochstufen vor: führende Zahl wird erhöht („10a“ -> „11a“). */
-  function suggestNextClassName(name: string): string {
-    const match = name.match(/^(.*?)(\d+)(.*)$/s);
-    if (match) return `${match[1]}${Number(match[2]) + 1}${match[3]}`;
-    return `${name} (neu)`;
   }
 
   /** Effektive Farbe der aktuell bearbeiteten Klasse im Dialog (Override ?? Fachfarbe). */
@@ -178,12 +175,16 @@ export function createClassActions(options: ClassActionsOptions = {}) {
     state.archiveError = null;
   }
 
-  /** Öffnet den Hochstufen-Dialog; der neue Name ist vorbelegt (editierbar), z. B. 10a -> 11a. */
-  function openPromote(cls: Class) {
-    state.promoteTarget = cls;
-    state.promoteName = suggestNextClassName(cls.name);
-    state.promoteError = null;
-    state.promoteSaving = false;
+  /** Öffnet den Duplizierungs-Dialog mit allen Defaults der Quellklasse. */
+  function openDuplicate(cls: Class) {
+    state.duplicateTarget = cls;
+    state.duplicateName = cls.name;
+    state.duplicateCopyGrades = false;
+    state.duplicateCopyComments = false;
+    state.duplicateArchiveSource = false;
+    state.duplicateError = null;
+    state.duplicateSaving = false;
+    state.duplicateConfirmOpen = false;
   }
 
   /** Öffnet die Bestätigung zum Wiederherstellen einer archivierten Klasse. */
@@ -207,34 +208,65 @@ export function createClassActions(options: ClassActionsOptions = {}) {
     }
   }
 
-  /**
-   * Hochstufen: legt die neue Klasse transaktional im Backend an (Schüler werden als neue
-   * Datensätze übernommen, Noten/Leistungen bleiben an der archivierten Klasse) und
-   * navigiert anschließend zur neuen Klasse.
-   */
-  async function handlePromote(event: SubmitEvent) {
-    event.preventDefault();
-    const cls = state.promoteTarget;
-    if (!cls) return;
-    const newName = state.promoteName.trim();
-    if (!newName) {
-      state.promoteError = "Bitte einen Namen für die neue Klasse eingeben.";
-      return;
-    }
-    // Kein Namens-Vergleich mit der Quellklasse und keine Dublettenprüfung:
-    // Klassennamen sind seit Migration 0024 nicht mehr eindeutig.
-    state.promoteSaving = true;
-    state.promoteError = null;
+  /** Validiert nur die Pflichtangabe; Namensgleichheit ist ausdrücklich zulässig. */
+  function validDuplicateName(): boolean {
+    if (state.duplicateName.trim()) return true;
+    state.duplicateError = "Bitte einen Klassennamen eingeben.";
+    return false;
+  }
+
+  /** Führt den Backend-Aufruf aus; nur diese Funktion verändert den Klassenbestand. */
+  async function persistDuplicate() {
+    const cls = state.duplicateTarget;
+    if (!cls || !validDuplicateName()) return;
+    state.duplicateSaving = true;
+    state.duplicateError = null;
     try {
-      const created = await promoteClass(cls.id, newName);
-      state.promoteTarget = null;
+      const created = await duplicateClass(
+        cls.id,
+        state.duplicateName.trim(),
+        state.duplicateCopyGrades,
+        state.duplicateCopyComments,
+        state.duplicateArchiveSource,
+      );
+      // Erst nach erfolgreicher Backend-Anlage schließen. Ein Fehler beim Nachladen
+      // oder Navigieren darf nicht zu einem erneuten Duplizieren führen.
+      state.duplicateTarget = null;
+      state.duplicateConfirmOpen = false;
       await afterMutation();
       await options.onNavigate?.(created.id);
     } catch (e) {
-      state.promoteError = errorMessage(e);
+      // Bei einem Backend-Fehler bleiben Ziel, Eingaben und Bestätigungszustand
+      // erhalten, damit der Fehler angezeigt und die Eingabe korrigiert werden kann.
+      state.duplicateError = errorMessage(e);
     } finally {
-      state.promoteSaving = false;
+      state.duplicateSaving = false;
     }
+  }
+
+  /**
+   * Absenden des Hauptdialogs: ohne Originalarchivierung sofort duplizieren. Mit
+   * Originalarchivierung öffnet nur die zweite Bestätigung; hier erfolgt kein Backend-Aufruf.
+   */
+  async function handleDuplicate(event: SubmitEvent) {
+    event.preventDefault();
+    if (!state.duplicateTarget || !validDuplicateName()) return;
+    if (state.duplicateArchiveSource) {
+      state.duplicateError = null;
+      state.duplicateConfirmOpen = true;
+      return;
+    }
+    await persistDuplicate();
+  }
+
+  /** Explizite Bestätigung der Originalarchivierung und damit Auslöser des Backend-Aufrufs. */
+  async function confirmDuplicateArchive() {
+    await persistDuplicate();
+  }
+
+  /** Schließt nur die Bestätigung; sämtliche Hauptdialog-Eingaben bleiben erhalten. */
+  function cancelDuplicateArchive() {
+    state.duplicateConfirmOpen = false;
   }
 
   /**
@@ -271,8 +303,10 @@ export function createClassActions(options: ClassActionsOptions = {}) {
     handleDeleteClass,
     openArchiveConfirm,
     handleArchive,
-    openPromote,
-    handlePromote,
+    openDuplicate,
+    handleDuplicate,
+    confirmDuplicateArchive,
+    cancelDuplicateArchive,
     openRestore,
     handleRestore,
   };
