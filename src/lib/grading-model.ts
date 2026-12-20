@@ -1,6 +1,6 @@
 // TS-Spiegel der Rust-Logik in src-tauri/src/grading.rs (Soll-Modell für Notenschemata).
-// Gleiche Semantik: 'points' inklusive Schwelle (p >= min_percent), 'grade' exklusive
-// Schwelle (p > min_percent) — mit Epsilon gegen Fließkomma-Rauschen an Grenzen.
+// Gleiche Semantik für beide Richtungen: inklusives Schwellen („ab Punktzahl“,
+// p >= min_percent) — mit Epsilon gegen Fließkomma-Rauschen an Grenzen.
 
 import type { GradingScheme, RoundingMode, SchemeKind } from "$lib/ipc";
 
@@ -37,8 +37,12 @@ export function isValidSchemeValue(min: number, max: number, step: number, value
 
 /**
  * Wandelt einen Prozentwert über die Schwellentabelle in einen Schema-Wert um.
- * `thresholds` sind { value, min_percent }-Paare. Gewählt wird der BESTE erreichte Wert
- * (grade: kleinster, points: größter); keiner erreicht -> schlechtester Wert der Skala.
+ * `thresholds` sind { value, min_percent }-Paare. Eine Zeile ist erreicht, wenn der
+ * Prozentwert die Schwelle mindestens erreicht — für BEIDE Richtungen INKLUSIV
+ * (p >= min_percent), konsistent zur Anzeige „ab Punktzahl“/„ab Prozent“ der
+ * Notenschlüssel-Tabelle: Wer exakt die Schwelle erreicht, bekommt den Wert dieser Zeile.
+ * Gewählt wird der BESTE erreichte Wert (grade: kleinster, points: größter); keiner erreicht
+ * -> schlechtester Wert der Skala.
  * Prozentwerte über 100 % (Bonuspunkte) werden nicht gekappt: Sie erreichen jede
  * Schwelle <= 100 % und liefern die Bestnote der Skala — gespiegelt zu
  * `value_from_percent` in grading.rs.
@@ -53,8 +57,7 @@ export function valueFromPercent(
 ): number | null {
   if (!Number.isFinite(percent)) return null;
   const p = roundPercent(roundingMode, percent);
-  const reached = (minPercent: number) =>
-    kind === "points" ? p >= minPercent - PERCENT_EPS : p > minPercent + PERCENT_EPS;
+  const reached = (minPercent: number) => p >= minPercent - PERCENT_EPS;
   let best: number | null = null;
   for (const t of thresholds) {
     if (!Number.isFinite(t.value) || !Number.isFinite(t.min_percent) || !reached(t.min_percent)) continue;

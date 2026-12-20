@@ -1016,8 +1016,8 @@ mod tests {
         assert!(src.contains("#let exportiert_am = \"29.11.2026, 10:15 Uhr\""));
         assert!(src.contains("Exportiert am #exportiert_am"));
         assert!(!src.contains("Lehrkraft") && !src.contains("Kommentare"));
-        // KPIs: Ø (1,0 + 4,25)/2 = 2,63; ohne Bestehensgrenze im Schema -> „–“; mit 2 / 4.
-        assert!(src.contains("#let kpi_avg = \"2,63\""), "Ø-KPI fehlt: {src}");
+        // KPIs: Ø (1,0 + 4,0)/2 = 2,50; ohne Bestehensgrenze im Schema -> „–“; mit 2 / 4.
+        assert!(src.contains("#let kpi_avg = \"2,50\""), "Ø-KPI fehlt: {src}");
         assert!(src.contains("#let kpi_pass = \"–\""), "Bestehensquote ohne Grenze muss „–“ sein");
         assert!(src.contains("#let kpi_mit = \"2 / 4\""), "Mitgeschrieben fehlt");
         // Punkte-Raster mit wiederholtem Header (Seitenumbruch) und Ø-Zeile.

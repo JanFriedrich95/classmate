@@ -73,6 +73,11 @@ eqNum("points 95 % -> 15 (Grenze inklusiv)", valueFromPercent("points", "none", 
 eqNum("points 94,9 % -> 14", valueFromPercent("points", "none", 0, 15, KMK, 94.9), 14);
 eqNum("grade 108 % -> 1 (Bestnote)", valueFromPercent("grade", "none", 1, 6, NOTEN, 108), 1);
 eqNum("grade 100 % -> 1", valueFromPercent("grade", "none", 1, 6, NOTEN, 100), 1);
+// grade-Schwellen INKLUSIV („ab Punktzahl“): exakt an der Schwelle gilt der Wert dieser Zeile.
+eqNum("grade 97,5 % -> 1 (Grenze inklusiv)", valueFromPercent("grade", "none", 1, 6, NOTEN, 97.5), 1);
+eqNum("grade 92,5 % -> 1,25 (Grenze inklusiv)", valueFromPercent("grade", "none", 1, 6, NOTEN, 92.5), 1.25);
+eqNum("grade 87,5 % -> 1,5 (Grenze inklusiv)", valueFromPercent("grade", "none", 1, 6, NOTEN, 87.5), 1.5);
+eqNum("grade 87,49 % -> 1,75 (knapp darunter)", valueFromPercent("grade", "none", 1, 6, NOTEN, 87.49), 1.75);
 // Negative Prozentwerte erreichen keine Schwelle -> schlechtester Wert (kein negativer Wert).
 eqNum("points -5 % -> 0 (schlechtester)", valueFromPercent("points", "none", 0, 15, KMK, -5), 0);
 eqNum("grade -5 % -> 6 (schlechtester)", valueFromPercent("grade", "none", 1, 6, NOTEN, -5), 6);
@@ -104,11 +109,12 @@ eqNum(
   schemeValueForSumThresholds(gradeScheme, NOTEN, 42, 40),
   1,
 );
-// Normale Summe unverändert: 15/40 -> 37,5 % -> Note 4,25 (grade) bzw. 0 Punkte bei KMK < 45 %.
+// Normale Summe unverändert: 15/40 -> 37,5 % -> Note 4,0 bei grade (37,5 % liegt exakt auf
+// der 4,0-Schwelle, Grenze inklusiv) bzw. 0 Punkte bei KMK < 45 %.
 eqNum(
-  "Summe 15 bei Aufgaben-Summe 40 (grade-Schema) -> 4,25",
+  "Summe 15 bei Aufgaben-Summe 40 (grade-Schema) -> 4,0",
   schemeValueForSumThresholds(gradeScheme, NOTEN, 15, 40),
-  4.25,
+  4,
 );
 eqNum(
   "Summe 15 bei Aufgaben-Summe 40 (points-Schema) -> 0",

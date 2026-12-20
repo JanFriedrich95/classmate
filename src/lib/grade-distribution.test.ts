@@ -181,7 +181,7 @@ function eqStr(name: string, actual: unknown, expected: unknown): void {
     5,
   );
 
-  // Fallback-Parameter wirkt auf dem 1-6-Gradeschma (grade: Schwelle strikt p > min_percent):
+  // Fallback-Parameter wirkt auf dem 1-6-Gradeschma (grade: Schwelle inklusiv p >= min_percent):
   // 40 % -> 4,0, 50 % -> 3,5, 30 % -> 4,5 (Seed-Tabelle).
   eqNum("1-6: passMark via Fallback 40 % = 4,0", schemePassMark(noten16, noten16Thresholds, 40), 4);
   eqNum("1-6: passMark via Fallback 50 % = 3,5", schemePassMark(noten16, noten16Thresholds, 50), 3.5);

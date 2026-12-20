@@ -7755,7 +7755,8 @@ mod tests {
     #[test]
     fn scheme_value_for_sum_uses_percent_table_grade_kind() {
         let s = noten_scheme();
-        // 40-Punkte-Arbeit (Aufgaben-Summe 40 = effektiver Nenner): Prozent -> Note wie bisher linear/0,25.
+        // 40-Punkte-Arbeit (Aufgaben-Summe 40 = effektiver Nenner): Prozent -> Note über die
+        // Schema-Schwelltabelle, Grenzen inklusiv („ab Punktzahl“).
         assert_eq!(
             scheme_value_for_sum_thresholds(&s, &s.thresholds, 40.0, 40.0),
             Some(1.0)
@@ -7774,16 +7775,16 @@ mod tests {
         );
         assert_eq!(
             scheme_value_for_sum_thresholds(&s, &s.thresholds, 39.0, 40.0),
-            Some(1.25)
-        );
+            Some(1.0)
+        ); // 97,5 % -> Grenze inklusiv -> 1,0
         assert_eq!(
             scheme_value_for_sum_thresholds(&s, &s.thresholds, 30.0, 40.0),
             Some(2.25)
         );
         assert_eq!(
             scheme_value_for_sum_thresholds(&s, &s.thresholds, 15.0, 40.0),
-            Some(4.25)
-        );
+            Some(4.0)
+        ); // 37,5 % -> Grenze inklusiv -> 4,0
         // Clamping über 100 % hinaus.
         assert_eq!(
             scheme_value_for_sum_thresholds(&s, &s.thresholds, 50.0, 40.0),
@@ -8121,7 +8122,7 @@ mod tests {
             [],
         )
         .unwrap();
-        // Ada: vollständig, Summe 40 -> Note 1,0. Alan: vollständig, Summe 15 -> Note 4,25.
+        // Ada: vollständig, Summe 40 -> Note 1,0. Alan: vollständig, Summe 15 -> Note 4,0.
         // Grace: unvollständig (nur Aufgabe 1) -> keine Note.
         conn.execute(
             "INSERT INTO task_points (task_id, student_id, points)
@@ -8175,7 +8176,7 @@ mod tests {
         recompute_all_exam_grades(&conn, 1).unwrap();
 
         assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
-        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.0));
         // Fehlende Punkte ergeben keine Note (NULL).
         assert_eq!(grade_value(&conn, 1, 3), None);
 
@@ -8194,7 +8195,7 @@ mod tests {
         let alan = averages.iter().find(|a| a.student_id == 2).unwrap();
         let grace = averages.iter().find(|a| a.student_id == 3).unwrap();
         assert_eq!(ada.average, Some(1.0));
-        assert_eq!(alan.average, Some(4.25));
+        assert_eq!(alan.average, Some(4.0));
         assert_eq!(grace.average, None);
 
         // Punkt entfernen -> Note wird NULL, grades-Eintrag wird entfernt.
@@ -8331,7 +8332,7 @@ mod tests {
             err,
             "Direkte Noteneingabe ist nur bei Erfassungsmodus „Note direkt“ möglich. Für diese Leistung wird die Note anders bestimmt (aus Punkten berechnet bzw. Durchschnitt mündlicher Einzelnoten)."
         );
-        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.0));
 
         // Punkte-Leistung OHNE Aufgaben (exam 2, Default input_mode 'points'):
         // Die Ablehnung gilt für den Modus, nicht für den Aufgabenstand.
@@ -8382,7 +8383,7 @@ mod tests {
         )
         .unwrap();
         recompute_exam_grade(&conn, 1, 1).unwrap();
-        assert_eq!(grade_value(&conn, 1, 1), Some(1.75)); // 35/40 = 87,5 % -> 1,75
+        assert_eq!(grade_value(&conn, 1, 1), Some(1.5)); // 35/40 = 87,5 % -> 1,5 (Grenze inklusiv)
         assert_eq!(grade_note(&conn, 1, 1).as_deref(), Some("Kommentar"));
 
         // Fehlende Punkte -> grades-Zeile wird entfernt (Kommentar geht mit der Note verloren).
@@ -8538,11 +8539,11 @@ mod tests {
             }
         }
 
-        // Konkrete Werte: Ada 1,0 (40/40, Gewicht 1); Alan (4,25 + Einzelnote 3,0)/2 = 3,625.
+        // Konkrete Werte: Ada 1,0 (40/40, Gewicht 1); Alan (4,0 + Einzelnote 3,0)/2 = 3,5.
         let ada = score.students.iter().find(|s| s.student_id == 1).unwrap();
         assert!((ada.overall_average.unwrap() - 1.0).abs() < 1e-12);
         let alan = score.students.iter().find(|s| s.student_id == 2).unwrap();
-        assert!((alan.overall_average.unwrap() - 3.625).abs() < 1e-12);
+        assert!((alan.overall_average.unwrap() - 3.5).abs() < 1e-12);
         let grace = score.students.iter().find(|s| s.student_id == 3).unwrap();
         assert_eq!(grace.overall_average, None);
 
@@ -8569,7 +8570,7 @@ mod tests {
             .position(|s| s.student_id == 2)
             .unwrap()];
         let alan_cell = alan_row[0].as_ref().unwrap();
-        assert_eq!(alan_cell.value, Some(4.25));
+        assert_eq!(alan_cell.value, Some(4.0));
         assert_eq!(alan_cell.sum_points, Some(15.0));
         assert!((alan_cell.percent.unwrap() - 37.5).abs() < 1e-12);
         let grace_row = &score.matrix[score
@@ -9131,7 +9132,7 @@ mod tests {
 
         // Noten sind reihenfolgeunabhängig -> unverändert (Recompute lief mit, Ergebnis identisch).
         assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
-        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.0));
         assert_eq!(grade_value(&conn, 1, 3), None);
 
         // Nochmal zurücktauschen -> wieder 1..n in Originalreihenfolge.
@@ -11691,9 +11692,9 @@ mod tests {
     #[test]
     fn recompute_uses_exam_threshold_overrides_for_points_grade_exams() {
         let conn = seeded_points_conn();
-        // Alan: 15/40 = 37,5 % -> Default-Note 4,25.
+        // Alan: 15/40 = 37,5 % -> Default-Note 4,0 (Grenze inklusiv).
         recompute_all_exam_grades(&conn, 1).unwrap();
-        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.0));
         // Override „6 bis 50 %“: 37,5 % liegt unter allen reskalierten Schwellen -> 6,0.
         conn.execute("UPDATE exams SET grade6_upto = 50.0 WHERE id = 1", [])
             .unwrap();
@@ -11705,7 +11706,7 @@ mod tests {
         conn.execute("UPDATE exams SET grade6_upto = NULL WHERE id = 1", [])
             .unwrap();
         recompute_all_exam_grades(&conn, 1).unwrap();
-        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.0));
     }
 
     #[test]
@@ -11751,18 +11752,19 @@ mod tests {
         assert_eq!(o.input_mode, InputMode::Points);
         assert_eq!(o.grade1_from, None);
         assert_eq!(o.grade6_upto, None);
-        // Alan: 15/40 = 37,5 % -> 4,25 ohne Override.
+        // Alan: 15/40 = 37,5 % -> 4,0 ohne Override (Grenze inklusiv).
         let alan = o.rows.iter().find(|r| r.student_id == 2).unwrap();
         assert_eq!(alan.sum, Some(15.0));
-        assert_eq!(alan.grade, Some(4.25));
+        assert_eq!(alan.grade, Some(4.0));
 
-        // Override „1 ab 90 %“: 37,5 % -> reskalierte Tabelle -> schlechter als 4,25.
+        // Override „1 ab 90 %“: 37,5 % -> reskalierte Tabelle -> weiterhin 4,0.
         conn.execute("UPDATE exams SET grade1_from = 90.0 WHERE id = 1", [])
             .unwrap();
         let o = exam_point_overview_impl(&conn, 1).unwrap();
         assert_eq!(o.grade1_from, Some(90.0));
         let alan = o.rows.iter().find(|r| r.student_id == 2).unwrap();
-        // 90 % Skala: p_eff(4,25) = 90 * 37,5/97,5 = 34,6 -> 37,5 % erreicht 4,0 (p_eff = 90*42,5/97,5 = 39,2? nein: 4,0 bei 37,5*90/97,5 = 34,6 < 37,5 -> erreicht; 3,75 bei 90*42,5/97,5 = 39,2 > 37,5 -> nicht erreicht) -> 4,0.
+        // 90-%-Skala: p_eff(4,0) = 90 * 37,5/97,5 = 34,6 < 37,5 -> 4,0 erreicht;
+        // p_eff(3,75) = 90 * 42,5/97,5 = 39,2 > 37,5 -> 3,75 nicht erreicht -> 4,0.
         assert_eq!(alan.grade, Some(4.0));
         // Ada 100 % -> weiter 1,0.
         let ada = o.rows.iter().find(|r| r.student_id == 1).unwrap();
@@ -11903,9 +11905,9 @@ mod tests {
         // Noch keine Noten -> None (Frontend zeigt Platzhalter statt NaN/0).
         assert_eq!(exam_grade_average_impl(&conn, 1).unwrap(), None);
         recompute_all_exam_grades(&conn, 1).unwrap();
-        // Ada 1,0 und Alan 4,25 -> Schnitt 2,625; Grace ohne Note zählt nicht.
+        // Ada 1,0 und Alan 4,0 -> Schnitt 2,5; Grace ohne Note zählt nicht.
         let avg = exam_grade_average_impl(&conn, 1).unwrap();
-        assert!((avg.unwrap() - 2.625).abs() < 1e-9);
+        assert!((avg.unwrap() - 2.5).abs() < 1e-9);
 
         // Unbekannte Leistung -> Fehler.
         assert!(exam_grade_average_impl(&conn, 99).is_err());
@@ -12046,10 +12048,10 @@ mod tests {
     fn update_class_recomputes_grades_when_grading_scheme_changes() {
         let mut conn = seeded_points_conn();
         recompute_all_exam_grades(&conn, 1).unwrap();
-        // Schema 1 (Noten 1-6): Ada 40/40 = 100 % -> 1,0; Alan 15/40 = 37,5 % -> 4,25;
+        // Schema 1 (Noten 1-6): Ada 40/40 = 100 % -> 1,0; Alan 15/40 = 37,5 % -> 4,0;
         // Grace unvollständig -> keine Note.
         assert_eq!(grade_value(&conn, 1, 1), Some(1.0));
-        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.0));
         assert_eq!(grade_value(&conn, 1, 3), None);
 
         // Schema-Wechsel auf Punkte-Schema 2 (KMK 15-0) über update_class.
@@ -12080,7 +12082,7 @@ mod tests {
         assert_eq!(c.grading_scheme_id, 1);
         // Noten unverändert (verzerrte 5,0 bleibt, kein Recompute).
         assert_eq!(grade_value(&conn, 1, 1), Some(5.0));
-        assert_eq!(grade_value(&conn, 1, 2), Some(4.25));
+        assert_eq!(grade_value(&conn, 1, 2), Some(4.0));
         assert_eq!(grade_value(&conn, 1, 3), None);
     }
 

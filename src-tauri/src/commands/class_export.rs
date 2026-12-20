@@ -753,22 +753,22 @@ mod tests {
         assert!(src.contains("(note: \"1,0\", pct: \"100 %\", level: 0)"), "Ada Klausur-Zelle: {src}");
         assert!(src.contains("(note: \"2,0\", pct: none, level: 1)"), "Ada Direkt-Zelle: {src}");
         assert!(src.contains("(note: \"1,5\", pct: none, level: 0)"), "Ada Durchschnitts-Zelle: {src}");
-        // Alan: 4,25 (37,5 %), 5,0, keine Durchschnittsnote -> leere Zelle.
-        assert!(src.contains("(note: \"4,25\", pct: \"37,5 %\", level: 3)"), "Alan Klausur-Zelle: {src}");
+        // Alan: 4,0 (37,5 %, Schwelle inklusiv), 5,0, keine Durchschnittsnote -> leere Zelle.
+        assert!(src.contains("(note: \"4,0\", pct: \"37,5 %\", level: 3)"), "Alan Klausur-Zelle: {src}");
         assert!(src.contains("(note: none, pct: none, level: 0)"), "leere Zelle fehlt: {src}");
-        // Endnoten: Ada (1·1 + 2·2 + 1,5·1)/4 = 1,625 -> „1,63“; Alan (4,25 + 5·2)/3 = 4,75;
+        // Endnoten: Ada (1·1 + 2·2 + 1,5·1)/4 = 1,625 -> „1,63“; Alan (4,0 + 5·2)/3 = 4,6667 -> „4,67“;
         // Grace/Karl ohne Note -> end none, Anzeige „–“ ohne Farbe.
         assert!(src.contains("end: \"1,63\", end_level: 0"), "Ada Endnote: {src}"); // 1,75 -> g0
-        assert!(src.contains("end: \"4,75\", end_level: 4"), "Alan Endnote: {src}"); // 4,75 -> g4
+        assert!(src.contains("end: \"4,67\", end_level: 4"), "Alan Endnote: {src}"); // 4,67 -> gerundet 4,75 -> g4
         assert_eq!(src.matches("end: none, end_level: 0").count(), 2, "zwei Schüler ohne Endnote: {src}");
-        // KPIs: Ø/Median über Endnoten (1,625, 4,75) = 3,1875 -> „3,19“; Bestehensquote
+        // KPIs: Ø/Median über Endnoten (1,625, 4,6667) = 3,1458 -> „3,15“; Bestehensquote
         // (gerundete App-Noten 1,75 bestanden, 4,75 nicht, Grenze 4,0) = 50 %.
-        assert!(src.contains("#let kpi_avg = \"3,19\""), "Ø: {src}");
-        assert!(src.contains("#let kpi_median = \"3,19\""));
+        assert!(src.contains("#let kpi_avg = \"3,15\""), "Ø: {src}");
+        assert!(src.contains("#let kpi_median = \"3,15\""));
         assert!(src.contains("#let kpi_pass = \"50 %\""), "Bestehensquote: {src}");
         // Ø-Zeile: je Leistung Mittel der vorhandenen Noten; Endnoten-Ø = KPI-Ø.
-        assert!(src.contains("#let oe_zellen = (\"2,63\", \"3,50\", \"1,50\",)"), "Ø-Zeile: {src}");
-        assert!(src.contains("#let oe_end = \"3,19\""));
+        assert!(src.contains("#let oe_zellen = (\"2,50\", \"3,50\", \"1,50\",)"), "Ø-Zeile: {src}");
+        assert!(src.contains("#let oe_end = \"3,15\""));
         // Verteilungs-Achse aus dem Schema (1–6 in 0,25-Schritten, 21 Stufen, beste zuerst).
         assert!(src.contains("#let notenwerte = (1, 1.25, 1.5"), "Achse: {src}");
         assert_eq!(data.notenwerte.len(), 21);
@@ -795,7 +795,7 @@ mod tests {
             frame_text(&page.frame, &mut rendered);
         }
         assert!(rendered.contains("1,63"), "Endnote 1,63 fehlt im Render: {rendered}");
-        assert!(rendered.contains("4,75"), "Endnote 4,75 fehlt im Render: {rendered}");
+        assert!(rendered.contains("4,67"), "Endnote 4,67 fehlt im Render: {rendered}");
         assert!(rendered.contains("50 %"), "Bestehensquote fehlt im Render: {rendered}");
         assert!(!rendered.contains("stufenfarben"), "Funktionsaufruf als Klartext im Render: {rendered}");
 
@@ -864,9 +864,9 @@ mod tests {
         let data = class_export_data_impl(&conn, 1, "lastFirst").unwrap();
         let src = build_class_typst(&data, true, "29.11.2026", "29.11.2026, 10:15 Uhr");
         assert!(src.contains("#let kpi_pass = \"–\""), "ohne Grenze muss „–“ sein: {src}");
-        // Aber Ø/Median über die zwei Endnoten (1,0 und 4,25): 2,625 -> „2,63“.
-        assert!(src.contains("#let kpi_avg = \"2,63\""), "Ø: {src}");
-        assert!(src.contains("#let kpi_median = \"2,63\""));
+        // Aber Ø/Median über die zwei Endnoten (1,0 und 4,0): 2,5 -> „2,50“.
+        assert!(src.contains("#let kpi_avg = \"2,50\""), "Ø: {src}");
+        assert!(src.contains("#let kpi_median = \"2,50\""));
         let (_doc, warnings) = compile_doc(&src).unwrap();
         assert!(warnings.is_empty(), "Warnungen: {warnings:?}");
     }

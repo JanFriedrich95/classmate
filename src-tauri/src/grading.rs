@@ -260,12 +260,12 @@ pub fn is_passed(kind: SchemeKind, passing_value: Option<f64>, value: f64) -> Op
 /// `thresholds` sind `(value, min_percent)`-Paare.
 ///
 /// Schwellenregel: Eine Zeile ist erreicht, wenn der (ggf. gerundete) Prozentwert die
-/// Schwelle erreicht — bei 'points' INKLUSIV (p >= min_percent, z. B. 95 % -> 15
-/// Punkte), bei 'grade' EXKLUSIV (p > min_percent), damit die Seed-Tabelle "Noten (1-6)"
-/// die bisherige lineare Notenformel inkl. kaufmännischer 0,25-Rundung exakt reproduziert
-/// (Halbschritt an der Grenze -> schlechtere Note, z. B. 97,5 % -> 1,25). Gewählt wird der
-/// BESTE erreichte Wert (grade: kleinster, points: größter); ist keine Zeile erreicht,
-/// ist der schlechteste Wert der Skala erreicht (grade: max_value, points: min_value).
+/// Schwelle mindestens erreicht — für BEIDE Richtungen INKLUSIV (p >= min_percent,
+/// z. B. 95 % -> 15 Punkte, 97,5 % -> Note 1,0). Das entspricht der Anzeige der
+/// Notenschlüssel-Tabelle („ab Punktzahl“ / „ab Prozent“): Wer exakt die Schwelle
+/// erreicht, bekommt die Note dieser Zeile. Gewählt wird der BESTE erreichte Wert
+/// (grade: kleinster, points: größter); ist keine Zeile erreicht, ist der schlechteste
+/// Wert der Skala erreicht (grade: max_value, points: min_value).
 ///
 /// Prozentwerte über 100 % (Bonuspunkte) werden NICHT gekappt: Sie erreichen jede
 /// Schwelle <= 100 % und liefern damit die Bestnote der Skala (grade: min_value,
@@ -284,10 +284,8 @@ pub fn value_from_percent(
         return None;
     }
     let p = round_percent(rounding_mode, percent);
-    let reached = |min_percent: f64| match kind {
-        SchemeKind::Points => p >= min_percent - PERCENT_EPS,
-        SchemeKind::Grade => p > min_percent + PERCENT_EPS,
-    };
+    // Inklusiv für beide Richtungen (konsistent zur Anzeige „ab Punktzahl“):
+    let reached = |min_percent: f64| p >= min_percent - PERCENT_EPS;
     let mut best: Option<f64> = None;
     for (value, min_percent) in thresholds {
         if !value.is_finite() || !min_percent.is_finite() || !reached(*min_percent) {
@@ -352,11 +350,10 @@ pub fn effective_grade_thresholds(
 /// Position. Ohne Override (effektive Grenzen = Schema-Defaults) ist das Ergebnis exakt
 /// die unveränderte Schema-Tabelle, d. h. der Default-Flow bleibt bit-identisch.
 ///
-/// Semantik der 'grade'-Schwellen bleibt die exklusive Regel aus `value_from_percent`
-/// (p > min_percent): „1 ab X %“ heißt Note 1 für p > X (exakt an der Grenze die
-/// nächstschlechtere Note — wie die bisherige Halbschritt-Regel), und „6 bis Y %“ verankert
-/// die 6 an der Grenze Y (die 6 greift bis zur reskalierten Schwelle der nächstbesseren
-/// Note, analog zum Schema-Default).
+/// Semantik der 'grade'-Schwellen ist die inklusive Regel aus `value_from_percent`
+/// (p >= min_percent): „1 ab X %“ heißt Note 1 für p >= X (exakt an der Grenze),
+/// und „6 bis Y %“ verankert die 6 an der Grenze Y (die 6 greift bis zur reskalierten
+/// Schwelle der nächstbesseren Note, analog zum Schema-Default).
 pub fn effective_thresholds(
     min_value: f64,
     max_value: f64,
@@ -475,14 +472,6 @@ mod tests {
         ]
     }
 
-    /// Bisherige lineare Notenformel (exams: grade1_from = 40, grade6_upto = 0) mit
-    /// kaufmännischer 0,25-Rundung — Referenz für die Schema-Tabelle "Noten (1-6)".
-    fn legacy_grade(sum: f64) -> f64 {
-        let t = ((40.0 - sum) / 40.0).clamp(0.0, 1.0);
-        let g = 1.0 + 5.0 * t;
-        (g * 4.0).round() / 4.0
-    }
-
     #[test]
     fn scheme_value_validation_checks_range_and_step_grid() {
         // Noten-Skala 1..6 in 0,25-Schritten.
@@ -582,30 +571,40 @@ mod tests {
     }
 
     #[test]
-    fn grade_scheme_reproduces_legacy_linear_formula_exactly() {
+    fn grade_scheme_thresholds_are_inclusive() {
         let t = noten_thresholds();
         let f = |p: f64| {
             value_from_percent(SchemeKind::Grade, RoundingMode::None, 1.0, 6.0, &t, p).unwrap()
         };
-        // Spot-Checks gegen die bisherige Formel (40 Punkte = Note 1, 0 Punkte = Note 6).
+        // Spot-Checks: exakt an der Schwelle gilt die Note dieser Zeile („ab Punktzahl“).
         assert_eq!(f(100.0), 1.0);
-        assert_eq!(f(97.5), 1.25); // Halbschritt an der Grenze -> schlechtere Note (wie bisher)
+        assert_eq!(f(97.5), 1.0); // Grenze INKLUSIV (zuvor: 1,25)
         assert_eq!(f(97.6), 1.0);
+        assert_eq!(f(92.5), 1.25);
         assert_eq!(f(90.0), 1.5);
         assert_eq!(f(88.0), 1.5);
-        assert_eq!(f(87.5), 1.75);
+        assert_eq!(f(87.5), 1.5); // 35/40 Punkte -> 1,5 (zuvor: 1,75)
+        assert_eq!(f(87.49), 1.75); // knapp darunter -> nächstschlechtere Note
         assert_eq!(f(75.0), 2.25);
         assert_eq!(f(50.0), 3.5);
-        assert_eq!(f(37.5), 4.25);
+        assert_eq!(f(37.5), 4.0); // Grenze INKLUSIV (zuvor: 4,25)
         assert_eq!(f(25.0), 4.75);
-        assert_eq!(f(0.0), 6.0); // Fallback: schlechtester Wert
-        // Äquivalenz über einen Sweep: p = sum/40*100 für sum in 0..=40 in 0,25-Schritten.
-        let mut sum = 0.0;
-        while sum <= 40.0 + 1e-9 {
-            let p = sum / 40.0 * 100.0;
-            assert_eq!(f(p), legacy_grade(sum), "Abweichung bei sum={sum} (p={p})");
-            sum += 0.25;
+        assert_eq!(f(0.0), 6.0);
+        // Eigenschaft über die gesamte Tabelle: Exakt an der Schwelle p_v wird der
+        // Wert v geliefert; knapp darunter der nächstschlechtere Wert.
+        let mut by_percent = t.clone();
+        by_percent.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        for w in by_percent.windows(2) {
+            let (v_worse, _p_worse) = w[0]; // niedrigere Schwelle = schlechterer Wert
+            let (v_better, p_better) = w[1]; // höhere Schwelle = besserer Wert
+            assert_eq!(f(p_better), v_better, "Schwelle {p_better} -> {v_better}");
+            assert_eq!(
+                f(p_better - 0.001),
+                v_worse,
+                "knapp unter {p_better} -> {v_worse}"
+            );
         }
+        assert_eq!(f(by_percent[0].1), by_percent[0].0); // unterste Schwelle (0 %)
     }
 
     #[test]
@@ -844,18 +843,18 @@ mod tests {
     #[test]
     fn value_from_percent_with_overrides_changes_grade_boundaries() {
         let t = noten_thresholds();
-        // Default: 90 % -> 1,5 (p > 87,5); 97,5 % -> 1,25 (Halbschritt an der Grenze).
+        // Default: 90 % -> 1,5 (p >= 87,5); 97,5 % -> 1,0 (Grenze inklusiv).
         let f_def =
             |p: f64| value_from_percent(SchemeKind::Grade, RoundingMode::None, 1.0, 6.0, &t, p);
         assert_eq!(f_def(90.0), Some(1.5));
-        assert_eq!(f_def(97.5), Some(1.25));
-        // Override "1 ab 90 %": effektive Tabelle -> 90 % reicht für die 1 (p > 90 strikt,
-        // 90,0 exakt -> nächstschlechtere 1,25 wie bisher an Halbschritten).
+        assert_eq!(f_def(97.5), Some(1.0));
+        // Override "1 ab 90 %": effektive Tabelle -> 90 % reicht für die 1 (p >= 90,
+        // exakt an der Grenze).
         let eff = effective_thresholds(1.0, 6.0, &t, Some(90.0), None);
         let f_ov =
             |p: f64| value_from_percent(SchemeKind::Grade, RoundingMode::None, 1.0, 6.0, &eff, p);
         assert_eq!(f_ov(90.5), Some(1.0));
-        assert_eq!(f_ov(90.0), Some(1.25)); // exakt 90 % -> 1,25 (Grenze exklusiv)
+        assert_eq!(f_ov(90.0), Some(1.0)); // exakt 90 % -> 1,0 (Grenze inklusiv)
         assert_eq!(f_ov(89.9), Some(1.25));
         // Override "6 bis 50 %": 90 % landet nicht mehr bei 1,5, sondern schlechter.
         let eff2 = effective_thresholds(1.0, 6.0, &t, None, Some(50.0));
