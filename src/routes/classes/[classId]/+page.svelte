@@ -35,6 +35,7 @@
     type TermSettings,
   } from "$lib/ipc";
   import { type TermFilter } from "$lib/terms.js";
+  import { parseStudentList, type ParsedStudent } from "$lib/student-import.js";
   import { handleGridKeydown } from "$lib/grid-navigation.js";
   import { quarterChars } from "$lib/quarter-chars.svelte.js";
   import TermFilterChips from "$lib/components/term-filter-chips.svelte";
@@ -62,6 +63,7 @@
   import { Input } from "$lib/components/ui/input/index.js";
   import { Textarea } from "$lib/components/ui/textarea/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
+  import { Checkbox } from "$lib/components/ui/checkbox/index.js";
   import { Switch } from "$lib/components/ui/switch/index.js";
   import * as Card from "$lib/components/ui/card/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
@@ -172,6 +174,9 @@
   let manageTab = $state<"manage" | "bulk">("manage");
   let bulkText = $state("");
   let bulkSeparator = $state("newline");
+  // Namensreihenfolge der eingefügten Liste: false = „Vorname Nachname“ (Standard),
+  // true = „Nachname Vorname“. Wird nicht persistent gespeichert, beim Öffnen zurückgesetzt.
+  let bulkSurnameFirst = $state(false);
   let bulkError = $state<string | null>(null);
   let bulkImporting = $state(false);
 
@@ -248,43 +253,7 @@
     { value: "comma", label: "Komma" },
   ];
 
-  /** Ein geparster Eintrag der eingefügten Liste; `valid=false` bei fehlerhafter Zeile. */
-  interface ParsedStudent {
-    firstName: string;
-    lastName: string;
-    line: string;
-    valid: boolean;
-  }
-
-  /**
-   * Zerlegt den Text in Einheiten (Zeilen bzw. bei "Komma" zusätzlich kommagetrennt),
-   * trimmt sie und ignoriert Leerzeilen. Jede Einheit wird am ersten Leerzeichen in
-   * Vorname/Nachname geteilt (Rest = Nachname, damit mehrteilige Nachnamen funktionieren).
-   * Einheiten ohne Leerzeichen sind fehlerhaft (`valid=false`) und werden nicht angelegt.
-   */
-  function parseStudentList(text: string, separator: string): ParsedStudent[] {
-    const units =
-      separator === "comma" ? text.split("\n").flatMap((line) => line.split(",")) : text.split("\n");
-    const parsed: ParsedStudent[] = [];
-    for (const raw of units) {
-      const line = raw.trim();
-      if (!line) continue;
-      const splitAt = line.search(/\s/);
-      if (splitAt <= 0) {
-        parsed.push({ firstName: "", lastName: "", line, valid: false });
-      } else {
-        parsed.push({
-          firstName: line.slice(0, splitAt),
-          lastName: line.slice(splitAt).trim(),
-          line,
-          valid: true,
-        });
-      }
-    }
-    return parsed;
-  }
-
-  const parsedStudents = $derived(parseStudentList(bulkText, bulkSeparator));
+  const parsedStudents = $derived(parseStudentList(bulkText, bulkSeparator, bulkSurnameFirst));
   const validStudents = $derived(parsedStudents.filter((s) => s.valid));
   const invalidCount = $derived(parsedStudents.length - validStudents.length);
 
@@ -861,7 +830,10 @@
   /** Öffnet den Verwaltungs-Dialog („Schüler verwalten"), ggf. direkt auf dem Bulk-Bereich. */
   function openManageDialog(tab: "manage" | "bulk" = "manage") {
     manageTab = tab;
-    if (tab === "bulk") bulkError = null;
+    if (tab === "bulk") {
+      bulkError = null;
+      bulkSurnameFirst = false;
+    }
     manageOpen = true;
   }
 
@@ -2279,6 +2251,7 @@
         onclick={() => {
           manageTab = "bulk";
           bulkError = null;
+          bulkSurnameFirst = false;
         }}
       >
         <ListPlusIcon /> Liste einfügen
@@ -2416,7 +2389,15 @@
           description="Über „Liste einfügen“ oder die Anlege-Zeile der Übersicht anlegen."
           class="py-6"
         >
-          <Button type="button" variant="ghost" size="sm" onclick={() => (manageTab = "bulk")}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onclick={() => {
+              manageTab = "bulk";
+              bulkSurnameFirst = false;
+            }}
+          >
             <ListPlusIcon /> Liste einfügen
           </Button>
         </EmptyState>
@@ -2445,6 +2426,10 @@
               {/each}
             </Select.Content>
           </Select.Root>
+        </div>
+        <div class="flex items-center gap-2">
+          <Checkbox id="bulk-surname-first" bind:checked={bulkSurnameFirst} />
+          <Label for="bulk-surname-first" class="text-xs text-muted-foreground">Nachname zuerst</Label>
         </div>
         <div class="flex flex-col gap-1.5">
           <Label for="bulk-text" class="text-xs text-muted-foreground">Schülerliste</Label>
