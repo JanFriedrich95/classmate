@@ -33,7 +33,7 @@
 - Präsentations-Änderungen berühren ipc.ts und Command-Logik nicht
 
 ## Release-Prozess (Agent-Teil)
-- Version steht an zwei Stellen synchron: src-tauri/tauri.conf.json (version) und src-tauri/Cargo.toml; beide zusammen ändern.
+- Version steht an vier Stellen synchron: `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` (Root-`version`) und der `[[package]]`-Eintrag mit `name = "classmate"` in `src-tauri/Cargo.lock`; alle vier zusammen ändern. `pnpm-lock.yaml` enthält keine eigene Projektversion.
 - Releases entstehen ausschließlich über GitHub Actions bei Tag-Push (v*); Signing-Geheimnisse liegen als Repository-Secrets, niemals in Dateien, die ins Repo gelangen könnten.
 - Release-Assets nach Workflow-Lauf prüfen: latest.json (beide Plattformen, Signaturen), AppImage/NSIS je mit .sig.
 - Updater-Regeln: kein automatischer Check beim Start, keine Hintergrund-Checks; vor jedem Update zwingend create_backup, Backup-Pfad im Bestätigungsdialog zeigen.
