@@ -335,6 +335,12 @@
   // Konfiguration) darunter; seine projizierten Tabellenzeilen speisen die
   // Tabelle live über keyPreviewRows.
   let keyPanelOpen = $state(false);
+  // True während der Schließ-Animation (out:fly): Das Grid-Spalten-Template
+  // bleibt dann noch für die Aside-Spalte aktiv, bis die Outro fertig ist —
+  // sonst würde das Punkteraster sofort auf volle Breite springen und das aside
+  // während des Ausblendens in die nächste Grid-Zeile rutschen.
+  let keyPanelClosing = $state(false);
+  const KEY_PANEL_ANIMATION_MS = 200;
   const KEY_PANEL_BREAKPOINT_PX = 1100;
   let narrowWindow = $state(false);
   let keyPreviewRows = $state<GradeKeyTableRow[] | null>(null);
@@ -382,7 +388,7 @@
   // Panel beim Wechsel der Leistung schließen (assessmentId ist die Route-Dependency).
   $effect(() => {
     void assessmentId;
-    keyPanelOpen = false;
+    closeKeyPanel();
   });
   // Der Adjuster mounted nur mit dem geöffneten Panel — beim Schließen daher die
   // projizierten Preview-Zeilen verwerfen, damit kein veralteter Stand (anderes
@@ -397,15 +403,28 @@
   function openKeyPanel() {
     if (keyPanelOpen) return;
     keyPanelOpen = true;
+    keyPanelClosing = false;
     if (!narrowWindow) {
       pointsGridRef?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }
 
-  /** Panel-Toggle (ButtonGroup-Icon in der Kompaktzeile): öffnen oder schließen. */
+  /** Schließt das Panel mit Outro-Animation (out:fly am aside). keyPanelClosing
+   *  hält die Grid-Aside-Spalte für die Animationsdauer offen (siehe State). */
+  function closeKeyPanel() {
+    if (!keyPanelOpen) return;
+    keyPanelOpen = false;
+    keyPanelClosing = true;
+    setTimeout(() => {
+      // Bei erneutem Öffnen während der Animation nichts zurücksetzen.
+      if (!keyPanelOpen) keyPanelClosing = false;
+    }, KEY_PANEL_ANIMATION_MS);
+  }
+
+  /** Panel-Toggle (ButtonGroup-Icon im Raster-Header): öffnen oder schließen. */
   function toggleKeyPanel() {
     if (keyPanelOpen) {
-      keyPanelOpen = false;
+      closeKeyPanel();
       return;
     }
     openKeyPanel();
@@ -1948,13 +1967,15 @@
   <!-- Punktebereich: CSS-Grid mit Hauptspalte (Punkteraster, minmax(0,1fr)) und optionaler
        rechter Aside-Spalte (~340 px) für das Notenschlüssel-Panel. Die Aside wird NUR
        gerendert, wenn das Panel offen ist und das Fenster den Breakpoint überschreitet
-       (schmal -> Sheet-Fallback weiter unten). Die aside-Card füllt die Grid-Reihenhöhe
-       (mindestens so hoch wie das Punkteraster, mit Minimum min-h-80) — KEIN sticky. -->
+       (schmal -> Sheet-Fallback weiter unten). Die Spalten bleiben auch während der
+       Schließ-Animation (keyPanelClosing) bestehen. Die aside-Card füllt die
+       Grid-Reihenhöhe (mindestens so hoch wie das Punkteraster, mit Minimum
+       min-h-80) — KEIN sticky. -->
   <div
     bind:this={pointsGridRef}
     class={cn(
       "grid gap-4",
-      keyPanelOpen && !narrowWindow && "grid-cols-[minmax(0,1fr)_340px]",
+      (keyPanelOpen || keyPanelClosing) && !narrowWindow && "grid-cols-[minmax(0,1fr)_340px]",
     )}
   >
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Punkte-Raster">
@@ -2155,11 +2176,16 @@
     </div>
   </section>
   {#if overview && assessment && keyPanelOpen && !narrowWindow}
-    <!-- Aside des Notenschlüssel-Panels: slide-in von rechts (in:fly). Die Card fills
-         die Grid-Reihenhöhe — mindestens so hoch wie das Punkteraster daneben, mit
-         gesundem Minimum (min-h-80) für wenige Schüler. KEIN Close-Button im Header:
-         schließen erfolgt über den Toggle in der Kompaktzeile. -->
-    <aside aria-label="Notenschlüssel-Panel" in:fly={{ x: 350, duration: 200 }}>
+    <!-- Aside des Notenschlüssel-Panels: slide-in UND slide-out von rechts
+         (in:fly/out:fly). Die Card fills die Grid-Reihenhöhe — mindestens so
+         hoch wie das Punkteraster daneben, mit gesundem Minimum (min-h-80)
+         für wenige Schüler. KEIN Close-Button im Header: schließen erfolgt
+         über den Toggle im Raster-Header. -->
+    <aside
+      aria-label="Notenschlüssel-Panel"
+      in:fly={{ x: 350, duration: KEY_PANEL_ANIMATION_MS }}
+      out:fly={{ x: 350, duration: KEY_PANEL_ANIMATION_MS }}
+    >
       <div class="flex h-full min-h-80 flex-col overflow-hidden rounded-md border bg-background">
         <div class="shrink-0 border-b px-3 py-2">
           <h2 class="text-sm font-semibold">Notenschlüssel</h2>
