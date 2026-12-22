@@ -611,23 +611,6 @@
     return buildGradeKeyRows(o.scheme, o.grade1_from, o.grade6_upto, tasksMaxSum, gradeBuckets);
   });
 
-  // Erläuterung im Info-Tooltip der Kompaktzeile (ersetzt den bisherigen Erklärtext unter
-  // der Tabelle). Schema-abhängig: beste/schlechteste Stufe und Schrittraster kommen aus
-  // dem Schema; die Linearisierung der Schwellen gilt für BEIDE Schema-Kinds (Overrides
-  // sind für beide freigeschaltet). Die Grenzen sind im Notenschlüssel-Panel änderbar.
-  const keyExplanation = $derived.by(() => {
-    const o = overview;
-    if (!o || !effectiveBoundaries) return "";
-    const [bestValue, worstValue] = bestWorstValues(
-      o.scheme.kind,
-      o.scheme.min_value,
-      o.scheme.max_value,
-    );
-    const best = formatSchemeValue(o.scheme.kind, bestValue);
-    const worst = formatSchemeValue(o.scheme.kind, worstValue);
-    return `Der Notenwert wird linear aus der Punktesumme berechnet: ${best} ab ${formatNumDe(effectiveBoundaries[0])} %, ${worst} bis ${formatNumDe(effectiveBoundaries[1])} %. Zwischenwerte in ${formatNumDe(o.scheme.step)}-Schritten. Grenzen sind direkt im Notenschlüssel-Panel änderbar.`;
-  });
-
   // Mapping zwischen den number|null-IDs und den string-Werten der Selects (UI-Grenze).
   function idToValue(id: number | null): string {
     return id === null ? "" : String(id);
@@ -1977,49 +1960,20 @@
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Punkte-Raster">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Punkte-Raster</h2>
-      <div class="flex flex-wrap items-center gap-2">
-        {#if editMode}
-          <span
-            class="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
-            title="Die gesamte Tabelle ist für diese Sitzung entsperrt; beim Verlassen der Ansicht werden vollständige Zeilen wieder gesperrt."
-          >
-            <LockOpenIcon class="size-3.5" aria-hidden="true" /> Tabelle entsperrt — alle Zeilen bearbeitbar
-          </span>
-          <Button variant="outline" size="sm" onclick={() => (editMode = false)}>
-            <LockIcon /> Sperren
-          </Button>
-        {:else}
-          <Button
-            variant="outline"
-            size="sm"
-            onclick={() => (editMode = true)}
-            title="Entsperrt die gesamte Tabelle für diese Sitzung (rein lokaler UI-Zustand, wird nicht gespeichert)."
-          >
-            <PencilIcon /> Bearbeiten
-          </Button>
-        {/if}
-        <NameFormatToggle />
-      </div>
-    </div>
-    {#if overview}
-      <!-- Toolbar „Bewertungsparameter“ (ExamGradingCompactRow): Schema-Badge,
-           Info-Tooltip und die ButtonGroup
-           „Notenschlüssel“ (Drop-over + Panel-Toggle). Als eigene Zeile innerhalb
-           der Raster-Card, damit Trigger und angedocktes Panel im selben
-           Karten-Kontext sitzen. Nur in diesem Points-Zweig der Route. -->
-      <div class="border-b px-3 py-2">
+      {#if overview}
+        <!-- ButtonGroup „Notenschlüssel“ (Drop-over + Panel-Toggle) im Card-Header,
+             damit Trigger und angedocktes Panel im selben Karten-Kontext sitzen.
+             Nur in diesem Points-Zweig der Route. -->
         <ExamGradingCompactRow
-          scheme={overview.scheme}
           rows={thresholdTableRows}
           {tasksMaxSum}
-          {keyExplanation}
           panelOpen={keyPanelOpen}
           onTogglePanel={toggleKeyPanel}
         />
-      </div>
-    {/if}
+      {/if}
+    </div>
     <div class="overflow-x-auto p-3">
-      <div class="mb-3">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
         <StudentSearch
           bind:this={searchRef}
           students={rows}
@@ -2027,6 +1981,29 @@
           onSelect={selectStudent}
           bind:notice={searchNotice}
         />
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          {#if editMode}
+            <span
+              class="inline-flex items-center gap-1 rounded-md border border-amber-500/50 bg-amber-500/10 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+              title="Die gesamte Tabelle ist für diese Sitzung entsperrt; beim Verlassen der Ansicht werden vollständige Zeilen wieder gesperrt."
+            >
+              <LockOpenIcon class="size-3.5" aria-hidden="true" /> Tabelle entsperrt — alle Zeilen bearbeitbar
+            </span>
+            <Button variant="outline" size="sm" onclick={() => (editMode = false)}>
+              <LockIcon /> Sperren
+            </Button>
+          {:else}
+            <Button
+              variant="outline"
+              size="sm"
+              onclick={() => (editMode = true)}
+              title="Entsperrt die gesamte Tabelle für diese Sitzung (rein lokaler UI-Zustand, wird nicht gespeichert)."
+            >
+              <PencilIcon /> Bearbeiten
+            </Button>
+          {/if}
+          <NameFormatToggle />
+        </div>
       </div>
       {#if pointError}
         <p role="alert" class="mb-2 text-xs text-destructive">{pointError}</p>
