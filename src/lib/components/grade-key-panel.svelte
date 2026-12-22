@@ -4,6 +4,10 @@
   } from "$lib/components/grade-key-table.svelte";
   import GradeKeyAdjuster from "$lib/components/grade-key-adjuster.svelte";
   import type { Exam, GradingScheme } from "$lib/ipc";
+  import { formatSchemeValue } from "$lib/grading-model.js";
+  import { scoreColorTextClass } from "$lib/score-color.js";
+  import { appSettings } from "$lib/app-settings.svelte.js";
+  import { cn } from "$lib/utils.js";
 
   /**
    * Panel-Inhalt des Notenschlüssels — EINE Inhaltskomponente, ZWEI Container:
@@ -12,6 +16,8 @@
    *
    * Aufbau: Notenschlüssel-Tabelle (grade-key-table) mit eigenem Scroll-Gebiet,
    * darunter der Adjuster (immer vollständige Konfiguration) als shrink-0-Block.
+   * Oberhalb der Tabelle steht die Schema-Referenz „Note bei 50 %“ als dezente
+   * Zeile (Farblogik wie in den KPI-Karten).
    * Der Adjuster bleibt so ohne Panel-Scrollen komplett erreichbar
    * („Übernehmen“/„Zurücksetzen“ sofort sichtbar); stattdessen schrumpft die
    * Tabelle im Bedarfsfall und scrollt intern. Ist genug Platz vorhanden, steht
@@ -36,6 +42,8 @@
     scheme,
     /** Persistierter Notenspiegel als Zähler (Fallback für die Tabellen-Spalte). */
     currentCounts,
+    /** „Note bei 50 %“ aus der Punkte-Übersicht; null ohne Punktesystem. */
+    gradeAtHalfPoints,
     /** Persistiert beide Drafts (update_exam-Pfad + Refresh des Aufrufers). */
     onApply,
     /** Projizierte Tabellenzeilen des Adjusters (bindable; null = persistierte Zeilen). */
@@ -46,14 +54,26 @@
     exam: Exam;
     scheme: GradingScheme;
     currentCounts: readonly { grade: number; count: number }[];
+    gradeAtHalfPoints: number | null;
     onApply: (grade1From: number | null, grade6Upto: number | null) => Promise<Exam | null>;
     previewRows?: GradeKeyTableRow[] | null;
   } = $props();
 
   const effectiveRows = $derived(previewRows ?? rows);
+
+  /** Farbklasse für „Note bei 50 %“ wie in den KPI-Karten (nur wenn colorGrades aktiv). */
+  const halfColor = $derived(
+    appSettings.colorGrades ? scoreColorTextClass(gradeAtHalfPoints, scheme) : null,
+  );
 </script>
 
 <div class="flex h-full min-h-0 flex-col gap-3">
+  <p class="shrink-0 text-xs text-muted-foreground">
+    Note bei 50 %
+    <span class={cn("font-medium tabular-nums", halfColor)}>
+      {formatSchemeValue(scheme.kind, gradeAtHalfPoints)}
+    </span>
+  </p>
   <div class="min-h-0 overflow-y-auto">
     <GradeKeyTable rows={effectiveRows} {tasksMaxSum} />
   </div>

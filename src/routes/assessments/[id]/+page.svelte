@@ -2003,7 +2003,7 @@
     </div>
     {#if overview}
       <!-- Toolbar „Bewertungsparameter“ (ExamGradingCompactRow): Schema-Badge,
-           „Note bei 50 %“, Info-Tooltip und die ButtonGroup
+           Info-Tooltip und die ButtonGroup
            „Notenschlüssel“ (Drop-over + Panel-Toggle). Als eigene Zeile innerhalb
            der Raster-Card, damit Trigger und angedocktes Panel im selben
            Karten-Kontext sitzen. Nur in diesem Points-Zweig der Route. -->
@@ -2012,7 +2012,6 @@
           scheme={overview.scheme}
           rows={thresholdTableRows}
           {tasksMaxSum}
-          gradeAtHalfPoints={overview.grade_at_half_points ?? null}
           {keyExplanation}
           panelOpen={keyPanelOpen}
           onTogglePanel={toggleKeyPanel}
@@ -2195,6 +2194,7 @@
             exam={assessment}
             scheme={overview.scheme}
             currentCounts={gradeBuckets}
+            gradeAtHalfPoints={overview.grade_at_half_points ?? null}
             onApply={handleAnchorApply}
             bind:previewRows={keyPreviewRows}
           />
@@ -2222,6 +2222,7 @@
               exam={assessment}
               scheme={overview.scheme}
               currentCounts={gradeBuckets}
+              gradeAtHalfPoints={overview.grade_at_half_points ?? null}
               onApply={handleAnchorApply}
               bind:previewRows={keyPreviewRows}
             />

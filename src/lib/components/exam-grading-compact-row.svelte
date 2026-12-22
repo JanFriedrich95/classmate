@@ -1,9 +1,5 @@
 <script lang="ts">
   import type { GradingScheme } from "$lib/ipc";
-  import { formatSchemeValue } from "$lib/grading-model.js";
-  import { scoreColorTextClass } from "$lib/score-color.js";
-  import { appSettings } from "$lib/app-settings.svelte.js";
-  import { cn } from "$lib/utils.js";
   import GradeKeyTable, {
     type GradeKeyTableRow,
   } from "$lib/components/grade-key-table.svelte";
@@ -23,8 +19,9 @@
    * und Suchzeile) — ersetzt die einstige Card exam-grading-params.svelte
    * (die samt „nicht übersteuerbar“-Text entfällt; die Anker-Freischaltung für beide
    * Schema-Kinds kommt aus Session 1 und liegt im Notenschlüssel-Panel).
-   * Inhalt: Schema-Badge, „Note bei 50 %“, Info-Tooltip (rechts an der
-   * ButtonGroup, die es erklärt) und die ButtonGroup „Notenschlüssel“.
+   * Inhalt: Schema-Badge, Info-Tooltip (rechts an der ButtonGroup, die es
+   * erklärt) und die ButtonGroup „Notenschlüssel“. „Note bei 50 %“ steht im
+   * Notenschlüssel-Panel (grade-key-panel.svelte).
    * Die Anker-Badges („1,0 ab …“ / „6,0 bis …“) entfallen — sie stehen in der
    * Notenschlüssel-Tabelle; die Maximalpunktzahl steht als graues „max“ unter
    * Σ im Raster-Tabellenheader (Route).
@@ -45,15 +42,13 @@
    * (grade-key-panel.svelte), nicht in dieser Zeile.
    */
   let {
-    /** Notenschema der Klasse (Name-Badge, Formatierung + Farbskala der KPIs). */
+    /** Notenschema der Klasse (Name-Badge). */
     scheme,
     /** Zeilen der Notenschlüssel-Tabelle (beste Note zuerst). */
     rows,
     /** Summe der Aufgaben-Maxima (Nenner für die Prozent-/Punkte-Spalte der
      *  Notenschlüssel-Tabelle im Drop-over). */
     tasksMaxSum,
-    /** „Note bei 50 %“ aus der Punkte-Übersicht; null ohne Punktesystem. */
-    gradeAtHalfPoints,
     /** Erläuterungstext für das Info-Tooltip. */
     keyExplanation,
     /** Ob das Notenschlüssel-Panel gerade offen ist (Toggle zeigt Active-State + Icon). */
@@ -64,7 +59,6 @@
     scheme: GradingScheme | null;
     rows: GradeKeyTableRow[];
     tasksMaxSum: number;
-    gradeAtHalfPoints: number | null;
     keyExplanation: string;
     panelOpen: boolean;
     onTogglePanel: () => void;
@@ -72,13 +66,6 @@
 
   // Drop-over (Popover) Offen-Zustand — reine UI, kein Persistieren.
   let dropOverOpen = $state(false);
-
-  const kind = $derived(scheme?.kind ?? "grade");
-
-  /** Farbklasse für „Note bei 50 %“ wie in den KPI-Karten (nur wenn colorGrades aktiv). */
-  const halfColor = $derived(
-    appSettings.colorGrades ? scoreColorTextClass(gradeAtHalfPoints, scheme) : null,
-  );
 </script>
 
 <div
@@ -86,12 +73,6 @@
   aria-label="Bewertungsparameter"
 >
   <Badge variant="secondary">{scheme?.name ?? "…"}</Badge>
-  <span class="flex items-baseline gap-1 text-xs">
-    <span class="text-muted-foreground">Note bei 50 %</span>
-    <span class={cn("font-medium tabular-nums", halfColor)}>
-      {formatSchemeValue(kind, gradeAtHalfPoints)}
-    </span>
-  </span>
   <Tooltip.Root>
     <Tooltip.Trigger
       type="button"
