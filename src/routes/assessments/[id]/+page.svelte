@@ -331,13 +331,12 @@
   // initial geschlossen. Wide: aside-Panel (slide-in von rechts, Card füllt die
   // Grid-Reihenhöhe des Punkterasters mit Minimum); schmal (matchMedia unter dem
   // Breakpoint): Sheet-Fallback mit demselben Panel-Inhalt (grade-key-panel.svelte).
-  // Das Panel enthält die Tabelle UND den Adjuster („Anpassen“) darunter
-  // (keyAdjusterOpen); seine projizierten Tabellenzeilen speisen die Tabelle live
-  // über keyPreviewRows.
+  // Das Panel enthält die Tabelle UND den Adjuster (immer vollständige
+  // Konfiguration) darunter; seine projizierten Tabellenzeilen speisen die
+  // Tabelle live über keyPreviewRows.
   let keyPanelOpen = $state(false);
   const KEY_PANEL_BREAKPOINT_PX = 1100;
   let narrowWindow = $state(false);
-  let keyAdjusterOpen = $state(false);
   let keyPreviewRows = $state<GradeKeyTableRow[] | null>(null);
   // Referenz auf den Punktebereich (Grid mit Punkteraster + aside), damit das Panel
   // beim Öffnen sanft in den View gescrollt werden kann.
@@ -384,6 +383,12 @@
   $effect(() => {
     void assessmentId;
     keyPanelOpen = false;
+  });
+  // Der Adjuster mounted nur mit dem geöffneten Panel — beim Schließen daher die
+  // projizierten Preview-Zeilen verwerfen, damit kein veralteter Stand (anderes
+  // Exam oder verworfene Drafts) kurz angezeigt wird, bis die neue Preview da ist.
+  $effect(() => {
+    if (!keyPanelOpen) keyPreviewRows = null;
   });
 
   /** Öffnet das Notenschlüssel-Panel. Idempotent. Beim Öffnen im breiten Fenster wird
@@ -2184,7 +2189,6 @@
             scheme={overview.scheme}
             currentCounts={gradeBuckets}
             onApply={handleAnchorApply}
-            bind:open={keyAdjusterOpen}
             bind:previewRows={keyPreviewRows}
           />
         </div>
@@ -2212,7 +2216,6 @@
               scheme={overview.scheme}
               currentCounts={gradeBuckets}
               onApply={handleAnchorApply}
-              bind:open={keyAdjusterOpen}
               bind:previewRows={keyPreviewRows}
             />
           </div>

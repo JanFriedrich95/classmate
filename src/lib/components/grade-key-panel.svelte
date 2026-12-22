@@ -11,8 +11,8 @@
    * (side="right", schmales Fenster; Container und Breakpoint in der Route).
    *
    * Aufbau: Notenschlüssel-Tabelle (grade-key-table) mit eigenem Scroll-Gebiet,
-   * darunter der Adjuster („Anpassen“) als shrink-0-Block. Der Adjuster bleibt
-   * damit auch bei aufgeklappten Slidern ohne Panel-Scrollen komplett erreichbar
+   * darunter der Adjuster (immer vollständige Konfiguration) als shrink-0-Block.
+   * Der Adjuster bleibt so ohne Panel-Scrollen komplett erreichbar
    * („Übernehmen“/„Zurücksetzen“ sofort sichtbar); stattdessen schrumpft die
    * Tabelle im Bedarfsfall und scrollt intern. Ist genug Platz vorhanden, steht
    * der Adjuster direkt unter der Tabelle und der Rest der Card bleibt leer —
@@ -38,8 +38,6 @@
     currentCounts,
     /** Persistiert beide Drafts (update_exam-Pfad + Refresh des Aufrufers). */
     onApply,
-    /** Adjuster aufgeklappt (bindable; zugeklappt = kompakte Anker-Zeile mit „Anpassen“). */
-    open = $bindable(false),
     /** Projizierte Tabellenzeilen des Adjusters (bindable; null = persistierte Zeilen). */
     previewRows = $bindable<GradeKeyTableRow[] | null>(null),
   }: {
@@ -49,7 +47,6 @@
     scheme: GradingScheme;
     currentCounts: readonly { grade: number; count: number }[];
     onApply: (grade1From: number | null, grade6Upto: number | null) => Promise<Exam | null>;
-    open?: boolean;
     previewRows?: GradeKeyTableRow[] | null;
   } = $props();
 
@@ -67,7 +64,6 @@
       {tasksMaxSum}
       {currentCounts}
       {onApply}
-      bind:open
       bind:previewRows
     />
   </div>

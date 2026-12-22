@@ -54,8 +54,9 @@
    * aufgerufen (read-only); nur die zuletzt angeforderte Antwort darf das UI setzen
    * (Sequenz-Token). „Übernehmen“ persistiert über den Callback `onApply` des
    * Aufrufers (update_exam-Pfad + Refresh), „Zurücksetzen“ stellt die persistierten
-   * Werte wieder her (verwirft Drafts, Adjuster bleibt offen), „Abbrechen“ dasselbe
-   * und schließt den Adjuster. Die Labels „Schema-Default“ zeigen die Defaults des
+   * Werte wieder her (verwirft Drafts). Der Adjuster ist IMMER vollständig
+   * aufgeklappt im Panel (kein Zuklapp-Zustand, kein „Anpassen“/„Abbrechen“).
+   * Die Labels „Schema-Default“ zeigen die Defaults des
    * Schemas (unabhängig von persistierten Overrides); leere Felder (null) sind der
    * Weg zum Schema-Default. Die projizierte Schwellentabelle speist das Panel über
    * das bindbare `previewRows` (reine Frontend-Berechnung via buildGradeKeyRows).
@@ -74,8 +75,6 @@
      *  Liefert die aktualisierte Leistung bei Erfolg, null bei Fehler (Toast durch
      *  den Aufrufer; Drafts bleiben dann erhalten). */
     onApply,
-    /** Adjuster aufgeklappt (bindable; zugeklappt = kompakte Anker-Zeile mit „Anpassen“). */
-    open = $bindable(false),
     /** Projizierte Tabellenzeilen für das Panel (bindable; null = persistierte Zeilen). */
     previewRows = $bindable<GradeKeyTableRow[] | null>(null),
   }: {
@@ -84,7 +83,6 @@
     tasksMaxSum: number;
     currentCounts: readonly { grade: number; count: number }[];
     onApply: (grade1From: number | null, grade6Upto: number | null) => Promise<Exam | null>;
-    open?: boolean;
     previewRows?: GradeKeyTableRow[] | null;
   } = $props();
 
@@ -164,10 +162,6 @@
   const sliderValue6 = $derived(snapSlider(toDisplay(grade6Draft ?? default6)));
   // Effektive Draft-Anker (null/nicht-endlich fallen auf den Schema-Default zurück).
   const effectiveDrafts = $derived(effectiveGradeThresholds(scheme, grade1Draft, grade6Draft));
-  // Persistierte effektive Anker (kompakte Zeile im zugeklappten Zustand).
-  const effectivePersisted = $derived(
-    effectiveGradeThresholds(scheme, exam.grade1_from, exam.grade6_upto),
-  );
 
   const kind = $derived(scheme.kind);
 
@@ -215,17 +209,12 @@
     });
   });
 
-  // Beim Öffnen (und nach einem Persistieren, dessen Anker sich geändert haben)
+  // Initial und nach einem Persistieren, dessen Anker sich geändert haben
   // Drafts aus den PERSISTIERTEN Werten des Exam rebasen — nicht aus den
   // Schema-Defaults. Der Schlüssel nur über exam.id + Anker-Werte, damit ein
   // Reload ohne Anker-Änderung (z. B. Punkte-Erfassung) die Drafts NICHT verwirft.
   $effect(() => {
-    const isOpen = open;
     const key = `${exam.id}|${exam.grade1_from}|${exam.grade6_upto}`;
-    if (!isOpen) {
-      lastInitKey = "";
-      return;
-    }
     if (key !== lastInitKey) {
       lastInitKey = key;
       setDrafts(exam.grade1_from, exam.grade6_upto);
@@ -289,10 +278,9 @@
   // ---------- Debounced Live-Preview mit Race-Schutz ----------
 
   $effect(() => {
-    // Dependencies: Drafts, Öffnungszustand, Exam-Identität.
+    // Dependencies: Drafts, Exam-Identität.
     const g1 = grade1Draft;
     const g6 = grade6Draft;
-    const isOpen = open;
     const examId = exam.id;
     const inputMode = exam.input_mode;
     const valid = draftsValid;
@@ -300,7 +288,7 @@
     // der Cleanup invalidiert zusätzlich beim Destroy der Komponente.
     const seq = ++previewSeq;
     if (debounceTimer !== undefined) clearTimeout(debounceTimer);
-    if (!isOpen || inputMode !== "points" || !valid) {
+    if (inputMode !== "points" || !valid) {
       previewLoading = false;
       previewError = null;
       return () => {
@@ -348,7 +336,7 @@
   const hasPreviewData = $derived(
     preview !== null && preview.mitgeschrieben > 0 && preview.distribution_projected.length > 0,
   );
-  const noDataHint = $derived(open && preview !== null && preview.mitgeschrieben === 0);
+  const noDataHint = $derived(preview !== null && preview.mitgeschrieben === 0);
 
   // Achse und Ghost-Dots folgen den Drafts DER LETZTEN Preview (eingefroren, solange
   // die aktuellen Drafts ungültig sind oder eine neue Anfrage läuft).
@@ -413,9 +401,8 @@
   }
 
   /** „Zurücksetzen“: Drafts auf die PERSISTIERTE Ausgangslage zurücksetzen —
-   *  verwirft alle Änderungen, ohne zu speichern und ohne zu schließen (wie
-   *  „Abbrechen“, nur bleibt der Adjuster offen). Der Schema-Default ist weiterhin
-   *  über leere Felder (null) erreichbar. */
+   *  verwirft alle Änderungen, ohne zu speichern. Der Schema-Default ist
+   *  weiterhin über leere Felder (null) erreichbar. */
   function resetDrafts() {
     setDrafts(exam.grade1_from, exam.grade6_upto);
     // Stale Preview verwerfen: ohne Draft-Änderung feuert der Preview-Effect nicht
@@ -423,183 +410,163 @@
     previewRows = null;
     previewError = null;
   }
-
-  function cancel() {
-    // Drafts aus den persistierten Werten herstellen und den Adjuster schließen.
-    setDrafts(exam.grade1_from, exam.grade6_upto);
-    previewRows = null;
-    previewError = null;
-    open = false;
-  }
 </script>
 
-{#if !open}
-  <!-- Zugeklappt: kompakte Zeile mit den persistierten effektiven Ankern (aktive Einheit). -->
+<div class="flex flex-col gap-3">
+  <!-- Einheit der Schwellen (Tab über den Slidern): Prozent oder absolute Punkte.
+       „Punkte“ nur verfügbar, wenn Aufgaben mit Maxima erfasst sind (Nenner > 0);
+       die Umrechnung läuft über die Summe der Aufgaben-Maxima (tasksMaxSum). -->
   <div class="flex items-center justify-between gap-2">
-    <p class="text-xs text-muted-foreground">
-      Beste Note ab {formatNumDe(toDisplay(effectivePersisted[0]), 4)} {unitLabel} ·
-      Schlechteste Note bis {formatNumDe(toDisplay(effectivePersisted[1]), 4)} {unitLabel}
-    </p>
-    <Button size="sm" variant="outline" onclick={() => (open = true)}>Anpassen</Button>
-  </div>
-{:else}
-  <div class="flex flex-col gap-3">
-    <!-- Einheit der Schwellen (Tab über den Slidern): Prozent oder absolute Punkte.
-         „Punkte“ nur verfügbar, wenn Aufgaben mit Maxima erfasst sind (Nenner > 0);
-         die Umrechnung läuft über die Summe der Aufgaben-Maxima (tasksMaxSum). -->
-    <div class="flex items-center justify-between gap-2">
-      <span class="text-xs text-muted-foreground">Einheit der Schwellen</span>
-      <ToggleGroup
-        type="single"
-        value={activeMode}
-        onValueChange={(v) => {
-          if (v === "percent" || v === "points") setUnitMode(v);
-        }}
-        aria-label="Einheit der Schwellen"
-      >
-        <ToggleGroupItem value="percent" size="sm">Prozent</ToggleGroupItem>
-        <ToggleGroupItem
-          value="points"
-          size="sm"
-          disabled={!pointsAvailable}
-          title={pointsAvailable
-            ? "Grenzen in absoluten Punkten eingeben (Umrechnung über die Summe der Aufgaben-Maxima)"
-            : "Punkte-Modus nicht verfügbar: noch keine Aufgaben mit Maxima angelegt"}
-        >
-          Punkte
-        </ToggleGroupItem>
-      </ToggleGroup>
-    </div>
-
-    <!-- Anker 1: „Beste Note ab“ -->
-    <div class="flex flex-col gap-1.5">
-      <div class="flex items-baseline justify-between gap-2">
-        <Label for="adjuster-grade1" class="text-xs text-muted-foreground">Beste Note ab</Label>
-        <span class="text-[11px] text-muted-foreground tabular-nums">
-          Schema-Default {formatNumDe(toDisplay(default1), 4)} {unitLabel}
-        </span>
-      </div>
-      <div class="flex items-center gap-2">
-        <Slider
-          value={sliderValue1}
-          onValueChange={(v) => onSliderChange(1, v)}
-          min={0}
-          max={sliderMax}
-          step={SLIDER_STEP}
-          class="flex-1"
-          thumbLabel={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
-          aria-label={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
-        />
-        <Input
-          id="adjuster-grade1"
-          type="text"
-          inputmode="decimal"
-          bind:value={text1}
-          oninput={(e) => onFieldInput(1, e.currentTarget.value)}
-          placeholder={formatNumDe(toDisplay(default1), 4)}
-          aria-invalid={fieldInvalid1 || undefined}
-          aria-label={`Beste Note ab in ${activeMode === "points" ? "Punkten" : "Prozent"}`}
-          class="h-8 w-20 text-right tabular-nums"
-        />
-        <span class="text-xs text-muted-foreground">{unitLabel}</span>
-      </div>
-    </div>
-
-    <!-- Anker 2: „Schlechteste Note bis“ -->
-    <div class="flex flex-col gap-1.5">
-      <div class="flex items-baseline justify-between gap-2">
-        <Label for="adjuster-grade6" class="text-xs text-muted-foreground">
-          Schlechteste Note bis
-        </Label>
-        <span class="text-[11px] text-muted-foreground tabular-nums">
-          Schema-Default {formatNumDe(toDisplay(default6), 4)} {unitLabel}
-        </span>
-      </div>
-      <div class="flex items-center gap-2">
-        <Slider
-          value={sliderValue6}
-          onValueChange={(v) => onSliderChange(6, v)}
-          min={0}
-          max={sliderMax}
-          step={SLIDER_STEP}
-          class="flex-1"
-          thumbLabel={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}
-          aria-label={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}
-        />
-        <Input
-          id="adjuster-grade6"
-          type="text"
-          inputmode="decimal"
-          bind:value={text6}
-          oninput={(e) => onFieldInput(6, e.currentTarget.value)}
-          placeholder={formatNumDe(toDisplay(default6), 4)}
-          aria-invalid={fieldInvalid6 || undefined}
-          aria-label={`Schlechteste Note bis in ${activeMode === "points" ? "Punkten" : "Prozent"}`}
-          class="h-8 w-20 text-right tabular-nums"
-        />
-        <span class="text-xs text-muted-foreground">{unitLabel}</span>
-      </div>
-    </div>
-
-    <!-- Dezente Inline-Meldungen (kein Toast pro Slider-Tick). -->
-    {#if draftsError}
-      <p role="alert" class="text-xs text-destructive">{draftsError}</p>
-    {/if}
-    {#if previewError}
-      <p role="alert" class="text-xs text-destructive">{previewError}</p>
-    {/if}
-    {#if noDataHint}
-      <p class="text-xs text-muted-foreground">
-        Noch keine Punkte erfasst — Vorschau ab Punktstarterfassung
-      </p>
-    {/if}
-
-    <!-- Live-Preview: Dot-Plot mit Ghost-Layer (alt = Ghost, neu = voll),
-         Schnitt-Zeile und kompakter Spiegel alt/neu. Fester Platzhalter gegen
-         Layout-Sprung während des Ladens. -->
-    <div class="flex min-h-28 flex-col gap-2">
-      {#if previewLoading && !hasPreviewData}
-        <Skeleton class="h-24 w-full" />
-        <Skeleton class="h-4 w-2/3" />
-      {:else if hasPreviewData && previewAxis && preview}
-        <GradeDistributionDotPlot
-          axis={previewAxis}
-          gradeAverage={preview.average_projected}
-          {ghostCounts}
-        />
-        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
-          <span class="text-muted-foreground">Ø alt → Ø neu</span>
-          <span class="tabular-nums">{formatSchemeValue(kind, preview.average_current)}</span>
-          <span class="text-muted-foreground">→</span>
-          <span class="font-medium tabular-nums">
-            {formatSchemeValue(kind, preview.average_projected)}
-          </span>
-          {#if averageDelta}
-            <span class={averageDelta.class}>{averageDelta.text}</span>
-          {/if}
-        </div>
-        <div class="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
-          <span>Alt: {formatDistribution(preview.distribution_current)}</span>
-          <span>Neu: {formatDistribution(preview.distribution_projected)}</span>
-        </div>
-      {/if}
-    </div>
-
-    <!-- Aktionszeile -->
-    <div class="flex flex-wrap items-center gap-2">
-      <Button size="sm" onclick={() => void apply()} disabled={applyDisabled}>
-        {applyBusy ? "Speichert…" : "Übernehmen"}
-      </Button>
-      <Button
+    <span class="text-xs text-muted-foreground">Einheit der Schwellen</span>
+    <ToggleGroup
+      type="single"
+      value={activeMode}
+      onValueChange={(v) => {
+        if (v === "percent" || v === "points") setUnitMode(v);
+      }}
+      aria-label="Einheit der Schwellen"
+    >
+      <ToggleGroupItem value="percent" size="sm">Prozent</ToggleGroupItem>
+      <ToggleGroupItem
+        value="points"
         size="sm"
-        variant="outline"
-        onclick={resetDrafts}
-        disabled={applyBusy}
-        title="Drafts auf die gespeicherten Werte zurücksetzen (Schema-Default über leere Felder)"
+        disabled={!pointsAvailable}
+        title={pointsAvailable
+          ? "Grenzen in absoluten Punkten eingeben (Umrechnung über die Summe der Aufgaben-Maxima)"
+          : "Punkte-Modus nicht verfügbar: noch keine Aufgaben mit Maxima angelegt"}
       >
-        Zurücksetzen
-      </Button>
-      <Button size="sm" variant="ghost" onclick={cancel} disabled={applyBusy}>Abbrechen</Button>
+        Punkte
+      </ToggleGroupItem>
+    </ToggleGroup>
+  </div>
+
+  <!-- Anker 1: „Beste Note ab“ -->
+  <div class="flex flex-col gap-1.5">
+    <div class="flex items-baseline justify-between gap-2">
+      <Label for="adjuster-grade1" class="text-xs text-muted-foreground">Beste Note ab</Label>
+      <span class="text-[11px] text-muted-foreground tabular-nums">
+        Schema-Default {formatNumDe(toDisplay(default1), 4)} {unitLabel}
+      </span>
+    </div>
+    <div class="flex items-center gap-2">
+      <Slider
+        value={sliderValue1}
+        onValueChange={(v) => onSliderChange(1, v)}
+        min={0}
+        max={sliderMax}
+        step={SLIDER_STEP}
+        class="flex-1"
+        thumbLabel={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
+        aria-label={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
+      />
+      <Input
+        id="adjuster-grade1"
+        type="text"
+        inputmode="decimal"
+        bind:value={text1}
+        oninput={(e) => onFieldInput(1, e.currentTarget.value)}
+        placeholder={formatNumDe(toDisplay(default1), 4)}
+        aria-invalid={fieldInvalid1 || undefined}
+        aria-label={`Beste Note ab in ${activeMode === "points" ? "Punkten" : "Prozent"}`}
+        class="h-8 w-20 text-right tabular-nums"
+      />
+      <span class="text-xs text-muted-foreground">{unitLabel}</span>
     </div>
   </div>
-{/if}
+
+  <!-- Anker 2: „Schlechteste Note bis“ -->
+  <div class="flex flex-col gap-1.5">
+    <div class="flex items-baseline justify-between gap-2">
+      <Label for="adjuster-grade6" class="text-xs text-muted-foreground">
+        Schlechteste Note bis
+      </Label>
+      <span class="text-[11px] text-muted-foreground tabular-nums">
+        Schema-Default {formatNumDe(toDisplay(default6), 4)} {unitLabel}
+      </span>
+    </div>
+    <div class="flex items-center gap-2">
+      <Slider
+        value={sliderValue6}
+        onValueChange={(v) => onSliderChange(6, v)}
+        min={0}
+        max={sliderMax}
+        step={SLIDER_STEP}
+        class="flex-1"
+        thumbLabel={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}
+        aria-label={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}
+      />
+      <Input
+        id="adjuster-grade6"
+        type="text"
+        inputmode="decimal"
+        bind:value={text6}
+        oninput={(e) => onFieldInput(6, e.currentTarget.value)}
+        placeholder={formatNumDe(toDisplay(default6), 4)}
+        aria-invalid={fieldInvalid6 || undefined}
+        aria-label={`Schlechteste Note bis in ${activeMode === "points" ? "Punkten" : "Prozent"}`}
+        class="h-8 w-20 text-right tabular-nums"
+      />
+      <span class="text-xs text-muted-foreground">{unitLabel}</span>
+    </div>
+  </div>
+
+  <!-- Dezente Inline-Meldungen (kein Toast pro Slider-Tick). -->
+  {#if draftsError}
+    <p role="alert" class="text-xs text-destructive">{draftsError}</p>
+  {/if}
+  {#if previewError}
+    <p role="alert" class="text-xs text-destructive">{previewError}</p>
+  {/if}
+  {#if noDataHint}
+    <p class="text-xs text-muted-foreground">
+      Noch keine Punkte erfasst — Vorschau ab Punktstarterfassung
+    </p>
+  {/if}
+
+  <!-- Live-Preview: Dot-Plot mit Ghost-Layer (alt = Ghost, neu = voll),
+       Schnitt-Zeile und kompakter Spiegel alt/neu. Fester Platzhalter gegen
+       Layout-Sprung während des Ladens. -->
+  <div class="flex min-h-28 flex-col gap-2">
+    {#if previewLoading && !hasPreviewData}
+      <Skeleton class="h-24 w-full" />
+      <Skeleton class="h-4 w-2/3" />
+    {:else if hasPreviewData && previewAxis && preview}
+      <GradeDistributionDotPlot
+        axis={previewAxis}
+        gradeAverage={preview.average_projected}
+        {ghostCounts}
+      />
+      <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
+        <span class="text-muted-foreground">Ø alt → Ø neu</span>
+        <span class="tabular-nums">{formatSchemeValue(kind, preview.average_current)}</span>
+        <span class="text-muted-foreground">→</span>
+        <span class="font-medium tabular-nums">
+          {formatSchemeValue(kind, preview.average_projected)}
+        </span>
+        {#if averageDelta}
+          <span class={averageDelta.class}>{averageDelta.text}</span>
+        {/if}
+      </div>
+      <div class="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
+        <span>Alt: {formatDistribution(preview.distribution_current)}</span>
+        <span>Neu: {formatDistribution(preview.distribution_projected)}</span>
+      </div>
+    {/if}
+  </div>
+
+  <!-- Aktionszeile -->
+  <div class="flex flex-wrap items-center gap-2">
+    <Button size="sm" onclick={() => void apply()} disabled={applyDisabled}>
+      {applyBusy ? "Speichert…" : "Übernehmen"}
+    </Button>
+    <Button
+      size="sm"
+      variant="outline"
+      onclick={resetDrafts}
+      disabled={applyBusy}
+      title="Drafts auf die gespeicherten Werte zurücksetzen (Schema-Default über leere Felder)"
+    >
+      Zurücksetzen
+    </Button>
+  </div>
+</div>
