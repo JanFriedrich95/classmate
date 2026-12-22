@@ -37,9 +37,11 @@
    * Bei jeder Draft-Änderung wird debounced (~150 ms) `preview_exam_thresholds`
    * aufgerufen (read-only); nur die zuletzt angeforderte Antwort darf das UI setzen
    * (Sequenz-Token). „Übernehmen“ persistiert über den Callback `onApply` des
-   * Aufrufers (update_exam-Pfad + Refresh), „Zurücksetzen“ setzt beide Drafts auf
-   * null (ohne Persistenz), „Abbrechen“ stellt die persistierten Werte her und
-   * schließt den Adjuster. Die projizierte Schwellentabelle speist das Panel über
+   * Aufrufers (update_exam-Pfad + Refresh), „Zurücksetzen“ stellt die persistierten
+   * Werte wieder her (verwirft Drafts, Adjuster bleibt offen), „Abbrechen“ dasselbe
+   * und schließt den Adjuster. Die Labels „Schema-Default“ zeigen die Defaults des
+   * Schemas (unabhängig von persistierten Overrides); leere Felder (null) sind der
+   * Weg zum Schema-Default. Die projizierte Schwellentabelle speist das Panel über
    * das bindbare `previewRows` (reine Frontend-Berechnung via buildGradeKeyRows).
    */
   let {
@@ -335,9 +337,16 @@
     }
   }
 
+  /** „Zurücksetzen“: Drafts auf die PERSISTIERTE Ausgangslage zurücksetzen —
+   *  verwirft alle Änderungen, ohne zu speichern und ohne zu schließen (wie
+   *  „Abbrechen“, nur bleibt der Adjuster offen). Der Schema-Default ist weiterhin
+   *  über leere Felder (null) erreichbar. */
   function resetDrafts() {
-    // Schema-Default für BEIDE Anker; persistiert wird NICHTS.
-    setDrafts(null, null);
+    setDrafts(exam.grade1_from, exam.grade6_upto);
+    // Stale Preview verwerfen: ohne Draft-Änderung feuert der Preview-Effect nicht
+    // erneut, die Tabelle zeigt bis dahin die persistierten Zeilen (`rows`).
+    previewRows = null;
+    previewError = null;
   }
 
   function cancel() {
@@ -365,7 +374,7 @@
       <div class="flex items-baseline justify-between gap-2">
         <Label for="adjuster-grade1" class="text-xs text-muted-foreground">Beste Note ab</Label>
         <span class="text-[11px] text-muted-foreground tabular-nums">
-          Default {formatNumDe(default1)} %
+          Schema-Default {formatNumDe(default1)} %
         </span>
       </div>
       <div class="flex items-center gap-2">
@@ -401,7 +410,7 @@
           Schlechteste Note bis
         </Label>
         <span class="text-[11px] text-muted-foreground tabular-nums">
-          Default {formatNumDe(default6)} %
+          Schema-Default {formatNumDe(default6)} %
         </span>
       </div>
       <div class="flex items-center gap-2">
@@ -479,7 +488,13 @@
       <Button size="sm" onclick={() => void apply()} disabled={applyDisabled}>
         {applyBusy ? "Speichert…" : "Übernehmen"}
       </Button>
-      <Button size="sm" variant="outline" onclick={resetDrafts} disabled={applyBusy}>
+      <Button
+        size="sm"
+        variant="outline"
+        onclick={resetDrafts}
+        disabled={applyBusy}
+        title="Drafts auf die gespeicherten Werte zurücksetzen (Schema-Default über leere Felder)"
+      >
         Zurücksetzen
       </Button>
       <Button size="sm" variant="ghost" onclick={cancel} disabled={applyBusy}>Abbrechen</Button>
