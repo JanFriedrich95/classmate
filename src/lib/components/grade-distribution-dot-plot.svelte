@@ -4,6 +4,7 @@
   let {
     axis,
     gradeAverage,
+    ghostCounts = null,
   }: {
     /**
      * X-Achse des Notenspiegels, aus dem aktiven Schema abgeleitet (distributionAxis:
@@ -13,13 +14,29 @@
     axis: DistributionAxis;
     /** Notendurchschnitt (KPI aus den vorhandenen Noten); null ohne erfasste Note. */
     gradeAverage: number | null;
+    /**
+     * Optionale Zähler der ALTEN Werte als halbtransparente Ghost-Dots (Vorschau-Modus
+     * des Notenschlüssel-Adjusters: volle Dots = projiziert, Ghost-Dots = aktuell).
+     * Ohne diese Prop verhält sich die Komponente exakt wie bisher (Notenspiegel).
+     */
+    ghostCounts?: readonly { grade: number; count: number }[] | null;
   } = $props();
 
   // Stufen und Zählung kommen komplett aus der Achse (beste Stufe zuerst, Index 0 links).
   const steps = $derived(axis.steps);
   const counts = $derived(steps.map((s) => s.count));
-  const maxCount = $derived(Math.max(1, ...counts));
-  const hasGrades = $derived(counts.some((c) => c > 0));
+  // Ghost-Zähler auf die Achsenstufen abgebildet (Wert-Match mit Epsilon).
+  const ghostPerStep = $derived.by(() => {
+    if (!ghostCounts) return null;
+    return steps.map((s) => {
+      const match = ghostCounts.find((c) => Math.abs(c.grade - s.value) < 1e-9);
+      return match?.count ?? 0;
+    });
+  });
+  const maxCount = $derived(Math.max(1, ...counts, ...(ghostPerStep ?? [])));
+  const hasGrades = $derived(
+    counts.some((c) => c > 0) || (ghostPerStep?.some((c) => c > 0) ?? false),
+  );
 
   // Geometrie in ViewBox-Einheiten; die Breite skaliert responsiv über class="w-full".
   const W = 720;
@@ -95,6 +112,16 @@
       {s.label}
     </text>
   {/each}
+
+  <!-- Ghost-Dots (Vorschau-Modus): die ALTEN Werte halbtransparent, UNTER den vollen
+       Dots — wo alt und neu übereinstimmen, verdecken die vollen Dots den Ghost. -->
+  {#if ghostPerStep}
+    {#each steps as s, si (s.value)}
+      {#each Array.from({ length: ghostPerStep[si] }) as _, i}
+        <circle cx={x(s.value)} cy={yFor(i)} r={dotR} class="fill-muted-foreground/40" />
+      {/each}
+    {/each}
+  {/if}
 
   <!-- Dots: pro Notenstufe ein Dot je Schüler, vertikal gestapelt -->
   {#each steps as s, si (s.value)}

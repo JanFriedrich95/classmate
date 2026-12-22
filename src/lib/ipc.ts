@@ -183,6 +183,56 @@ export interface ExamPointOverview {
   rows: ExamPointOverviewRow[];
 }
 
+/** Eine Schüler-Zeile der Schwellen-Vorschau (`preview_exam_thresholds`). */
+export interface ExamThresholdPreviewRow {
+  student_id: number;
+  first_name: string;
+  last_name: string;
+  /** Summe der ERFASSTEN Punkte über die Aufgaben; null, wenn gar keine Punkte erfasst. */
+  points_sum: number | null;
+  /** Prozentwert (points_sum / tasks_max_sum * 100); null ohne vollständige Erfassung. */
+  percent: number | null;
+  /** Aktuell GESPEICHERTE Note aus grades; null, wenn keine Note existiert. */
+  current_value: number | null;
+  /** Projizierte Note mit den übergebenen Ankern; null ohne vollständige Erfassung. */
+  projected_value: number | null;
+}
+
+/** Zähler einer Schema-Stufe im Notenspiegel der Schwellen-Vorschau (alt oder neu). */
+export interface ExamThresholdPreviewCount {
+  /** Schema-Wert (Stufe), aufsteigend nach Schema-Richtung sortiert (beste zuerst). */
+  value: number;
+  /** Anzahl der Schüler mit diesem Wert (nur Schüler MIT Wert zählen). */
+  count: number;
+}
+
+/**
+ * Read-only Vorschau einer Notenschlüssel-Anpassung (`preview_exam_thresholds`):
+ * projizierte Noten, Notenspiegel und Schnitt für die übergebenen Anker-Overrides,
+ * OHNE etwas zu persistieren. null-Anker = Schema-Default (wie im Persistenzpfad).
+ */
+export interface ExamThresholdPreview {
+  exam_id: number;
+  /** Summe der Maximumpunkte aller Aufgaben (effektiver Nenner der Prozentwerte). */
+  tasks_max_sum: number;
+  /** Effektiver Best-Anker nach Schema-Default-Fallback („Beste Note ab X %“). */
+  effective_grade1_from: number;
+  /** Effektiver Worst-Anker nach Schema-Default-Fallback („Schlechteste Note bis Y %“). */
+  effective_grade6_upto: number;
+  /** Eine Zeile je Schüler der Klasse (Reihenfolge wie in der Punkte-Übersicht). */
+  rows: ExamThresholdPreviewRow[];
+  /** Notenspiegel der GESPEICHERTEN Noten (alt): Zähler je Schema-Stufe, beste zuerst. */
+  distribution_current: ExamThresholdPreviewCount[];
+  /** Notenspiegel der PROJIZIERTEN Noten (neu) mit den übergebenen Ankern. */
+  distribution_projected: ExamThresholdPreviewCount[];
+  /** Notendurchschnitt der gespeicherten Noten (alt); null ohne gespeicherte Noten. */
+  average_current: number | null;
+  /** Notendurchschnitt der projizierten Noten (neu); null ohne projizierte Noten. */
+  average_projected: number | null;
+  /** Schüler mit mindestens einem erfassten Punktewert für diese Leistung. */
+  mitgeschrieben: number;
+}
+
 /** Erfassungsfortschritt einer Leistung: `recorded` = Schüler der Klasse mit stehender Note (grades.value NOT NULL) für diese Arbeit, `total` = Schülerzahl der Klasse. */
 export interface ProgressInfo {
   recorded: number;
@@ -955,6 +1005,25 @@ export function setTaskPoints(
 
 export function examPointOverview(examId: number): Promise<ExamPointOverview> {
   return call<ExamPointOverview>("exam_point_overview", { examId });
+}
+
+/**
+ * Read-only Vorschau einer Notenschlüssel-Anpassung (`preview_exam_thresholds`):
+ * projizierte Noten, Notenspiegel und Schnitt für die übergebenen Anker-Overrides,
+ * OHNE etwas zu persistieren. `null` = Schema-Default (gleiche Semantik wie
+ * `update_exam`). Validierung wie im Persistenzpfad: 0..=100, endlich,
+ * Best-Anker > Worst-Anker.
+ */
+export function previewExamThresholds(
+  examId: number,
+  grade1From: number | null,
+  grade6Upto: number | null,
+): Promise<ExamThresholdPreview> {
+  return call<ExamThresholdPreview>("preview_exam_thresholds", {
+    examId,
+    grade1From,
+    grade6Upto,
+  });
 }
 
 /**

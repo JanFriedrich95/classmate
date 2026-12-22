@@ -73,7 +73,10 @@
   import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
   import ExamGradingCompactRow from "$lib/components/exam-grading-compact-row.svelte";
   import GradeKeyPanel from "$lib/components/grade-key-panel.svelte";
-  import type { GradeKeyTableRow } from "$lib/components/grade-key-table.svelte";
+  import {
+    buildGradeKeyRows,
+    type GradeKeyTableRow,
+  } from "$lib/components/grade-key-table.svelte";
   import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
   import ExamKpiStrip from "$lib/components/exam-kpi-strip.svelte";
   import GradeDistributionDotPlot from "$lib/components/grade-distribution-dot-plot.svelte";
@@ -304,8 +307,6 @@
   }
 
   let error = $state<string | null>(null);
-  // Fehler des Notenschlüssels (inline unter den Eingabefeldern).
-  let keyError = $state<string | null>(null);
   // Fehler des Punkte-Rasters (inline über der Tabelle).
   let pointError = $state<string | null>(null);
 
@@ -326,18 +327,10 @@
   let editPercent = $state<number | null>(null);
   let percentTimer: ReturnType<typeof setTimeout> | undefined;
 
-  // Notenschlüssel: Eingabepuffer für die Schwellen-Overrides in PROZENT (null =
-  // Schema-Default); die Einheit (Prozent/Punkte) ist reine Anzeige in
-  // GradeThresholdFields im Kopfbereich. Nenner ist immer die Summe der Aufgaben-Maxima
-  // (max_points wird nicht gepflegt).
-  let keyGrade1Draft = $state<number | null>(null);
-  let keyGrade6Draft = $state<number | null>(null);
-  // Welches Schwellenfeld zuletzt eine ungültige Eingabe enthielt.
-  let keyThresholdInvalid = $state<"grade1" | "grade6" | null>(null);
-
   // Notenschlüssel-Panel (neben dem Punkteraster): reiner UI-Zustand, keine Persistenz,
   // initial geschlossen. Wide: aside-Panel (sticky); schmal (matchMedia unter dem
   // Breakpoint): Sheet-Fallback mit demselben Panel-Inhalt (grade-key-panel.svelte).
+  // Die Anker-Drafts mit Live-Preview liegen im Adjuster (grade-key-adjuster.svelte).
   let keyPanelOpen = $state(false);
   const KEY_PANEL_BREAKPOINT_PX = 1100;
   let narrowWindow = $state(false);
@@ -573,22 +566,16 @@
   // Eine Zeile der Notenschlüssel-Tabelle: Typ GradeKeyTableRow aus
   // grade-key-table.svelte (eine Quelle für Kompaktzeilen-HoverCard und Panel).
 
-  // Notenschlüssel-Tabelle: die effektiven Schwellen (beste Note zuerst) je Notenschritt.
-  // Punkte-Spalte = Prozent × Summe der Aufgaben-Maxima — nur Anzeige, keine Neuberechnung
-  // der Notenformel; Schüler-Spalte zählt die vorhandenen grades-Zeilen (0,25-stufig).
+  // Notenschlüssel-Tabelle: die effektiven Schwellen (beste Note zuerst) je Notenschritt
+  // mit den PERSISTIERTEN Ankern. Reine Frontend-Berechnung über den gemeinsamen Helfer
+  // buildGradeKeyRows (gleiche Quelle wie die Preview-Tabelle des Adjusters); die
+  // Punkte-Spalte = Prozent × Summe der Aufgaben-Maxima — nur Anzeige, keine
+  // Neuberechnung der Notenformel; Schüler-Spalte zählt die vorhandenen grades-Zeilen
+  // (0,25-stufig).
   const thresholdTableRows = $derived.by((): GradeKeyTableRow[] => {
     const o = overview;
     if (!o) return [];
-    const sorted = [...effectiveSchemeThresholds].sort((a, b) =>
-      o.scheme.kind === "grade" ? a.value - b.value : b.value - a.value,
-    );
-    return sorted.map((t, i) => ({
-      label: formatSchemeValue(o.scheme.kind, t.value),
-      minPercent: t.min_percent,
-      points: (t.min_percent / 100) * tasksMaxSum,
-      isLast: i === sorted.length - 1,
-      students: gradeBuckets.find((b) => b.grade === t.value)?.count ?? 0,
-    }));
+    return buildGradeKeyRows(o.scheme, o.grade1_from, o.grade6_upto, tasksMaxSum, gradeBuckets);
   });
 
   // Erläuterung im Info-Tooltip der Kompaktzeile (ersetzt den bisherigen Erklärtext unter
@@ -820,7 +807,6 @@
         statsError = null;
         return;
       }
-      syncThresholdDrafts(found);
       const loadedOverview = await examPointOverview(found.id);
       if (seq !== loadSeq) return;
       overview = loadedOverview;
@@ -1144,68 +1130,27 @@
 
   // ---------- Notenschlüssel ----------
 
-  /** Schwellen-Entwürfe aus der Leistung vorbelegen: gespeicherter Override, sonst
-   *  Schema-Default der Klasse (effektive Werte). Für BEIDE Schema-Kinds — die
-   *  Feldnamen grade1_from/grade6_upto meinen die Best/Worst-Anker (historisch). */
-  function syncThresholdDrafts(e: Exam) {
-    const scheme =
-      schemes.find(
-        (s) => s.id === allClasses.find((c) => c.id === e.class_id)?.grading_scheme_id,
-      ) ?? null;
-    if (scheme) {
-      const [d1, d6] = schemeGradeBoundaries(scheme);
-      keyGrade1Draft = e.grade1_from ?? d1;
-      keyGrade6Draft = e.grade6_upto ?? d6;
-    } else {
-      keyGrade1Draft = null;
-      keyGrade6Draft = null;
-    }
-    keyThresholdInvalid = null;
-  }
-
-  function resetThresholdDrafts() {
-    const current = assessment;
-    if (!current) return;
-    syncThresholdDrafts(current);
-  }
-
-  /** Speichert die Schwellen („Beste Note ab“ / „Schlechteste Note bis“) per onBlur der
-   *  Inline-Felder (leer = Schema-Default). Idempotent: unveränderte effektive Werte lösen
-   *  keinen Schreibzugriff aus. Speichert über updateExam (wie der Bearbeiten-Dialog) —
-   *  das Backend berechnet die Noten in derselben Transaktion neu. Gilt für BEIDE
-   *  Schema-Kinds (Backend-Freischaltung aus Session 1; Feldnamen historisch). */
-  async function handleThresholdCommit() {
+  /** Übernimmt die Anker-Drafts aus dem Adjuster („Beste Note ab“ / „Schlechteste Note
+   *  bis“; null = Schema-Default). Persistiert über updateExam (wie der Bearbeiten-
+   * Dialog) — das Backend berechnet die Noten in derselben Transaktion neu — und lädt
+   * die Übersicht über das bestehende Refresh-Muster (reload) neu. Idempotent:
+   * unveränderte effektive Werte lösen keinen Schreibzugriff aus. Gilt für BEIDE
+   * Schema-Kinds (Feldnamen historisch). Bei Fehler: Toast über showToast, null —
+   * der Adjuster behält dann seine Drafts. Liefert die aktualisierte Leistung. */
+  async function handleAnchorApply(
+    g1: number | null,
+    g6: number | null,
+  ): Promise<Exam | null> {
     const current = assessment;
     const o = overview;
-    if (!current || !o) return;
-    if (keyThresholdInvalid === "grade1") {
-      keyError = "„Beste Note ab“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis Summe der Aufgaben-Maxima).";
-      resetThresholdDrafts();
-      return;
-    }
-    if (keyThresholdInvalid === "grade6") {
-      keyError = "„Schlechteste Note bis“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis Summe der Aufgaben-Maxima).";
-      resetThresholdDrafts();
-      return;
-    }
-    const invalidRange = (v: number | null) =>
-      v !== null && (!Number.isFinite(v) || v < 0 || v > 100);
-    if (invalidRange(keyGrade1Draft) || invalidRange(keyGrade6Draft)) {
-      keyError = "Schwellen müssen zwischen 0 und 100 Prozent liegen.";
-      resetThresholdDrafts();
-      return;
-    }
+    if (!current || !o) return null;
     // Leer (null) = Schema-Default; Vergleich auf effektiver Ebene, damit eine Anzeige
     // des Defaults nicht als Änderung gewertet wird.
     const [d1, d6] = schemeGradeBoundaries(o.scheme);
     const unchanged =
-      (keyGrade1Draft ?? d1) === (current.grade1_from ?? d1) &&
-      (keyGrade6Draft ?? d6) === (current.grade6_upto ?? d6);
-    if (unchanged) {
-      resetThresholdDrafts();
-      keyError = null;
-      return;
-    }
+      (g1 ?? d1) === (current.grade1_from ?? d1) &&
+      (g6 ?? d6) === (current.grade6_upto ?? d6);
+    if (unchanged) return current;
     try {
       await updateExam(current.id, {
         classId: current.class_id,
@@ -1216,15 +1161,15 @@
         // Nenner ist immer die Summe der Aufgaben-Maxima — max_points bleibt null.
         maxPoints: null,
         inputMode: current.input_mode,
-        grade1From: keyGrade1Draft,
-        grade6Upto: keyGrade6Draft,
+        grade1From: g1,
+        grade6Upto: g6,
       });
-      keyError = null;
       error = null;
       await reload(assessmentId);
+      return assessment;
     } catch (e) {
-      keyError = errorMessage(e);
-      resetThresholdDrafts();
+      showToast(errorMessage(e), "error");
+      return null;
     }
   }
 
@@ -2191,7 +2136,7 @@
       {/if}
     </div>
   </section>
-  {#if overview && keyPanelOpen && !narrowWindow}
+  {#if overview && assessment && keyPanelOpen && !narrowWindow}
     <!-- Aside des Notenschlüssel-Panels: sticky, bleibt beim Scrollen durch die
          Schülerzeilen stehen. Close-Button oben rechts. -->
     <aside aria-label="Notenschlüssel-Panel">
@@ -2207,16 +2152,14 @@
             <XIcon />
           </Button>
         </div>
-        <div class="p-3">
+        <div class="max-h-[calc(100vh-6rem)] overflow-y-auto p-3">
           <GradeKeyPanel
             scheme={overview.scheme}
             rows={thresholdTableRows}
             {tasksMaxSum}
-            bind:grade1Draft={keyGrade1Draft}
-            bind:grade6Draft={keyGrade6Draft}
-            bind:thresholdInvalid={keyThresholdInvalid}
-            {keyError}
-            onThresholdCommit={() => void handleThresholdCommit()}
+            exam={assessment}
+            currentCounts={gradeBuckets}
+            onApply={handleAnchorApply}
           />
         </div>
       </div>
@@ -2234,17 +2177,15 @@
         <Sheet.Header>
           <Sheet.Title>Notenschlüssel</Sheet.Title>
         </Sheet.Header>
-        {#if overview}
-          <div class="px-4 pb-4">
+        {#if overview && assessment}
+          <div class="max-h-[calc(100vh-8rem)] overflow-y-auto px-4 pb-4">
             <GradeKeyPanel
               scheme={overview.scheme}
               rows={thresholdTableRows}
               {tasksMaxSum}
-              bind:grade1Draft={keyGrade1Draft}
-              bind:grade6Draft={keyGrade6Draft}
-              bind:thresholdInvalid={keyThresholdInvalid}
-              {keyError}
-              onThresholdCommit={() => void handleThresholdCommit()}
+              exam={assessment}
+              currentCounts={gradeBuckets}
+              onApply={handleAnchorApply}
             />
           </div>
         {/if}

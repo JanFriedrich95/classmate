@@ -29,7 +29,7 @@
    * Reine Präsentation: HoverCard zeigt den Notenschlüssel (grade-key-table) zum
    * schnellen Nachschlagen, Klick auf den Trigger dockt das Notenschlüssel-Panel an
    * (bzw. öffnet das Sheet bei schmalem Fenster). Der Adjuster mit Live-Preview
-   * (preview_exam_thresholds) ist Teil 3 und ausdrücklich NICHT Bestandteil.
+   * (preview_exam_thresholds) liegt im Panel (grade-key-adjuster.svelte).
    */
   let {
     /** Notenschema der Klasse (Name-Badge, Formatierung + Farbskala der KPIs). */

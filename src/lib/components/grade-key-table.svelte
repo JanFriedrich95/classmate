@@ -1,4 +1,7 @@
 <script module lang="ts">
+  import type { GradingScheme } from "$lib/ipc";
+  import { effectiveThresholds, formatSchemeValue } from "$lib/grading-model.js";
+
   /** Eine Zeile der Notenschlüssel-Tabelle (beste Note zuerst). Eine Quelle für
    *  HoverCard (Kompaktzeile) und Notenschlüssel-Panel. */
   export interface GradeKeyTableRow {
@@ -12,6 +15,33 @@
     isLast: boolean;
     /** Schüler mit genau diesem Notenschritt (aus dem bestehenden Notenspiegel). */
     students: number;
+  }
+
+  /**
+   * Baut die Zeilen der Notenschlüssel-Tabelle aus Schema + Anker-Overrides — die
+   * EINZIGE Reskalier-Berechnung im Frontend (gespiegelt zu `effective_thresholds`
+   * im Backend, über `effectiveThresholds` aus grading-model). Wiederverwendet von
+   * der Route (persistierte Anker der Leistung) und vom Adjuster (Draft-Anker der
+   * Live-Vorschau); die Schüler-Spalte speist sich aus den übergebenen Zählern
+   * (persistierter Notenspiegel bzw. projizierter Spiegel der Vorschau).
+   */
+  export function buildGradeKeyRows(
+    scheme: GradingScheme,
+    grade1From: number | null,
+    grade6Upto: number | null,
+    tasksMaxSum: number,
+    counts: readonly { grade: number; count: number }[],
+  ): GradeKeyTableRow[] {
+    const sorted = [...effectiveThresholds(scheme, grade1From, grade6Upto)].sort((a, b) =>
+      scheme.kind === "grade" ? a.value - b.value : b.value - a.value,
+    );
+    return sorted.map((t, i) => ({
+      label: formatSchemeValue(scheme.kind, t.value),
+      minPercent: t.min_percent,
+      points: (t.min_percent / 100) * tasksMaxSum,
+      isLast: i === sorted.length - 1,
+      students: counts.find((b) => Math.abs(b.grade - t.value) < 1e-9)?.count ?? 0,
+    }));
   }
 </script>
 
