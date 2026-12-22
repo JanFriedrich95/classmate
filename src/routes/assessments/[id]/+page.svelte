@@ -382,15 +382,12 @@
     keyPanelOpen = false;
   });
 
-  /** Schaltet das Notenschlüssel-Panel um. Beim Öffnen im breiten Fenster wird der
-   *  Punktebereich sanft in den View gescrollt, damit der Andock-Ort (aside neben dem
-   *  Punkteraster) sichtbar wird; schmal ist das Sheet modal und erscheint sofort
-   *  (kein Scrollen nötig). */
-  function toggleKeyPanel() {
-    if (keyPanelOpen) {
-      keyPanelOpen = false;
-      return;
-    }
+  /** Öffnet das Notenschlüssel-Panel (z. B. per Pin-Button im Drop-over der
+   *  Kompaktzeile). Idempotent. Beim Öffnen im breiten Fenster wird der Punktebereich
+   *  sanft in den View gescrollt, damit der Andock-Ort (aside neben dem Punkteraster)
+   *  sichtbar wird; schmal ist das Sheet modal und erscheint sofort (kein Scrollen). */
+  function openKeyPanel() {
+    if (keyPanelOpen) return;
     keyPanelOpen = true;
     if (!narrowWindow) {
       pointsGridRef?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -583,7 +580,7 @@
   );
 
   // Eine Zeile der Notenschlüssel-Tabelle: Typ GradeKeyTableRow aus
-  // grade-key-table.svelte (eine Quelle für Kompaktzeilen-HoverCard und Panel).
+  // grade-key-table.svelte (eine Quelle für Kompaktzeilen-Popover und Panel).
 
   // Notenschlüssel-Tabelle: die effektiven Schwellen (beste Note zuerst) je Notenschritt
   // mit den PERSISTIERTEN Ankern. Reine Frontend-Berechnung über den gemeinsamen Helfer
@@ -1783,9 +1780,9 @@
 
   <!-- Kompaktzeile „Bewertungsparameter“ (ersetzt die einstige Card
        exam-grading-params.svelte): Schema-Badge, Grenzwert-Badges, die beiden umgezogenen
-       KPIs, Info-Tooltip und der Trigger „Notenschlüssel“ (HoverCard zum Nachschlagen,
-       Klick dockt das Panel an). Steht nur in diesem Points-Zweig der Route — bei
-       'direct'/'average' entfällt der Bereich (dort war die einstige Card ebenfalls
+       KPIs, Info-Tooltip und der Trigger „Notenschlüssel“ (Popover mit Tabelle und
+       Pin-Button, der das Panel andockt). Steht nur in diesem Points-Zweig der Route —
+       bei 'direct'/'average' entfällt der Bereich (dort war die einstige Card ebenfalls
        nicht sichtbar). -->
   {#if overview}
     <ExamGradingCompactRow
@@ -1795,7 +1792,7 @@
       gradeAtHalfPoints={overview.grade_at_half_points ?? null}
       {keyExplanation}
       panelOpen={keyPanelOpen}
-      onTogglePanel={toggleKeyPanel}
+      onPinPanel={openKeyPanel}
     />
   {/if}
 

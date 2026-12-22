@@ -9,11 +9,11 @@
   } from "$lib/components/grade-key-table.svelte";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
-  import * as HoverCard from "$lib/components/ui/hover-card/index.js";
+  import * as Popover from "$lib/components/ui/popover/index.js";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
-  import { ScrollArea } from "$lib/components/ui/scroll-area/index.js";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import InfoIcon from "@lucide/svelte/icons/info";
+  import PinIcon from "@lucide/svelte/icons/pin";
 
   /**
    * Einzeilige Kompaktzeile „Bewertungsparameter“ unter dem KPI-Block der
@@ -26,11 +26,12 @@
    * existiert kein Umrechnungsschlüssel; die einstige Card war dort ebenfalls nicht
    * sichtbar, da sie im Points-Zweig der Route stand).
    *
-   * Reine Präsentation: HoverCard zeigt den Notenschlüssel (grade-key-table) zum
-   * schnellen Nachschlagen, Klick auf den Trigger schaltet das Notenschlüssel-Panel
-   * um (bzw. öffnet das Sheet bei schmalem Fenster); der Trigger zeigt den Panel-Status
-   * als Active-State (secondary + aria-pressed). Der Adjuster mit Live-Preview
-   * (preview_exam_thresholds) liegt im Panel (grade-key-adjuster.svelte).
+   * Drop-over (Popover, Klick auf den Trigger — ersetzt die einstige HoverCard):
+   * zeigt den Notenschlüssel (grade-key-table) zum Nachschlagen und einen Pin-Button,
+   * der das Notenschlüssel-Panel neben der Punktetabelle andockt (bzw. das Sheet bei
+   * schmalem Fenster). Der Trigger zeigt den Panel-Status als Active-State
+   * (secondary). Der Adjuster mit Live-Preview (preview_exam_thresholds) liegt im
+   * Panel (grade-key-adjuster.svelte).
    */
   let {
     /** Notenschema der Klasse (Name-Badge, Formatierung + Farbskala der KPIs). */
@@ -45,8 +46,8 @@
     keyExplanation,
     /** Ob das Notenschlüssel-Panel gerade offen ist (Trigger zeigt Active-State). */
     panelOpen,
-    /** Klick auf den Trigger „Notenschlüssel“: Panel (Aside bzw. Sheet) umschalten. */
-    onTogglePanel,
+    /** Pin-Button im Drop-over: Panel (Aside bzw. Sheet) neben der Punktetabelle öffnen. */
+    onPinPanel,
   }: {
     scheme: GradingScheme | null;
     rows: GradeKeyTableRow[];
@@ -54,8 +55,17 @@
     gradeAtHalfPoints: number | null;
     keyExplanation: string;
     panelOpen: boolean;
-    onTogglePanel: () => void;
+    onPinPanel: () => void;
   } = $props();
+
+  // Drop-over (Popover) Offen-Zustand — reine UI, kein Persistieren.
+  let dropOverOpen = $state(false);
+
+  /** Pin-Button im Drop-over: Drop-over schließen und das Panel öffnen. */
+  function pinPanel() {
+    dropOverOpen = false;
+    onPinPanel();
+  }
 
   const firstRow = $derived(rows[0]);
   const lastRow = $derived(rows[rows.length - 1]);
@@ -100,35 +110,40 @@
     <Tooltip.Content side="top" class="max-w-xs text-left">{keyExplanation}</Tooltip.Content>
   </Tooltip.Root>
   <div class="ml-auto">
-    <HoverCard.Root openDelay={200} closeDelay={150}>
-      <HoverCard.Trigger>
+    <Popover.Root bind:open={dropOverOpen}>
+      <Popover.Trigger>
         {#snippet child({ props })}
-          <!-- Spread zuerst: props können eigene Handler enthalten; der Klick schaltet
-               das Panel um — der HoverCard-Inhalt ist damit zusätzlich per Klick
-               erreichbar. Active-State (secondary + aria-pressed) zeigt die Verbindung
-               Trigger ↔ geöffnetem Panel. -->
+          <!-- Spread der Trigger-props (enthält den Toggle-onclick des Popovers) —
+               KEIN eigener onclick, sonst würde der Popover-Toggle überschrieben.
+               Active-State (secondary), wenn Drop-over oder Panel offen ist. -->
           <Button
-            variant={panelOpen ? "secondary" : "ghost"}
+            variant={panelOpen || dropOverOpen ? "secondary" : "ghost"}
             size="sm"
             {...props}
-            onclick={onTogglePanel}
-            aria-pressed={panelOpen}
-            aria-label="Notenschlüssel: Hover für Tabelle, Klick schaltet Panel um"
+            aria-label="Notenschlüssel: Tabelle anzeigen, Panel über Pin-Button anpinnen"
           >
             Notenschlüssel
             <ChevronDownIcon />
           </Button>
         {/snippet}
-      </HoverCard.Trigger>
-      <HoverCard.Content side="bottom" align="end" class="w-auto p-2">
-        <!-- Wie im Panel: definite Höhe über Flex-Container, damit der Viewport
-             (height:100%) scrollt statt über den Card-Rand hinauszugehen. -->
-        <div class="flex max-h-64 flex-col">
-          <ScrollArea class="min-h-0 grow">
-            <GradeKeyTable {rows} {tasksMaxSum} />
-          </ScrollArea>
+      </Popover.Trigger>
+      <Popover.Content side="bottom" align="end" class="w-auto gap-2 p-2">
+        <!-- Scroll-Gebiet mit max-h + overflow-auto am SELBEN Element (zuverlässig);
+             keine bits-ui ScrollArea (Viewport braucht definite Höhe). -->
+        <div class="max-h-64 overflow-y-auto">
+          <GradeKeyTable {rows} {tasksMaxSum} />
         </div>
-      </HoverCard.Content>
-    </HoverCard.Root>
+        <div class="flex justify-end border-t pt-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onclick={pinPanel}
+            aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
+          >
+            <PinIcon /> Anpinnen
+          </Button>
+        </div>
+      </Popover.Content>
+    </Popover.Root>
   </div>
 </div>
