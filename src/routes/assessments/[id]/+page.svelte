@@ -1962,25 +1962,6 @@
     </div>
   </section>
 
-  <!-- Kompaktzeile „Bewertungsparameter“ (ersetzt die einstige Card
-       exam-grading-params.svelte): Schema-Badge, Grenzwert-Badges, die beiden umgezogenen
-       KPIs, Info-Tooltip und die ButtonGroup „Notenschlüssel“ (Drop-over mit Tabelle +
-       Panel-Toggle mit panel-right-Icons). Steht ABSICHTLICH direkt über dem
-       Punkteraster, damit Trigger und angedocktes Panel räumlich zusammengehören.
-       Nur in diesem Points-Zweig der Route — bei 'direct'/'average' entfällt der
-       Bereich (dort war die einstige Card ebenfalls nicht sichtbar). -->
-  {#if overview}
-    <ExamGradingCompactRow
-      scheme={overview.scheme}
-      rows={thresholdTableRows}
-      {tasksMaxSum}
-      gradeAtHalfPoints={overview.grade_at_half_points ?? null}
-      {keyExplanation}
-      panelOpen={keyPanelOpen}
-      onTogglePanel={toggleKeyPanel}
-    />
-  {/if}
-
   <!-- Punktebereich: CSS-Grid mit Hauptspalte (Punkteraster, minmax(0,1fr)) und optionaler
        rechter Aside-Spalte (~340 px) für das Notenschlüssel-Panel. Die Aside wird NUR
        gerendert, wenn das Panel offen ist und das Fenster den Breakpoint überschreitet
@@ -2020,6 +2001,24 @@
         <NameFormatToggle />
       </div>
     </div>
+    {#if overview}
+      <!-- Toolbar „Bewertungsparameter“ (ExamGradingCompactRow): Schema-Badge,
+           Grenzwert-Badges, umgezogene KPIs, Info-Tooltip und die ButtonGroup
+           „Notenschlüssel“ (Drop-over + Panel-Toggle). Als eigene Zeile innerhalb
+           der Raster-Card, damit Trigger und angedocktes Panel im selben
+           Karten-Kontext sitzen. Nur in diesem Points-Zweig der Route. -->
+      <div class="border-b px-3 py-2">
+        <ExamGradingCompactRow
+          scheme={overview.scheme}
+          rows={thresholdTableRows}
+          {tasksMaxSum}
+          gradeAtHalfPoints={overview.grade_at_half_points ?? null}
+          {keyExplanation}
+          panelOpen={keyPanelOpen}
+          onTogglePanel={toggleKeyPanel}
+        />
+      </div>
+    {/if}
     <div class="overflow-x-auto p-3">
       <div class="mb-3">
         <StudentSearch

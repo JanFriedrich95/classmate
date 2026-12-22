@@ -18,8 +18,9 @@
   import PanelRightOpenIcon from "@lucide/svelte/icons/panel-right-open";
 
   /**
-   * Einzeilige Kompaktzeile „Bewertungsparameter“ unter dem KPI-Block der
-   * Leistungs-Detailansicht — ersetzt die einstige Card exam-grading-params.svelte
+   * Einzeilige Kompaktzeile „Bewertungsparameter“ als Toolbar in der
+   * Punkte-Raster-Card der Leistungs-Detailansicht (Route: zwischen Card-Header
+   * und Suchzeile) — ersetzt die einstige Card exam-grading-params.svelte
    * (die samt „nicht übersteuerbar“-Text entfällt; die Anker-Freischaltung für beide
    * Schema-Kinds kommt aus Session 1 und liegt im Notenschlüssel-Panel).
    *
@@ -35,8 +36,8 @@
    * geschlossenen, panel-right-close beim offenen Panel) — öffnet/schließt das
    * Panel neben der Punktetabelle (bzw. das Sheet bei schmalem Fenster) ohne
    * Drop-over. Der Trigger zeigt den Panel-Status als Active-State (secondary).
-   * Der Adjuster („Anpassen“) ist IMMER sichtbar im Hauptbereich über dem
-   * Punkteraster (Route), nicht im Panel.
+   * Der Adjuster steht immer vollständig im Notenschlüssel-Panel
+   * (grade-key-panel.svelte), nicht in dieser Zeile.
    */
   let {
     /** Notenschema der Klasse (Name-Badge, Formatierung + Farbskala der KPIs). */
@@ -78,7 +79,7 @@
 </script>
 
 <div
-  class="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1 px-1"
+  class="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1"
   aria-label="Bewertungsparameter"
 >
   <Badge variant="secondary">{scheme?.name ?? "…"}</Badge>
