@@ -2003,7 +2003,7 @@
     </div>
     {#if overview}
       <!-- Toolbar „Bewertungsparameter“ (ExamGradingCompactRow): Schema-Badge,
-           Grenzwert-Badges, umgezogene KPIs, Info-Tooltip und die ButtonGroup
+           „Note bei 50 %“, Info-Tooltip und die ButtonGroup
            „Notenschlüssel“ (Drop-over + Panel-Toggle). Als eigene Zeile innerhalb
            der Raster-Card, damit Trigger und angedocktes Panel im selben
            Karten-Kontext sitzen. Nur in diesem Points-Zweig der Route. -->
@@ -2055,7 +2055,15 @@
                   </span>
                 </TableHead>
               {/each}
-              <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap" title="Summe der erreichten Punkte">Σ</TableHead>
+              <TableHead
+                class="h-8 px-2 text-right text-xs whitespace-nowrap"
+                title="Summe der erreichten Punkte"
+              >
+                <span class="block">Σ</span>
+                <span class="block text-[10px] font-normal text-muted-foreground">
+                  max {formatNum(tasksMaxSum)}
+                </span>
+              </TableHead>
               <TableHead class="h-8 px-2 text-right text-xs whitespace-nowrap">
                 {overview?.scheme.kind === "points" ? "Punkte" : "Note"}
               </TableHead>

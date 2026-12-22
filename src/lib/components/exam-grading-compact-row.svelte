@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { GradingScheme } from "$lib/ipc";
-  import { formatNumDe, formatSchemeValue } from "$lib/grading-model.js";
+  import { formatSchemeValue } from "$lib/grading-model.js";
   import { scoreColorTextClass } from "$lib/score-color.js";
   import { appSettings } from "$lib/app-settings.svelte.js";
   import { cn } from "$lib/utils.js";
@@ -23,6 +23,11 @@
    * und Suchzeile) — ersetzt die einstige Card exam-grading-params.svelte
    * (die samt „nicht übersteuerbar“-Text entfällt; die Anker-Freischaltung für beide
    * Schema-Kinds kommt aus Session 1 und liegt im Notenschlüssel-Panel).
+   * Inhalt: Schema-Badge, „Note bei 50 %“, Info-Tooltip (rechts an der
+   * ButtonGroup, die es erklärt) und die ButtonGroup „Notenschlüssel“.
+   * Die Anker-Badges („1,0 ab …“ / „6,0 bis …“) entfallen — sie stehen in der
+   * Notenschlüssel-Tabelle; die Maximalpunktzahl steht als graues „max“ unter
+   * Σ im Raster-Tabellenheader (Route).
    *
    * NUR für input_mode 'points' gerendert: die Route platziert die Zeile ausschließlich
    * in diesem Zweig — bei 'direct' und 'average' entfällt der gesamte Bereich (dort
@@ -44,7 +49,8 @@
     scheme,
     /** Zeilen der Notenschlüssel-Tabelle (beste Note zuerst). */
     rows,
-    /** Summe der Aufgaben-Maxima (Nenner für Prozent-/Punkte-Spalte und „Maximalpunktzahl“). */
+    /** Summe der Aufgaben-Maxima (Nenner für die Prozent-/Punkte-Spalte der
+     *  Notenschlüssel-Tabelle im Drop-over). */
     tasksMaxSum,
     /** „Note bei 50 %“ aus der Punkte-Übersicht; null ohne Punktesystem. */
     gradeAtHalfPoints,
@@ -67,15 +73,12 @@
   // Drop-over (Popover) Offen-Zustand — reine UI, kein Persistieren.
   let dropOverOpen = $state(false);
 
-  const firstRow = $derived(rows[0]);
-  const lastRow = $derived(rows[rows.length - 1]);
   const kind = $derived(scheme?.kind ?? "grade");
 
   /** Farbklasse für „Note bei 50 %“ wie in den KPI-Karten (nur wenn colorGrades aktiv). */
   const halfColor = $derived(
     appSettings.colorGrades ? scoreColorTextClass(gradeAtHalfPoints, scheme) : null,
   );
-  const maxLabel = $derived(tasksMaxSum > 0 ? `${formatNumDe(tasksMaxSum)} P` : "–");
 </script>
 
 <div
@@ -83,33 +86,23 @@
   aria-label="Bewertungsparameter"
 >
   <Badge variant="secondary">{scheme?.name ?? "…"}</Badge>
-  {#if firstRow && lastRow}
-    <!-- Grenzwerte generisch aus den Tabellenzeilen (Labels je Schema-Kind, keine
-         hartkodierten „1“/„6“-Annahmen). -->
-    <Badge variant="outline">{firstRow.label} ab {formatNumDe(firstRow.minPercent)} %</Badge>
-    <Badge variant="outline">{lastRow.label} bis {formatNumDe(lastRow.minPercent)} %</Badge>
-  {/if}
   <span class="flex items-baseline gap-1 text-xs">
     <span class="text-muted-foreground">Note bei 50 %</span>
     <span class={cn("font-medium tabular-nums", halfColor)}>
       {formatSchemeValue(kind, gradeAtHalfPoints)}
     </span>
   </span>
-  <span class="flex items-baseline gap-1 text-xs">
-    <span class="text-muted-foreground">Maximalpunktzahl</span>
-    <span class="font-medium tabular-nums">{maxLabel}</span>
-  </span>
   <Tooltip.Root>
     <Tooltip.Trigger
       type="button"
       aria-label="Erklärung zum Notenschlüssel"
-      class="inline-flex cursor-help items-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      class="ml-auto inline-flex cursor-help items-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
     >
       <InfoIcon class="size-3.5" />
     </Tooltip.Trigger>
     <Tooltip.Content side="top" class="max-w-xs text-left">{keyExplanation}</Tooltip.Content>
   </Tooltip.Root>
-  <div class="ml-auto">
+  <div>
     <!-- ButtonGroup: Haupt-Button öffnet das Drop-over (nur Tabelle),
          der Icon-Button daneben ist der PANEL-TOGGLE (panel-right-open/close
          je Sichtbarkeit) — öffnet/schließt das Panel ohne Drop-over. -->
