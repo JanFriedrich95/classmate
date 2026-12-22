@@ -73,7 +73,6 @@
   import ExamHeader from "$lib/components/exam-header.svelte";
   import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
   import ExamGradingCompactRow from "$lib/components/exam-grading-compact-row.svelte";
-  import GradeKeyAdjuster from "$lib/components/grade-key-adjuster.svelte";
   import GradeKeyPanel from "$lib/components/grade-key-panel.svelte";
   import {
     buildGradeKeyRows,
@@ -332,9 +331,9 @@
   // initial geschlossen. Wide: aside-Panel (slide-in von rechts, Card füllt die
   // Grid-Reihenhöhe des Punkterasters mit Minimum); schmal (matchMedia unter dem
   // Breakpoint): Sheet-Fallback mit demselben Panel-Inhalt (grade-key-panel.svelte).
-  // Der Adjuster („Anpassen“) ist IMMER sichtbar im Hauptbereich über dem Raster
-  // (keyAdjusterOpen); seine projizierten Tabellenzeilen speisen das Panel über
-  // keyPreviewRows.
+  // Das Panel enthält die Tabelle UND den Adjuster („Anpassen“) darunter
+  // (keyAdjusterOpen); seine projizierten Tabellenzeilen speisen die Tabelle live
+  // über keyPreviewRows.
   let keyPanelOpen = $state(false);
   const KEY_PANEL_BREAKPOINT_PX = 1100;
   let narrowWindow = $state(false);
@@ -1958,22 +1957,6 @@
     </div>
   </section>
 
-  <!-- Adjuster „Anpassen“ IMMER sichtbar (unabhängig vom Panel-Zustand): eingeklappt
-       die kompakte Anker-Zeile mit „Anpassen“-Button, aufgeklappt Slider + Live-Preview
-       (Dot-Plot). Die projizierten Tabellenzeilen speisen das Panel über
-       keyPreviewRows (null = persistierte Zeilen). -->
-  {#if overview && assessment}
-    <GradeKeyAdjuster
-      exam={assessment}
-      scheme={overview.scheme}
-      {tasksMaxSum}
-      currentCounts={gradeBuckets}
-      onApply={handleAnchorApply}
-      bind:open={keyAdjusterOpen}
-      bind:previewRows={keyPreviewRows}
-    />
-  {/if}
-
   <!-- Kompaktzeile „Bewertungsparameter“ (ersetzt die einstige Card
        exam-grading-params.svelte): Schema-Badge, Grenzwert-Badges, die beiden umgezogenen
        KPIs, Info-Tooltip und die ButtonGroup „Notenschlüssel“ (Drop-over mit Tabelle +
@@ -2195,8 +2178,14 @@
         </div>
         <div class="min-h-0 flex-1 p-3">
           <GradeKeyPanel
-            rows={keyPreviewRows ?? thresholdTableRows}
+            rows={thresholdTableRows}
             {tasksMaxSum}
+            exam={assessment}
+            scheme={overview.scheme}
+            currentCounts={gradeBuckets}
+            onApply={handleAnchorApply}
+            bind:open={keyAdjusterOpen}
+            bind:previewRows={keyPreviewRows}
           />
         </div>
       </div>
@@ -2217,8 +2206,14 @@
         {#if overview && assessment}
           <div class="min-h-0 flex-1 px-4 pb-4">
             <GradeKeyPanel
-              rows={keyPreviewRows ?? thresholdTableRows}
+              rows={thresholdTableRows}
               {tasksMaxSum}
+              exam={assessment}
+              scheme={overview.scheme}
+              currentCounts={gradeBuckets}
+              onApply={handleAnchorApply}
+              bind:open={keyAdjusterOpen}
+              bind:previewRows={keyPreviewRows}
             />
           </div>
         {/if}
