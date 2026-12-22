@@ -8,7 +8,11 @@
  * Lauf: pnpm test  (node --test "src/lib/*.test.ts")
  */
 import {
+  bestWorstValues,
+  effectiveGradeThresholds,
+  effectiveThresholds,
   percentFromPoints,
+  schemeGradeBoundaries,
   schemeValueForSumThresholds,
   valueFromPercent,
 } from "./grading-model.ts";
@@ -121,6 +125,51 @@ eqNum(
   schemeValueForSumThresholds(pointsScheme, KMK, 15, 40),
   0,
 );
+
+// --- Best/Worst-Anker der pro-Leistungs-Overrides (kind-fähig; gespiegelt zu grading.rs) ---
+const bwGrade = bestWorstValues("grade", 1, 6);
+check("bestWorstValues grade -> [1, 6] (beste = min_value)", bwGrade[0] === 1 && bwGrade[1] === 6);
+const bwPoints = bestWorstValues("points", 0, 15);
+check("bestWorstValues points -> [15, 0] (vertauscht)", bwPoints[0] === 15 && bwPoints[1] === 0);
+
+const withSchemeId = (list: { value: number; min_percent: number }[]) =>
+  list.map((t) => ({ ...t, scheme_id: 1 }));
+const pointsSchemeFull = { ...pointsScheme, thresholds: withSchemeId(KMK) };
+const gradeSchemeFull = { ...gradeScheme, thresholds: withSchemeId(NOTEN) };
+
+const [pBest, pWorst] = schemeGradeBoundaries(pointsSchemeFull);
+eqNum("points: Best-Anker-Default (15 ab 95 %)", pBest, 95);
+eqNum("points: Worst-Anker-Default (0 bis 0 %)", pWorst, 0);
+const [gBest, gWorst] = schemeGradeBoundaries(gradeSchemeFull);
+eqNum("grade: Best-Anker-Default (1 ab 97,5 %)", gBest, 97.5);
+eqNum("grade: Worst-Anker-Default (6 bis 0 %)", gWorst, 0);
+
+// Overrides für beide Kinds; null fällt auf den Schema-Default zurück.
+const [eBestP, eWorstP] = effectiveGradeThresholds(pointsSchemeFull, 90, null);
+eqNum("points: Best-Anker-Override 90", eBestP, 90);
+eqNum("points: Worst-Anker ohne Override -> Default 0", eWorstP, 0);
+
+// Ohne Override ist die Tabelle für BEIDE Kinds identisch zur Schema-Tabelle.
+const effPointsDefault = effectiveThresholds(pointsSchemeFull, null, null);
+check(
+  "points: effectiveThresholds ohne Override = Schema-Tabelle",
+  effPointsDefault.length === KMK.length &&
+    effPointsDefault.every((t, i) => t.value === KMK[i].value && t.min_percent === KMK[i].min_percent),
+);
+const effGradeDefault = effectiveThresholds(gradeSchemeFull, null, null);
+check(
+  "grade: effectiveThresholds ohne Override = Schema-Tabelle",
+  effGradeDefault.length === NOTEN.length &&
+    effGradeDefault.every((t, i) => t.value === NOTEN[i].value && t.min_percent === NOTEN[i].min_percent),
+);
+
+// Mit Overrides: beste Stufe liegt exakt auf dem Best-Anker, schlechteste auf dem Worst-Anker.
+const effPoints = effectiveThresholds(pointsSchemeFull, 90, 10);
+eqNum("points: 15 liegt auf Best-Anker 90 %", effPoints.find((t) => t.value === 15)?.min_percent ?? null, 90);
+eqNum("points: 0 liegt auf Worst-Anker 10 %", effPoints.find((t) => t.value === 0)?.min_percent ?? null, 10);
+const effGrade = effectiveThresholds(gradeSchemeFull, 90, 10);
+eqNum("grade: 1 liegt auf Best-Anker 90 %", effGrade.find((t) => t.value === 1)?.min_percent ?? null, 90);
+eqNum("grade: 6 liegt auf Worst-Anker 10 %", effGrade.find((t) => t.value === 6)?.min_percent ?? null, 10);
 
 if (failures > 0) {
   throw new Error(`grading-model: ${failures} Check(s) fehlgeschlagen`);

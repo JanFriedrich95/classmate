@@ -44,6 +44,7 @@
   import { quarterChars } from "$lib/quarter-chars.svelte.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
   import {
+    bestWorstValues,
     effectiveThresholds,
     formatNumDe,
     formatSchemeValue,
@@ -70,7 +71,9 @@
   import DeleteExamDialog from "$lib/components/delete-exam-dialog.svelte";
   import ExamHeader from "$lib/components/exam-header.svelte";
   import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
-  import ExamGradingParams from "$lib/components/exam-grading-params.svelte";
+  import ExamGradingCompactRow from "$lib/components/exam-grading-compact-row.svelte";
+  import GradeKeyPanel from "$lib/components/grade-key-panel.svelte";
+  import type { GradeKeyTableRow } from "$lib/components/grade-key-table.svelte";
   import ExamStatisticsCards from "$lib/components/exam-statistics-cards.svelte";
   import ExamKpiStrip from "$lib/components/exam-kpi-strip.svelte";
   import GradeDistributionDotPlot from "$lib/components/grade-distribution-dot-plot.svelte";
@@ -82,6 +85,7 @@
   import { Input } from "$lib/components/ui/input/index.js";
   import { Label } from "$lib/components/ui/label/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
+  import * as Sheet from "$lib/components/ui/sheet/index.js";
   import { Textarea } from "$lib/components/ui/textarea/index.js";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import {
@@ -102,6 +106,7 @@
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
+  import XIcon from "@lucide/svelte/icons/x";
 
   /** Wählbare Leistungsarten — konfigurierbar (exam_kinds), geladen via listExamKinds. */
   let examKinds = $state<ExamKind[]>([]);
@@ -330,6 +335,13 @@
   // Welches Schwellenfeld zuletzt eine ungültige Eingabe enthielt.
   let keyThresholdInvalid = $state<"grade1" | "grade6" | null>(null);
 
+  // Notenschlüssel-Panel (neben dem Punkteraster): reiner UI-Zustand, keine Persistenz,
+  // initial geschlossen. Wide: aside-Panel (sticky); schmal (matchMedia unter dem
+  // Breakpoint): Sheet-Fallback mit demselben Panel-Inhalt (grade-key-panel.svelte).
+  let keyPanelOpen = $state(false);
+  const KEY_PANEL_BREAKPOINT_PX = 1100;
+  let narrowWindow = $state(false);
+
   // Aufgaben-Dialog (anlegen/bearbeiten) und Lösch-Bestätigung.
   let taskDialogOpen = $state(false);
   let taskDialogMode = $state<"create" | "edit">("create");
@@ -358,6 +370,20 @@
   let exportBusy = $state(false);
 
   const assessmentId = $derived(Number(page.params.id));
+
+  // Breakpoint-Wächter für das Notenschlüssel-Panel (Sheet-Fallback bei schmalem Fenster).
+  $effect(() => {
+    const mq = window.matchMedia(`(max-width: ${KEY_PANEL_BREAKPOINT_PX - 1}px)`);
+    const update = () => (narrowWindow = mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  });
+  // Panel beim Wechsel der Leistung schließen (assessmentId ist die Route-Dependency).
+  $effect(() => {
+    void assessmentId;
+    keyPanelOpen = false;
+  });
   const tasks = $derived(overview?.tasks ?? []);
   // Schülerzeilen im gewählten Namensmodus sortiert (deutsche Collation; Backend-Reihenfolge ist nur ASCII-NOCASE).
   const nameMode = $derived<NameDisplayMode>(appSettings.nameDisplayMode);
@@ -390,15 +416,19 @@
       ? avgRowsSorted.filter((r) => !batchCaptured.has(r.student_id)).map((r) => r.student_id)
       : [],
   );
-  // Effektive Schwellentabelle der Leistung (pro-Leistungs-Overrides bei 'points' + 'grade').
+  // Effektive Schwellentabelle der Leistung (pro-Leistungs-Overrides bei 'points', für
+  // BEIDE Schema-Kinds — die Feldnamen grade1_from/grade6_upto sind historisch und meinen
+  // die Best/Worst-Anker „Beste Note ab X %“ / „Schlechteste Note bis Y %“).
   const effectiveSchemeThresholds = $derived(
-    overview && overview.scheme.kind === "grade"
+    overview
       ? effectiveThresholds(overview.scheme, overview.grade1_from, overview.grade6_upto)
-      : (overview?.scheme.thresholds ?? []),
+      : [],
   );
-  // Effektive Benotungsschwellen („1 ab X %“, „6 bis Y %“) für Anzeige/Dialog-Vorbelegung.
+  // Effektive Benotungsschwellen („Beste Note ab X %“, „Schlechteste Note bis Y %“) für
+  // Anzeige/Dialog-Vorbelegung — für BEIDE Schema-Kinds (Reihenfolge kind-abhängig,
+  // beste Stufe zuerst, siehe bestWorstValues).
   const effectiveBoundaries = $derived(
-    overview && overview.scheme.kind === "grade"
+    overview
       ? effectiveGradeThresholdsLocal(overview.scheme, overview.grade1_from, overview.grade6_upto)
       : null,
   );
@@ -540,24 +570,13 @@
     overview?.rows.reduce((acc, r) => acc + r.points.filter((p) => p !== null).length, 0) ?? null,
   );
 
-  /** Eine Zeile der Notenschlüssel-Tabelle (expandierter Collapsible-Bereich in der Bewertungsparameter-Card). */
-  interface ThresholdTableRow {
-    /** Anzeige der Note/des Notenwerts (z. B. „1,0“). */
-    label: string;
-    /** Schwellwert in Prozent (Backend-Wert, unverändert). */
-    minPercent: number;
-    /** Schwellwert in Punkten: Prozentanteil × Summe der Aufgaben-Maxima (reine Anzeige). */
-    points: number;
-    /** Letzte (schlechteste) Zeile — Anzeige „bis …“ statt „ab …“. */
-    isLast: boolean;
-    /** Schüler mit genau diesem Notenschritt (aus dem bestehenden Notenspiegel). */
-    students: number;
-  }
+  // Eine Zeile der Notenschlüssel-Tabelle: Typ GradeKeyTableRow aus
+  // grade-key-table.svelte (eine Quelle für Kompaktzeilen-HoverCard und Panel).
 
   // Notenschlüssel-Tabelle: die effektiven Schwellen (beste Note zuerst) je Notenschritt.
   // Punkte-Spalte = Prozent × Summe der Aufgaben-Maxima — nur Anzeige, keine Neuberechnung
   // der Notenformel; Schüler-Spalte zählt die vorhandenen grades-Zeilen (0,25-stufig).
-  const thresholdTableRows = $derived.by((): ThresholdTableRow[] => {
+  const thresholdTableRows = $derived.by((): GradeKeyTableRow[] => {
     const o = overview;
     if (!o) return [];
     const sorted = [...effectiveSchemeThresholds].sort((a, b) =>
@@ -572,17 +591,21 @@
     }));
   });
 
-  // Erläuterung unter der Notenschlüssel-Tabelle (ersetzt den bisherigen Info-Icon-Tooltip).
-  // Schema-abhängig: beste/schlechteste Stufe und Schrittraster kommen aus dem Schema.
+  // Erläuterung im Info-Tooltip der Kompaktzeile (ersetzt den bisherigen Erklärtext unter
+  // der Tabelle). Schema-abhängig: beste/schlechteste Stufe und Schrittraster kommen aus
+  // dem Schema; die Linearisierung der Schwellen gilt für BEIDE Schema-Kinds (Overrides
+  // sind für beide freigeschaltet). Die Grenzen sind im Notenschlüssel-Panel änderbar.
   const keyExplanation = $derived.by(() => {
     const o = overview;
-    if (!o) return "";
-    if (o.scheme.kind === "grade" && effectiveBoundaries) {
-      const best = formatSchemeValue(o.scheme.kind, o.scheme.min_value);
-      const worst = formatSchemeValue(o.scheme.kind, o.scheme.max_value);
-      return `Die Note wird linear aus der Punktesumme berechnet: ${best} ab ${formatNumDe(effectiveBoundaries[0])} %, ${worst} bis ${formatNumDe(effectiveBoundaries[1])} %. Zwischenwerte in ${formatNumDe(o.scheme.step)}-Schritten. Grenzen sind direkt in diesem Bereich änderbar.`;
-    }
-    return `Die Notenpunkte werden über das Schema „${o.scheme.name}“ aus der Punktesumme berechnet (Prozentanteil → Wert laut Schwellentabelle).`;
+    if (!o || !effectiveBoundaries) return "";
+    const [bestValue, worstValue] = bestWorstValues(
+      o.scheme.kind,
+      o.scheme.min_value,
+      o.scheme.max_value,
+    );
+    const best = formatSchemeValue(o.scheme.kind, bestValue);
+    const worst = formatSchemeValue(o.scheme.kind, worstValue);
+    return `Der Notenwert wird linear aus der Punktesumme berechnet: ${best} ab ${formatNumDe(effectiveBoundaries[0])} %, ${worst} bis ${formatNumDe(effectiveBoundaries[1])} %. Zwischenwerte in ${formatNumDe(o.scheme.step)}-Schritten. Grenzen sind direkt im Notenschlüssel-Panel änderbar.`;
   });
 
   // Mapping zwischen den number|null-IDs und den string-Werten der Selects (UI-Grenze).
@@ -709,7 +732,8 @@
   /**
    * Notenwert aus der Punktsumme — gespiegelt zu scheme_value_for_sum_thresholds in
    * src-tauri/src/commands/mod.rs: Prozentanteil (Summe / Nenner) -> Wert über die
-   * EFFEKTIVE Schwellentabelle (overview.scheme + pro-Leistungs-Overrides bei 'grade').
+   * EFFEKTIVE Schwellentabelle (overview.scheme + pro-Leistungs-Overrides bei 'points',
+   * für beide Schema-Kinds).
    * Nenner ist immer die Summe der Aufgaben-Maxima (tasksMaxSum).
    */
   function schemeValueForSumLocal(sum: number): number | null {
@@ -1121,13 +1145,14 @@
   // ---------- Notenschlüssel ----------
 
   /** Schwellen-Entwürfe aus der Leistung vorbelegen: gespeicherter Override, sonst
-   *  Schema-Default der Klasse (effektive Werte). */
+   *  Schema-Default der Klasse (effektive Werte). Für BEIDE Schema-Kinds — die
+   *  Feldnamen grade1_from/grade6_upto meinen die Best/Worst-Anker (historisch). */
   function syncThresholdDrafts(e: Exam) {
     const scheme =
       schemes.find(
         (s) => s.id === allClasses.find((c) => c.id === e.class_id)?.grading_scheme_id,
       ) ?? null;
-    if (scheme && scheme.kind === "grade") {
+    if (scheme) {
       const [d1, d6] = schemeGradeBoundaries(scheme);
       keyGrade1Draft = e.grade1_from ?? d1;
       keyGrade6Draft = e.grade6_upto ?? d6;
@@ -1147,11 +1172,12 @@
   /** Speichert die Schwellen („Beste Note ab“ / „Schlechteste Note bis“) per onBlur der
    *  Inline-Felder (leer = Schema-Default). Idempotent: unveränderte effektive Werte lösen
    *  keinen Schreibzugriff aus. Speichert über updateExam (wie der Bearbeiten-Dialog) —
-   *  das Backend berechnet die Noten in derselben Transaktion neu. */
+   *  das Backend berechnet die Noten in derselben Transaktion neu. Gilt für BEIDE
+   *  Schema-Kinds (Backend-Freischaltung aus Session 1; Feldnamen historisch). */
   async function handleThresholdCommit() {
     const current = assessment;
     const o = overview;
-    if (!current || !o || o.scheme.kind !== "grade") return;
+    if (!current || !o) return;
     if (keyThresholdInvalid === "grade1") {
       keyError = "„Beste Note ab“ muss eine Zahl zwischen 0 und 100 sein (im Punkt-Modus: 0 bis Summe der Aufgaben-Maxima).";
       resetThresholdDrafts();
@@ -1781,30 +1807,32 @@
       </div>
     </section>
 
-    <!-- KPI-Karten: sieben Kennzahlen, schema-agnostisch aus den vorhandenen Noten
-         berechnet (computeGradeKpis) — konsistent zu „Mitgeschrieben“. -->
+    <!-- KPI-Karten: fünf Kennzahlen, schema-agnostisch aus den vorhandenen Noten
+         berechnet (computeGradeKpis) — konsistent zu „Mitgeschrieben“. „Note bei 50 %“
+         und „Maximalpunktzahl“ sind in die Kompaktzeile unten gewandert. -->
     <ExamStatisticsCards
       {kpis}
       scheme={overview?.scheme ?? null}
-      maxPoints={tasksMaxSum > 0 ? tasksMaxSum : null}
-      gradeAtHalfPoints={overview?.grade_at_half_points ?? null}
       loading={overview === null}
     />
   </div>
 
-  <!-- Bewertungsparameter-Card mit Notenschlüssel als Collapsible (initial zugeklappt). -->
-  <ExamGradingParams
-    schemeKind={overview?.scheme.kind ?? "grade"}
-    scheme={overview?.scheme ?? null}
-    tasksMaxSum={tasksMaxSum}
-    {thresholdTableRows}
-    {keyExplanation}
-    bind:grade1Draft={keyGrade1Draft}
-    bind:grade6Draft={keyGrade6Draft}
-    bind:thresholdInvalid={keyThresholdInvalid}
-    {keyError}
-    onThresholdCommit={() => void handleThresholdCommit()}
-  />
+  <!-- Kompaktzeile „Bewertungsparameter“ (ersetzt die einstige Card
+       exam-grading-params.svelte): Schema-Badge, Grenzwert-Badges, die beiden umgezogenen
+       KPIs, Info-Tooltip und der Trigger „Notenschlüssel“ (HoverCard zum Nachschlagen,
+       Klick dockt das Panel an). Steht nur in diesem Points-Zweig der Route — bei
+       'direct'/'average' entfällt der Bereich (dort war die einstige Card ebenfalls
+       nicht sichtbar). -->
+  {#if overview}
+    <ExamGradingCompactRow
+      scheme={overview.scheme}
+      rows={thresholdTableRows}
+      {tasksMaxSum}
+      gradeAtHalfPoints={overview.grade_at_half_points ?? null}
+      {keyExplanation}
+      onOpenKeyPanel={() => (keyPanelOpen = true)}
+    />
+  {/if}
 
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
@@ -1973,6 +2001,18 @@
     </div>
   </section>
 
+  <!-- Punktebereich: CSS-Grid mit Hauptspalte (Punkteraster, minmax(0,1fr)) und optionaler
+       rechter Aside-Spalte (~340 px) für das Notenschlüssel-Panel. Die Aside wird NUR
+       gerendert, wenn das Panel offen ist und das Fenster den Breakpoint überschreitet
+       (schmal -> Sheet-Fallback weiter unten). KEIN items-start: die Aside muss in der
+       Grid-Reihenhöhe gestreckt werden, damit das sticky Element innen scrollend stehen
+       bleiben kann. -->
+  <div
+    class={cn(
+      "grid gap-4",
+      keyPanelOpen && !narrowWindow && "grid-cols-[minmax(0,1fr)_340px]",
+    )}
+  >
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Punkte-Raster">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Punkte-Raster</h2>
@@ -2151,6 +2191,66 @@
       {/if}
     </div>
   </section>
+  {#if overview && keyPanelOpen && !narrowWindow}
+    <!-- Aside des Notenschlüssel-Panels: sticky, bleibt beim Scrollen durch die
+         Schülerzeilen stehen. Close-Button oben rechts. -->
+    <aside aria-label="Notenschlüssel-Panel">
+      <div class="sticky top-4 overflow-hidden rounded-md border bg-background">
+        <div class="flex items-center justify-between border-b px-3 py-2">
+          <h2 class="text-sm font-semibold">Notenschlüssel</h2>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onclick={() => (keyPanelOpen = false)}
+            aria-label="Notenschlüssel-Panel schließen"
+          >
+            <XIcon />
+          </Button>
+        </div>
+        <div class="p-3">
+          <GradeKeyPanel
+            scheme={overview.scheme}
+            rows={thresholdTableRows}
+            {tasksMaxSum}
+            bind:grade1Draft={keyGrade1Draft}
+            bind:grade6Draft={keyGrade6Draft}
+            bind:thresholdInvalid={keyThresholdInvalid}
+            {keyError}
+            onThresholdCommit={() => void handleThresholdCommit()}
+          />
+        </div>
+      </div>
+    </aside>
+  {/if}
+  </div>
+
+  <!-- Sheet-Fallback des Notenschlüssel-Panels für schmale Fenster (Breakpoint in der
+       Route): derselbe Inhalt wie das aside-Panel (grade-key-panel.svelte, keine
+       Duplikate). Der Container wird beim Breakpoint-Wechsel ungemountet — der
+       Panel-Zustand (keyPanelOpen) bleibt dabei erhalten. -->
+  {#if narrowWindow}
+    <Sheet.Root bind:open={keyPanelOpen}>
+      <Sheet.Content side="right" class="w-[400px] sm:max-w-[400px]">
+        <Sheet.Header>
+          <Sheet.Title>Notenschlüssel</Sheet.Title>
+        </Sheet.Header>
+        {#if overview}
+          <div class="px-4 pb-4">
+            <GradeKeyPanel
+              scheme={overview.scheme}
+              rows={thresholdTableRows}
+              {tasksMaxSum}
+              bind:grade1Draft={keyGrade1Draft}
+              bind:grade6Draft={keyGrade6Draft}
+              bind:thresholdInvalid={keyThresholdInvalid}
+              {keyError}
+              onThresholdCommit={() => void handleThresholdCommit()}
+            />
+          </div>
+        {/if}
+      </Sheet.Content>
+    </Sheet.Root>
+  {/if}
   {:else}
   <!-- Kompakter KPI-Streifen (fünf Karten, ohne punktebasierte Karten) für Leistungen
        ohne Aufgaben; schema-agnostisch aus den vorhandenen Noten berechnet (computeGradeKpis). -->

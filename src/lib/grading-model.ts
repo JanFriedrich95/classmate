@@ -109,25 +109,47 @@ export function schemeValueForSumThresholds(
 // ---------- Effektive Benotungsschwellen (pro-Leistungs-Overrides, Migration 0008) ----------
 
 /**
- * Schema-Defaults der Benotungsschwellen eines 'grade'-Schemas als Prozentgrenzen:
- * `[min_percent der besten Note (min_value), min_percent der schlechtesten Note (max_value)]`,
- * also („1 ab X %“, „6 bis Y %“). Gespiegelt zu `scheme_grade_boundaries` in grading.rs.
+ * Beste und schlechteste Stufe eines Schemas in der Aufrufkonvention der
+ * Override-Funktionen (gespiegelt zu `best_worst_values` in grading.rs): erstes
+ * Argument = BESTE Stufe, zweites = SCHLECHTESTE Stufe. Bei 'grade' (kleiner ist besser)
+ * ist das `min_value` die beste Stufe, bei 'points' (größer ist besser) das `max_value` —
+ * die Argumentreihenfolge ist also kind-abhängig vertauscht.
  */
-export function schemeGradeBoundaries(
-  scheme: Pick<GradingScheme, "min_value" | "max_value" | "thresholds">,
+export function bestWorstValues(
+  kind: SchemeKind,
+  minValue: number,
+  maxValue: number,
 ): [number, number] {
-  const find = (target: number) =>
-    scheme.thresholds.find((t) => Math.abs(t.value - target) <= 1e-9)?.min_percent;
-  return [find(scheme.min_value) ?? 100, find(scheme.max_value) ?? 0];
+  return kind === "points" ? [maxValue, minValue] : [minValue, maxValue];
 }
 
 /**
- * Effektive Benotungsschwellen aus Schema + Overrides: `[grade1From, grade6Upto]`.
+ * Schema-Defaults der Benotungsschwellen als Prozentgrenzen in der Aufrufkonvention
+ * „erstes Argument = beste Stufe, zweites = schlechteste Stufe“ (gespiegelt zu
+ * `scheme_grade_boundaries` in grading.rs): bei 'grade' („1 ab X %“, „6 bis Y %“), bei
+ * 'points' („15 ab X %“, „0 bis Y %“). Die DB-Spaltennamen `grade1_from`/`grade6_upto`
+ * sind historisch und meinen für BEIDE Schema-Kinds die Best/Worst-Anker
+ * („Beste Note ab X %“ / „Schlechteste Note bis Y %“). Fehlt die jeweilige Zeile
+ * (fachlich durch die Schema-Validierung ausgeschlossen), greifen die konservativen
+ * Fallbacks (100, 0).
+ */
+export function schemeGradeBoundaries(
+  scheme: Pick<GradingScheme, "kind" | "min_value" | "max_value" | "thresholds">,
+): [number, number] {
+  const find = (target: number) =>
+    scheme.thresholds.find((t) => Math.abs(t.value - target) <= 1e-9)?.min_percent;
+  const [best, worst] = bestWorstValues(scheme.kind, scheme.min_value, scheme.max_value);
+  return [find(best) ?? 100, find(worst) ?? 0];
+}
+
+/**
+ * Effektive Benotungsschwellen aus Schema + Overrides: `[Best-Anker, Worst-Anker]`
+ * („Beste Note ab X %“, „Schlechteste Note bis Y %“; bei 'grade': „1 ab“ / „6 bis“).
  * null (oder nicht-endlich) fällt auf den Schema-Default zurück — gespiegelt zu
  * `effective_grade_thresholds` in grading.rs.
  */
 export function effectiveGradeThresholds(
-  scheme: Pick<GradingScheme, "min_value" | "max_value" | "thresholds">,
+  scheme: Pick<GradingScheme, "kind" | "min_value" | "max_value" | "thresholds">,
   grade1From: number | null,
   grade6Upto: number | null,
 ): [number, number] {
@@ -140,12 +162,14 @@ export function effectiveGradeThresholds(
 
 /**
  * Effektive Schwellentabelle aus Schema + Overrides: Die Schema-Tabelle wird linear auf die
- * effektiven Grenzen reskaliert (beste Note auf grade1From, schlechteste auf grade6Upto).
- * Ohne Override ist das Ergebnis exakt die Schema-Tabelle — gespiegelt zu
- * `effective_thresholds` in grading.rs.
+ * effektiven Grenzen reskaliert — die SCHLECHTESTE Stufe liegt auf dem Worst-Anker
+ * (`grade6_upto`), die BESTE Stufe auf dem Best-Anker (`grade1_from`), die Zwischenstufen
+ * behalten ihre relative Position. Gilt für BEIDE Schema-Kinds (die Argumentreihenfolge
+ * von `schemeGradeBoundaries` ist kind-abhängig); ohne Override ist das Ergebnis exakt
+ * die Schema-Tabelle — gespiegelt zu `effective_thresholds` in grading.rs.
  */
 export function effectiveThresholds(
-  scheme: Pick<GradingScheme, "min_value" | "max_value" | "thresholds">,
+  scheme: Pick<GradingScheme, "kind" | "min_value" | "max_value" | "thresholds">,
   grade1From: number | null,
   grade6Upto: number | null,
 ): { value: number; min_percent: number }[] {
