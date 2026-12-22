@@ -100,10 +100,13 @@
   let text6 = $state("");
   let fieldInvalid1 = $state(false);
   let fieldInvalid6 = $state(false);
-  // Slider-Positionen (number; null-Drafts zeigt der Slider auf der Default-Position).
-  // Die Positionen sind in der AKTIVEN Einheit (Prozent oder Punkte).
-  let slider1 = $state(0);
-  let slider6 = $state(0);
+  // Slider-Positionen werden ABgeleitet (keine eigene State, keine Follow-Effekte):
+  // WICHTIG — bits-ui snappt Off-Grid-Werte beim Setzen und feuert dabei
+  // onValueChange (Snap-Write-Back). Das würde die Drafts bei Einheitenwechsel
+  // oder Draft-Updates verändern (z. B. 96 % -> 15,36 P off-grid -> Snap 15,5 ->
+  // Draft 96,875 -> Preview-Neulauf). Darum: einseitig als `value` übergeben,
+  // ausschließlich on-grid Werte (Vielfache von SLIDER_STEP).
+  const SLIDER_STEP = 0.5;
 
   // ---------- Einheit der Schwellen (Tab über den Slidern) ----------
   // Sitzungspräferenz (wie im früheren grade-threshold-fields). Die Drafts bleiben
@@ -149,6 +152,16 @@
   const defaults = $derived(schemeGradeBoundaries(scheme));
   const default1 = $derived(defaults[0]);
   const default6 = $derived(defaults[1]);
+
+  // Slider-Werte: in der aktiven Einheit, auf das Step-Raster gesnappt (on-grid,
+  // siehe Kommentar zu SLIDER_STEP oben). Letzter Step <= sliderMax.
+  const sliderMax = $derived(activeMode === "points" ? tasksMaxSum : 100);
+  const sliderMaxStep = $derived(Math.floor(sliderMax / SLIDER_STEP + 1e-9) * SLIDER_STEP);
+  function snapSlider(v: number): number {
+    return Math.min(sliderMaxStep, Math.max(0, Math.round(v / SLIDER_STEP) * SLIDER_STEP));
+  }
+  const sliderValue1 = $derived(snapSlider(toDisplay(grade1Draft ?? default1)));
+  const sliderValue6 = $derived(snapSlider(toDisplay(grade6Draft ?? default6)));
   // Effektive Draft-Anker (null/nicht-endlich fallen auf den Schema-Default zurück).
   const effectiveDrafts = $derived(effectiveGradeThresholds(scheme, grade1Draft, grade6Draft));
   // Persistierte effektive Anker (kompakte Zeile im zugeklappten Zustand).
@@ -187,16 +200,6 @@
     fieldInvalid1 = false;
     fieldInvalid6 = false;
   }
-
-  // Slider folgt den Drafts (null -> Default-Position) in der aktiven Einheit;
-  // läuft auch bei Einheiten-/Nenner-Wechsel mit (toDisplay liest activeMode).
-  // Nutzer-Drags schreiben über bind:value + onValueChange zurück in die Drafts.
-  $effect(() => {
-    slider1 = toDisplay(grade1Draft ?? default1);
-  });
-  $effect(() => {
-    slider6 = toDisplay(grade6Draft ?? default6);
-  });
 
   // Einheiten- oder Nenner-Wechsel: beide Feldtexte aus den Drafts neu anzeigen
   // (umgerechnet in die andere Einheit). Die Drafts selbst bleiben unverändert
@@ -264,8 +267,12 @@
     }
   }
 
-  /** Slider-Wert (aktive Einheit) -> Draft (Prozent) + Feldtext in der aktiven Einheit. */
+  /** Slider-Wert (aktive Einheit) -> Draft (Prozent) + Feldtext in der aktiven Einheit.
+   *  Echo-Guard: Events, die dem aktuellen Anzeigewert entsprechen, sind No-ops
+   *  (programmatische Updates) und verändern keine Drafts. */
   function onSliderChange(which: 1 | 6, v: number) {
+    const current = toDisplay(which === 1 ? (grade1Draft ?? default1) : (grade6Draft ?? default6));
+    if (Math.abs(v - current) < 1e-9) return;
     const percent = toPercent(v);
     if (percent === null) return;
     if (which === 1) {
@@ -474,11 +481,11 @@
       </div>
       <div class="flex items-center gap-2">
         <Slider
-          bind:value={slider1}
+          value={sliderValue1}
           onValueChange={(v) => onSliderChange(1, v)}
           min={0}
-          max={activeMode === "points" ? tasksMaxSum : 100}
-          step={0.5}
+          max={sliderMax}
+          step={SLIDER_STEP}
           class="flex-1"
           thumbLabel={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
           aria-label={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
@@ -510,11 +517,11 @@
       </div>
       <div class="flex items-center gap-2">
         <Slider
-          bind:value={slider6}
+          value={sliderValue6}
           onValueChange={(v) => onSliderChange(6, v)}
           min={0}
-          max={activeMode === "points" ? tasksMaxSum : 100}
-          step={0.5}
+          max={sliderMax}
+          step={SLIDER_STEP}
           class="flex-1"
           thumbLabel={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}
           aria-label={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}

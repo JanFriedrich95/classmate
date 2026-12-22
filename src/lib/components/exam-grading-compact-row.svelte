@@ -9,6 +9,7 @@
   } from "$lib/components/grade-key-table.svelte";
   import { Badge } from "$lib/components/ui/badge/index.js";
   import { Button } from "$lib/components/ui/button/index.js";
+  import { ButtonGroup } from "$lib/components/ui/button-group/index.js";
   import * as Popover from "$lib/components/ui/popover/index.js";
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
@@ -27,11 +28,12 @@
    * sichtbar, da sie im Points-Zweig der Route stand).
    *
    * Drop-over (Popover, Klick auf den Trigger — ersetzt die einstige HoverCard):
-   * zeigt den Notenschlüssel (grade-key-table) zum Nachschlagen und einen Pin-Button,
-   * der das Notenschlüssel-Panel neben der Punktetabelle andockt (bzw. das Sheet bei
-   * schmalem Fenster). Der Trigger zeigt den Panel-Status als Active-State
-   * (secondary). Der Adjuster mit Live-Preview (preview_exam_thresholds) liegt im
-   * Panel (grade-key-adjuster.svelte).
+   * zeigt den Notenschlüssel (grade-key-table) zum Nachschlagen und einen Pin-Button.
+   * Die Trigger bilden eine ButtonGroup mit einem zweiten Pin-Icon-Button, der das
+   * Notenschlüssel-Panel DIREKT neben der Punktetabelle andockt (bzw. das Sheet bei
+   * schmalem Fenster) — ganz ohne Drop-over. Trigger zeigen den Panel-Status als
+   * Active-State (secondary). Der Adjuster mit Live-Preview (preview_exam_thresholds)
+   * liegt im Panel (grade-key-adjuster.svelte).
    */
   let {
     /** Notenschema der Klasse (Name-Badge, Formatierung + Farbskala der KPIs). */
@@ -110,45 +112,58 @@
     <Tooltip.Content side="top" class="max-w-xs text-left">{keyExplanation}</Tooltip.Content>
   </Tooltip.Root>
   <div class="ml-auto">
-    <Popover.Root bind:open={dropOverOpen}>
-      <Popover.Trigger>
-        {#snippet child({ props })}
-          <!-- Spread der Trigger-props (enthält den Toggle-onclick des Popovers) —
-               KEIN eigener onclick, sonst würde der Popover-Toggle überschrieben.
-               Active-State (secondary), wenn Drop-over oder Panel offen ist. -->
-          <Button
-            variant={panelOpen || dropOverOpen ? "secondary" : "ghost"}
-            size="sm"
-            {...props}
-            aria-label="Notenschlüssel: Tabelle anzeigen, Panel über Pin-Button anpinnen"
-          >
-            Notenschlüssel
-            <ChevronDownIcon />
-          </Button>
-        {/snippet}
-      </Popover.Trigger>
-      <Popover.Content side="bottom" align="end" class="w-auto gap-2 p-2">
-        <!-- Scroll-Gebiet mit max-h + overflow-auto am SELBEN Element (zuverlässig);
-             keine bits-ui ScrollArea (Viewport braucht definite Höhe). -->
-        <div class="max-h-80 overflow-y-auto">
-          <GradeKeyTable {rows} {tasksMaxSum} />
-        </div>
-        <div class="flex flex-col gap-2 border-t pt-2">
-          <p class="text-xs text-muted-foreground">
-            Nach dem Anpinnen lässt sich der Schlüssel im Panel bearbeiten.
-          </p>
-          <div class="flex justify-end">
+    <!-- ButtonGroup: Haupt-Button öffnet das Drop-over (Tabelle + Hinweis + Pin),
+         der Pin-Icon-Button daneben pinnnt DIREKT ohne Drop-over. -->
+    <ButtonGroup>
+      <Popover.Root bind:open={dropOverOpen}>
+        <Popover.Trigger>
+          {#snippet child({ props })}
+            <!-- Spread der Trigger-props (enthält den Toggle-onclick des Popovers) —
+                 KEIN eigener onclick, sonst würde der Popover-Toggle überschrieben.
+                 Active-State (secondary), wenn Drop-over oder Panel offen ist. -->
             <Button
+              variant={panelOpen || dropOverOpen ? "secondary" : "ghost"}
               size="sm"
-              variant="outline"
-              onclick={pinPanel}
-              aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
+              {...props}
+              aria-label="Notenschlüssel: Tabelle im Drop-over anzeigen"
             >
-              <PinIcon /> Anpinnen
+              Notenschlüssel
+              <ChevronDownIcon />
             </Button>
+          {/snippet}
+        </Popover.Trigger>
+        <Popover.Content side="bottom" align="end" class="w-auto gap-2 p-2">
+          <!-- Scroll-Gebiet mit max-h + overflow-auto am SELBEN Element (zuverlässig);
+               keine bits-ui ScrollArea (Viewport braucht definite Höhe). -->
+          <div class="max-h-80 overflow-y-auto">
+            <GradeKeyTable {rows} {tasksMaxSum} />
           </div>
-        </div>
-      </Popover.Content>
-    </Popover.Root>
+          <div class="flex flex-col gap-2 border-t pt-2">
+            <p class="text-xs text-muted-foreground">
+              Nach dem Anpinnen lässt sich der Schlüssel im Panel bearbeiten.
+            </p>
+            <div class="flex justify-end">
+              <Button
+                size="sm"
+                variant="outline"
+                onclick={pinPanel}
+                aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
+              >
+                <PinIcon /> Anpinnen
+              </Button>
+            </div>
+          </div>
+        </Popover.Content>
+      </Popover.Root>
+      <Button
+        variant={panelOpen ? "secondary" : "ghost"}
+        size="sm"
+        onclick={onPinPanel}
+        aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
+        title="Notenschlüssel direkt anpinnen (ohne Drop-over)"
+      >
+        <PinIcon />
+      </Button>
+    </ButtonGroup>
   </div>
 </div>
