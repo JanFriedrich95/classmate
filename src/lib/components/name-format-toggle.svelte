@@ -1,39 +1,33 @@
 <script lang="ts">
   import { appSettings } from "$lib/app-settings.svelte.js";
-  import { cn } from "$lib/utils.js";
   import type { NameDisplayMode } from "$lib/utils/student-name.js";
+  import ArrowLeftRightIcon from "@lucide/svelte/icons/arrow-left-right";
 
-  /** Wählbare Namensformate für Anzeige und Sortierung (persistiert über appSettings).
-   *  Gekürzte Labels halten den Toggle schmal; die vollen Formate stehen in title/
-   *  aria-label (Intuitivität über Tooltip und Screenreader). */
-  const options: { value: NameDisplayMode; label: string; title: string }[] = [
-    { value: "firstLast", label: "Vor … Nach", title: "Vorname zuerst: Vorname Nachname" },
-    { value: "lastFirst", label: "Nach … Vor", title: "Nachname zuerst: Nachname, Vorname" },
-  ];
-
+  /** Namensformat-Umschalter (persistiert über appSettings): EIN Icon-Button mit
+   *  Tausch-Pfeilen, der zwischen den beiden Reihenfolgen umschaltet. Es gibt
+   *  kein universelles Icon für „Vorname/Nachname" — deshalb wird der Vorgang
+   *  (Reihenfolge tauschen) statt der Namen symbolisiert. Der Tooltip und
+   *  aria-label zeigen das aktive Format und die Aktion. */
   const nameMode = $derived<NameDisplayMode>(appSettings.nameDisplayMode);
+
+  const modeLabel = $derived(
+    nameMode === "firstLast" ? "Vorname Nachname" : "Nachname, Vorname",
+  );
+  const nextMode = $derived<NameDisplayMode>(
+    nameMode === "firstLast" ? "lastFirst" : "firstLast",
+  );
+
+  function toggle() {
+    appSettings.nameDisplayMode = nextMode;
+  }
 </script>
 
-<div
-  class="inline-flex items-center rounded-md border bg-background p-0.5"
-  role="group"
-  aria-label="Namensformat"
+<button
+  type="button"
+  onclick={toggle}
+  aria-label={`Namensanzeige: ${modeLabel} — klicken zum Wechseln`}
+  title={`Namensanzeige: ${modeLabel} — klicken zum Wechseln`}
+  class="inline-flex size-8 items-center justify-center rounded-md border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
 >
-  {#each options as option (option.value)}
-    <button
-      type="button"
-      aria-pressed={nameMode === option.value}
-      aria-label={option.title}
-      title={option.title}
-      class={cn(
-        "rounded-[min(var(--radius-md),8px)] px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
-        nameMode === option.value
-          ? "bg-primary text-primary-foreground"
-          : "text-muted-foreground hover:bg-muted hover:text-foreground",
-      )}
-      onclick={() => (appSettings.nameDisplayMode = option.value)}
-    >
-      {option.label}
-    </button>
-  {/each}
-</div>
+  <ArrowLeftRightIcon class="size-4" />
+</button>
