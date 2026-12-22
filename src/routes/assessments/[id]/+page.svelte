@@ -40,6 +40,7 @@
   } from "$lib/ipc";
   import { dragHandle, dragHandleZone, type DndEvent } from "svelte-dnd-action";
   import { flip } from "svelte/animate";
+  import { fly } from "svelte/transition";
   import { handleGridKeydown } from "$lib/grid-navigation.js";
   import { quarterChars } from "$lib/quarter-chars.svelte.js";
   import { formatDateDe as formatDate } from "$lib/date-format.js";
@@ -72,6 +73,7 @@
   import ExamHeader from "$lib/components/exam-header.svelte";
   import QuickTimeEntrySheet from "$lib/components/time/quick-time-entry-sheet.svelte";
   import ExamGradingCompactRow from "$lib/components/exam-grading-compact-row.svelte";
+  import GradeKeyAdjuster from "$lib/components/grade-key-adjuster.svelte";
   import GradeKeyPanel from "$lib/components/grade-key-panel.svelte";
   import {
     buildGradeKeyRows,
@@ -109,7 +111,6 @@
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
-  import XIcon from "@lucide/svelte/icons/x";
 
   /** Wählbare Leistungsarten — konfigurierbar (exam_kinds), geladen via listExamKinds. */
   let examKinds = $state<ExamKind[]>([]);
@@ -328,15 +329,19 @@
   let percentTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Notenschlüssel-Panel (neben dem Punkteraster): reiner UI-Zustand, keine Persistenz,
-  // initial geschlossen. Wide: aside-Panel (sticky); schmal (matchMedia unter dem
+  // initial geschlossen. Wide: aside-Panel (slide-in von rechts, Card füllt die
+  // Grid-Reihenhöhe des Punkterasters mit Minimum); schmal (matchMedia unter dem
   // Breakpoint): Sheet-Fallback mit demselben Panel-Inhalt (grade-key-panel.svelte).
-  // Die Anker-Drafts mit Live-Preview liegen im Adjuster (grade-key-adjuster.svelte).
+  // Der Adjuster („Anpassen“) ist IMMER sichtbar im Hauptbereich über dem Raster
+  // (keyAdjusterOpen); seine projizierten Tabellenzeilen speisen das Panel über
+  // keyPreviewRows.
   let keyPanelOpen = $state(false);
   const KEY_PANEL_BREAKPOINT_PX = 1100;
   let narrowWindow = $state(false);
+  let keyAdjusterOpen = $state(false);
+  let keyPreviewRows = $state<GradeKeyTableRow[] | null>(null);
   // Referenz auf den Punktebereich (Grid mit Punkteraster + aside), damit das Panel
-  // beim Öffnen sanft in den View gescrollt werden kann — der Trigger steht oben
-  // unter den KPIs, das andockende Panel further unten neben dem Punkteraster.
+  // beim Öffnen sanft in den View gescrollt werden kann.
   let pointsGridRef = $state<HTMLDivElement | null>(null);
 
   // Aufgaben-Dialog (anlegen/bearbeiten) und Lösch-Bestätigung.
@@ -382,16 +387,24 @@
     keyPanelOpen = false;
   });
 
-  /** Öffnet das Notenschlüssel-Panel (z. B. per Pin-Button im Drop-over der
-   *  Kompaktzeile). Idempotent. Beim Öffnen im breiten Fenster wird der Punktebereich
-   *  sanft in den View gescrollt, damit der Andock-Ort (aside neben dem Punkteraster)
-   *  sichtbar wird; schmal ist das Sheet modal und erscheint sofort (kein Scrollen). */
+  /** Öffnet das Notenschlüssel-Panel. Idempotent. Beim Öffnen im breiten Fenster wird
+   *  der Punktebereich sanft in den View gescrollt; schmal ist das Sheet modal und
+   *  erscheint sofort (kein Scrollen). */
   function openKeyPanel() {
     if (keyPanelOpen) return;
     keyPanelOpen = true;
     if (!narrowWindow) {
       pointsGridRef?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
+  }
+
+  /** Panel-Toggle (ButtonGroup-Icon in der Kompaktzeile): öffnen oder schließen. */
+  function toggleKeyPanel() {
+    if (keyPanelOpen) {
+      keyPanelOpen = false;
+      return;
+    }
+    openKeyPanel();
   }
   const tasks = $derived(overview?.tasks ?? []);
   // Schülerzeilen im gewählten Namensmodus sortiert (deutsche Collation; Backend-Reihenfolge ist nur ASCII-NOCASE).
@@ -1945,14 +1958,29 @@
     </div>
   </section>
 
+  <!-- Adjuster „Anpassen“ IMMER sichtbar (unabhängig vom Panel-Zustand): eingeklappt
+       die kompakte Anker-Zeile mit „Anpassen“-Button, aufgeklappt Slider + Live-Preview
+       (Dot-Plot). Die projizierten Tabellenzeilen speisen das Panel über
+       keyPreviewRows (null = persistierte Zeilen). -->
+  {#if overview && assessment}
+    <GradeKeyAdjuster
+      exam={assessment}
+      scheme={overview.scheme}
+      {tasksMaxSum}
+      currentCounts={gradeBuckets}
+      onApply={handleAnchorApply}
+      bind:open={keyAdjusterOpen}
+      bind:previewRows={keyPreviewRows}
+    />
+  {/if}
+
   <!-- Kompaktzeile „Bewertungsparameter“ (ersetzt die einstige Card
        exam-grading-params.svelte): Schema-Badge, Grenzwert-Badges, die beiden umgezogenen
-       KPIs, Info-Tooltip und der Trigger „Notenschlüssel“ (ButtonGroup: Drop-over mit
-       Tabelle + Pin-Button, der das Panel andockt). Steht ABSICHTLICH direkt über dem
-       Punkteraster (unter der Aufgaben-Card), damit Trigger und angedocktes Panel
-       räumlich zusammengehören — das Anpinnen passiert genau dort, wo das Panel
-       erscheint. Nur in diesem Points-Zweig der Route — bei 'direct'/'average'
-       entfällt der Bereich (dort war die einstige Card ebenfalls nicht sichtbar). -->
+       KPIs, Info-Tooltip und die ButtonGroup „Notenschlüssel“ (Drop-over mit Tabelle +
+       Panel-Toggle mit panel-right-Icons). Steht ABSICHTLICH direkt über dem
+       Punkteraster, damit Trigger und angedocktes Panel räumlich zusammengehören.
+       Nur in diesem Points-Zweig der Route — bei 'direct'/'average' entfällt der
+       Bereich (dort war die einstige Card ebenfalls nicht sichtbar). -->
   {#if overview}
     <ExamGradingCompactRow
       scheme={overview.scheme}
@@ -1961,16 +1989,15 @@
       gradeAtHalfPoints={overview.grade_at_half_points ?? null}
       {keyExplanation}
       panelOpen={keyPanelOpen}
-      onPinPanel={openKeyPanel}
+      onTogglePanel={toggleKeyPanel}
     />
   {/if}
 
   <!-- Punktebereich: CSS-Grid mit Hauptspalte (Punkteraster, minmax(0,1fr)) und optionaler
        rechter Aside-Spalte (~340 px) für das Notenschlüssel-Panel. Die Aside wird NUR
        gerendert, wenn das Panel offen ist und das Fenster den Breakpoint überschreitet
-       (schmal -> Sheet-Fallback weiter unten). KEIN items-start: die Aside muss in der
-       Grid-Reihenhöhe gestreckt werden, damit das sticky Element innen scrollend stehen
-       bleiben kann. -->
+       (schmal -> Sheet-Fallback weiter unten). Die aside-Card füllt die Grid-Reihenhöhe
+       (mindestens so hoch wie das Punkteraster, mit Minimum min-h-80) — KEIN sticky. -->
   <div
     bind:this={pointsGridRef}
     class={cn(
@@ -2157,33 +2184,19 @@
     </div>
   </section>
   {#if overview && assessment && keyPanelOpen && !narrowWindow}
-    <!-- Aside des Notenschlüssel-Panels: sticky, bleibt beim Scrollen durch die
-         Schülerzeilen stehen. Close-Button oben rechts. -->
-    <aside aria-label="Notenschlüssel-Panel">
-      <div class="sticky top-4 overflow-hidden rounded-md border bg-background">
-        <div class="flex items-center justify-between border-b px-3 py-2">
+    <!-- Aside des Notenschlüssel-Panels: slide-in von rechts (in:fly). Die Card fills
+         die Grid-Reihenhöhe — mindestens so hoch wie das Punkteraster daneben, mit
+         gesundem Minimum (min-h-80) für wenige Schüler. KEIN Close-Button im Header:
+         schließen erfolgt über den Toggle in der Kompaktzeile. -->
+    <aside aria-label="Notenschlüssel-Panel" in:fly={{ x: 350, duration: 200 }}>
+      <div class="flex h-full min-h-80 flex-col overflow-hidden rounded-md border bg-background">
+        <div class="shrink-0 border-b px-3 py-2">
           <h2 class="text-sm font-semibold">Notenschlüssel</h2>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onclick={() => (keyPanelOpen = false)}
-            aria-label="Notenschlüssel-Panel schließen"
-          >
-            <XIcon />
-          </Button>
         </div>
-        <!-- KEIN Scroll-Wrapper mehr am aside-Panel: Das Panel hat natürliche Höhe
-             (grade-key-panel.svelte scrollt nur die Tabelle intern, max-h-[40vh]),
-             damit der Adjuster mit „Übernehmen“/„Zurücksetzen“ ohne Scrollen
-             erreichbar bleibt. -->
-        <div class="p-3">
+        <div class="min-h-0 flex-1 p-3">
           <GradeKeyPanel
-            scheme={overview.scheme}
-            rows={thresholdTableRows}
+            rows={keyPreviewRows ?? thresholdTableRows}
             {tasksMaxSum}
-            exam={assessment}
-            currentCounts={gradeBuckets}
-            onApply={handleAnchorApply}
           />
         </div>
       </div>
@@ -2198,18 +2211,14 @@
   {#if narrowWindow}
     <Sheet.Root bind:open={keyPanelOpen}>
       <Sheet.Content side="right" class="w-[400px] sm:max-w-[400px]">
-        <Sheet.Header>
+        <Sheet.Header class="shrink-0">
           <Sheet.Title>Notenschlüssel</Sheet.Title>
         </Sheet.Header>
         {#if overview && assessment}
-          <div class="max-h-[calc(100vh-8rem)] overflow-y-auto px-4 pb-4">
+          <div class="min-h-0 flex-1 px-4 pb-4">
             <GradeKeyPanel
-              scheme={overview.scheme}
-              rows={thresholdTableRows}
+              rows={keyPreviewRows ?? thresholdTableRows}
               {tasksMaxSum}
-              exam={assessment}
-              currentCounts={gradeBuckets}
-              onApply={handleAnchorApply}
             />
           </div>
         {/if}

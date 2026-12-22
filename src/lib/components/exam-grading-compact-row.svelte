@@ -14,7 +14,8 @@
   import * as Tooltip from "$lib/components/ui/tooltip/index.js";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import InfoIcon from "@lucide/svelte/icons/info";
-  import PinIcon from "@lucide/svelte/icons/pin";
+  import PanelRightCloseIcon from "@lucide/svelte/icons/panel-right-close";
+  import PanelRightOpenIcon from "@lucide/svelte/icons/panel-right-open";
 
   /**
    * Einzeilige Kompaktzeile „Bewertungsparameter“ unter dem KPI-Block der
@@ -28,12 +29,14 @@
    * sichtbar, da sie im Points-Zweig der Route stand).
    *
    * Drop-over (Popover, Klick auf den Trigger — ersetzt die einstige HoverCard):
-   * zeigt den Notenschlüssel (grade-key-table) zum Nachschlagen und einen Pin-Button.
-   * Die Trigger bilden eine ButtonGroup mit einem zweiten Pin-Icon-Button, der das
-   * Notenschlüssel-Panel DIREKT neben der Punktetabelle andockt (bzw. das Sheet bei
-   * schmalem Fenster) — ganz ohne Drop-over. Trigger zeigen den Panel-Status als
-   * Active-State (secondary). Der Adjuster mit Live-Preview (preview_exam_thresholds)
-   * liegt im Panel (grade-key-adjuster.svelte).
+   * zeigt den Notenschlüssel (grade-key-table) zum Nachschlagen. Die Trigger
+   * bilden eine ButtonGroup: Haupt-Button öffnet das Drop-over, der zweite Button
+   * ist ein TOGGLE für das Notenschlüssel-Panel (Icon panel-right-open beim
+   * geschlossenen, panel-right-close beim offenen Panel) — öffnet/schließt das
+   * Panel neben der Punktetabelle (bzw. das Sheet bei schmalem Fenster) ohne
+   * Drop-over. Der Trigger zeigt den Panel-Status als Active-State (secondary).
+   * Der Adjuster („Anpassen“) ist IMMER sichtbar im Hauptbereich über dem
+   * Punkteraster (Route), nicht im Panel.
    */
   let {
     /** Notenschema der Klasse (Name-Badge, Formatierung + Farbskala der KPIs). */
@@ -46,10 +49,10 @@
     gradeAtHalfPoints,
     /** Erläuterungstext für das Info-Tooltip. */
     keyExplanation,
-    /** Ob das Notenschlüssel-Panel gerade offen ist (Trigger zeigt Active-State). */
+    /** Ob das Notenschlüssel-Panel gerade offen ist (Toggle zeigt Active-State + Icon). */
     panelOpen,
-    /** Pin-Button im Drop-over: Panel (Aside bzw. Sheet) neben der Punktetabelle öffnen. */
-    onPinPanel,
+    /** Toggle im ButtonGroup: Panel (Aside bzw. Sheet) öffnen/schließen. */
+    onTogglePanel,
   }: {
     scheme: GradingScheme | null;
     rows: GradeKeyTableRow[];
@@ -57,17 +60,11 @@
     gradeAtHalfPoints: number | null;
     keyExplanation: string;
     panelOpen: boolean;
-    onPinPanel: () => void;
+    onTogglePanel: () => void;
   } = $props();
 
   // Drop-over (Popover) Offen-Zustand — reine UI, kein Persistieren.
   let dropOverOpen = $state(false);
-
-  /** Pin-Button im Drop-over: Drop-over schließen und das Panel öffnen. */
-  function pinPanel() {
-    dropOverOpen = false;
-    onPinPanel();
-  }
 
   const firstRow = $derived(rows[0]);
   const lastRow = $derived(rows[rows.length - 1]);
@@ -112,8 +109,9 @@
     <Tooltip.Content side="top" class="max-w-xs text-left">{keyExplanation}</Tooltip.Content>
   </Tooltip.Root>
   <div class="ml-auto">
-    <!-- ButtonGroup: Haupt-Button öffnet das Drop-over (Tabelle + Hinweis + Pin),
-         der Pin-Icon-Button daneben pinnnt DIREKT ohne Drop-over. -->
+    <!-- ButtonGroup: Haupt-Button öffnet das Drop-over (nur Tabelle),
+         der Icon-Button daneben ist der PANEL-TOGGLE (panel-right-open/close
+         je Sichtbarkeit) — öffnet/schließt das Panel ohne Drop-over. -->
     <ButtonGroup>
       <Popover.Root bind:open={dropOverOpen}>
         <Popover.Trigger>
@@ -138,31 +136,23 @@
           <div class="max-h-80 overflow-y-auto">
             <GradeKeyTable {rows} {tasksMaxSum} />
           </div>
-          <div class="flex flex-col gap-2 border-t pt-2">
-            <p class="text-xs text-muted-foreground">
-              Nach dem Anpinnen lässt sich der Schlüssel im Panel bearbeiten.
-            </p>
-            <div class="flex justify-end">
-              <Button
-                size="sm"
-                variant="outline"
-                onclick={pinPanel}
-                aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
-              >
-                <PinIcon /> Anpinnen
-              </Button>
-            </div>
-          </div>
         </Popover.Content>
       </Popover.Root>
       <Button
         variant={panelOpen ? "secondary" : "ghost"}
         size="sm"
-        onclick={onPinPanel}
-        aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
-        title="Notenschlüssel direkt anpinnen (ohne Drop-over)"
+        onclick={onTogglePanel}
+        aria-pressed={panelOpen}
+        aria-label={panelOpen
+          ? "Notenschlüssel-Panel schließen"
+          : "Notenschlüssel-Panel neben der Punktetabelle öffnen"}
+        title={panelOpen ? "Panel schließen" : "Panel neben der Punktetabelle andocken"}
       >
-        <PinIcon />
+        {#if panelOpen}
+          <PanelRightCloseIcon />
+        {:else}
+          <PanelRightOpenIcon />
+        {/if}
       </Button>
     </ButtonGroup>
   </div>

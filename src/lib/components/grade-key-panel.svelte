@@ -1,67 +1,37 @@
 <script lang="ts">
-  import type { Exam, GradingScheme } from "$lib/ipc";
   import GradeKeyTable, {
     type GradeKeyTableRow,
   } from "$lib/components/grade-key-table.svelte";
-  import GradeKeyAdjuster from "$lib/components/grade-key-adjuster.svelte";
 
   /**
    * Panel-Inhalt des Notenschlüssels — EINE Inhaltskomponente, ZWEI Container:
-   * das sticky aside-Panel neben dem Punkteraster (breites Fenster) und das Sheet
-   * (side="right", schmales Fenster; Breakpoint und Container liegen in der Route).
+   * das aside-Panel neben dem Punkteraster (breites Fenster) und das Sheet
+   * (side="right", schmales Fenster; Container und Breakpoint in der Route).
    *
-   * Inhalt: die verdichtete Notenschlüssel-Tabelle (grade-key-table) und darunter der
-   * Adjuster (grade-key-adjuster.svelte) für die Anker-Overrides mit Live-Preview
-   * (Teil 3; persistiert über onApply -> updateExam). Solange der Adjuster zugeklappt
-   * ist bzw. keine Preview-Zeilen liefert, zeigt die Tabelle die persistierten Zeilen
-   * (`rows`).
+   * Enthält NUR noch die Notenschlüssel-Tabelle (grade-key-table) in einem
+   * Scroll-Gebiet. Der Adjuster („Anpassen“) liegt seit der Umstellung IMMER
+   * sichtbar im Hauptbereich direkt über dem Punkteraster (Route) — nicht mehr
+   * im Panel. Die projizierten Preview-Zeilen des Adjusters kommen als `rows`
+   * von der Route (keyPreviewRows ?? thresholdTableRows).
    *
-   * Scrollen: Das PANEL selbst scrollt NICHT (natürliche Höhe, kein max-h/overflow) —
-   * nur die TABELLE bekommt ein begrenztes Scroll-Gebiet (max-h + overflow-auto am
-   * selben Element, zuverlässig; keine bits-ui ScrollArea, deren Viewport eine
-   * definite Höhe braucht). So bleibt der Adjuster mit „Übernehmen“/„Zurücksetzen“
-   * direkt unter der Tabelle ohne Scrollen erreichbar. Das Sheet (schmales Fenster)
-   * scrollt stattdessen sein Body (Container in der Route).
+   * Höhe/Scollen: Die Container geben die Höhe vor (aside-Card streckt sich über
+   * die Grid-Reihenhöhe des Punkterasters mit Minimum, Sheet hat definite Höhe).
+   * Daher h-full + flex-1 Scroll-Gebiet — definite Höhen, zuverlässiges Scrollen
+   * (keine bits-ui ScrollArea, deren Viewport eine definite Höhe braucht).
    */
   let {
-    /** Notenschema der Klasse (Anker-Felder, Nenner, Labels). */
-    scheme,
-    /** Zeilen der Notenschlüssel-Tabelle mit den PERSISTIERTEN Ankern (beste Note zuerst). */
+    /** Effektive Tabellenzeilen (Preview-Zeilen des Adjusters, sonst persistiert). */
     rows,
     /** Summe der Aufgaben-Maxima (Nenner für Prozent-/Punkte-Spalte). */
     tasksMaxSum,
-    /** Leistung mit den persistierten Ankern (grade1_from / grade6_upto). */
-    exam,
-    /** Persistierter Notenspiegel als Zähler (Fallback für die Tabellen-Spalte). */
-    currentCounts,
-    /** Persistiert die Anker-Drafts (update_exam-Pfad + Refresh des Aufrufers). */
-    onApply,
   }: {
-    scheme: GradingScheme;
     rows: GradeKeyTableRow[];
     tasksMaxSum: number;
-    exam: Exam;
-    currentCounts: readonly { grade: number; count: number }[];
-    onApply: (grade1From: number | null, grade6Upto: number | null) => Promise<Exam | null>;
   } = $props();
-
-  let adjusterOpen = $state(false);
-  let previewRows = $state<GradeKeyTableRow[] | null>(null);
-  // Preview-Zeilen haben Vorrang, sobald der Adjuster sie liefert.
-  const tableRows = $derived(previewRows ?? rows);
 </script>
 
-<div class="flex flex-col gap-3">
-  <div class="max-h-[40vh] overflow-y-auto">
-    <GradeKeyTable rows={tableRows} {tasksMaxSum} />
+<div class="flex h-full min-h-0 flex-col">
+  <div class="min-h-0 flex-1 overflow-y-auto">
+    <GradeKeyTable {rows} {tasksMaxSum} />
   </div>
-  <GradeKeyAdjuster
-    {exam}
-    {scheme}
-    {tasksMaxSum}
-    {currentCounts}
-    {onApply}
-    bind:open={adjusterOpen}
-    bind:previewRows
-  />
 </div>
