@@ -305,10 +305,30 @@ pub fn value_from_percent(
 
 // ---------- Effektive Benotungsschwellen (pro-Leistungs-Overrides, Migration 0008) ----------
 
-/// Schema-Defaults der Benotungsschwellen eines 'grade'-Schemas als Prozentgrenzen:
-/// `(min_percent der besten Note [min_value], min_percent der schlechtesten Note [max_value])`,
-/// also („1 ab X %“, „6 bis Y %“). Fehlt die jeweilige Zeile (fachlich durch die
-/// Schema-Validierung ausgeschlossen), greifen die konservativen Fallbacks (100, 0).
+/// Beste und schlechteste Stufe eines Schemas in der Aufrufkonvention der
+/// Override-Funktionen (`scheme_grade_boundaries`, `effective_grade_thresholds`,
+/// `effective_thresholds`): erstes Argument = BESTE Stufe, zweites Argument =
+/// SCHLECHTESTE Stufe. Bei 'grade' (kleiner ist besser) ist das `min_value` die beste
+/// Stufe, bei 'points' (größer ist besser) das `max_value` — die Argumentreihenfolge
+/// ist also kind-abhängig vertauscht.
+pub fn best_worst_values(kind: SchemeKind, min_value: f64, max_value: f64) -> (f64, f64) {
+    match kind {
+        SchemeKind::Grade => (min_value, max_value),
+        SchemeKind::Points => (max_value, min_value),
+    }
+}
+
+/// Schema-Defaults der Benotungsschwellen als Prozentgrenzen in der Aufrufkonvention
+/// „erstes Argument = beste Stufe, zweites = schlechteste Stufe“ (siehe
+/// `best_worst_values`): `(min_percent der besten Stufe, min_percent der schlechtesten
+/// Stufe)`, also („Beste Note ab X %“, „Schlechteste Note bis Y %“). Bei 'grade'-Schemata
+/// entspricht das („1 ab X %“, „6 bis Y %“), bei 'points'-Schemata („15 ab X %“, „0 bis Y %“).
+/// Fehlt die jeweilige Zeile (fachlich durch die Schema-Validierung ausgeschlossen),
+/// greifen die konservativen Fallbacks (100, 0).
+///
+/// Hinweis: Die DB-Spaltennamen `exams.grade1_from` / `exams.grade6_upto` sind historisch
+/// (Migration 0008) und meinen für BEIDE Schema-Kinds die Best/Worst-Anker („Beste Note
+/// ab X %“ / „Schlechteste Note bis Y %“).
 pub fn scheme_grade_boundaries(
     min_value: f64,
     max_value: f64,
@@ -327,9 +347,14 @@ pub fn scheme_grade_boundaries(
 }
 
 /// Effektive Benotungsschwellen (Prozent) aus Schema + optionalen pro-Leistungs-Overrides:
-/// Liefert `(grade1_from, grade6_upto)` — „1 ab X %“ und „6 bis Y %“. Ein `None`-Override
+/// Liefert `(anchor_der_besten_Stufe, anchor_der_schlechtesten_Stufe)` — „Beste Note ab
+/// X %“ und „Schlechteste Note bis Y %“ (bei 'grade': „1 ab X %“ / „6 bis Y %“). Die
+/// Argumentreihenfolge folgt `best_worst_values` (beste Stufe zuerst). Ein `None`-Override
 /// (oder ein nicht-endlicher Wert) fällt auf den Schema-Default zurück, damit NULL exakt
 /// „Schema-Default der Klasse“ bedeutet.
+///
+/// Hinweis: Die DB-Spaltennamen `grade1_from` / `grade6_upto` sind historisch und meinen
+/// für BEIDE Schema-Kinds die Best/Worst-Anker.
 pub fn effective_grade_thresholds(
     min_value: f64,
     max_value: f64,
@@ -345,15 +370,22 @@ pub fn effective_grade_thresholds(
 }
 
 /// Effektive Schwellentabelle aus Schema + Overrides: Die Schema-Tabelle wird linear auf
-/// die effektiven Grenzen reskaliert — `max_value` (schlechteste Note) liegt auf `grade6_upto`,
-/// `min_value` (beste Note) auf `grade1_from`, die Zwischenstufen behalten ihre relative
-/// Position. Ohne Override (effektive Grenzen = Schema-Defaults) ist das Ergebnis exakt
-/// die unveränderte Schema-Tabelle, d. h. der Default-Flow bleibt bit-identisch.
+/// die effektiven Grenzen reskaliert — die SCHLECHTESTE Stufe liegt auf dem Worst-Anker
+/// (`grade6_upto`), die BESTE Stufe auf dem Best-Anker (`grade1_from`), die Zwischenstufen
+/// behalten ihre relative Position. Die Argumentreihenfolge folgt `best_worst_values`
+/// (beste Stufe zuerst): bei 'grade' also (min_value, max_value) = („1 ab“, „6 bis“), bei
+/// 'points' vertauscht (max_value, min_value) = („15 ab“, „0 bis“). Ohne Override (effektive
+/// Grenzen = Schema-Defaults) ist das Ergebnis exakt die unveränderte Schema-Tabelle, d. h.
+/// der Default-Flow bleibt bit-identisch — für BEIDE Schema-Kinds.
 ///
-/// Semantik der 'grade'-Schwellen ist die inklusive Regel aus `value_from_percent`
-/// (p >= min_percent): „1 ab X %“ heißt Note 1 für p >= X (exakt an der Grenze),
-/// und „6 bis Y %“ verankert die 6 an der Grenze Y (die 6 greift bis zur reskalierten
-/// Schwelle der nächstbesseren Note, analog zum Schema-Default).
+/// Semantik der Schwellen ist die inklusive Regel aus `value_from_percent`
+/// (p >= min_percent): „Beste Note ab X %“ heißt Beststufe für p >= X (exakt an der
+/// Grenze), und „Schlechteste Note bis Y %“ verankert die schlechteste Stufe an der
+/// Grenze Y (sie greift bis zur reskalierten Schwelle der nächstbesseren Note, analog
+/// zum Schema-Default).
+///
+/// Hinweis: Die DB-Spaltennamen `grade1_from` / `grade6_upto` sind historisch und meinen
+/// für BEIDE Schema-Kinds die Best/Worst-Anker.
 pub fn effective_thresholds(
     min_value: f64,
     max_value: f64,
@@ -762,6 +794,15 @@ mod tests {
     }
 
     #[test]
+    fn best_worst_values_orders_by_kind() {
+        // Aufrufkonvention der Override-Funktionen: erst BESTE, dann SCHLECHTESTE Stufe.
+        // 'grade' (kleiner ist besser): beste Stufe = min_value, schlechteste = max_value.
+        assert_eq!(best_worst_values(SchemeKind::Grade, 1.0, 6.0), (1.0, 6.0));
+        // 'points' (größer ist besser): beste Stufe = max_value, schlechteste = min_value.
+        assert_eq!(best_worst_values(SchemeKind::Points, 0.0, 15.0), (15.0, 0.0));
+    }
+
+    #[test]
     fn effective_grade_thresholds_falls_back_to_scheme_defaults() {
         let t = noten_thresholds();
         // Ohne Override exakt die Schema-Defaults.
@@ -798,7 +839,8 @@ mod tests {
             assert_eq!(v, ev);
             assert!((p - ep).abs() < 1e-12, "Abweichung bei v={v}: {p} vs {ep}");
         }
-        // Punktetabelle ebenso identisch (dort sind Overrides fachlich nicht vorgesehen).
+        // Punktetabelle ebenso bit-identisch (Overrides wirken für beide Kinds, ohne
+        // Override bleibt der Default-Flow unverändert).
         let kmk = kmk_thresholds();
         let eff_kmk = effective_thresholds(0.0, 15.0, &kmk, None, None);
         for ((v, p), (ev, ep)) in kmk.iter().zip(eff_kmk.iter()) {

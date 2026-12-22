@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::grading::{
-    InputMode, RoundingMode, SchemeKind, average_grade, effective_grade_thresholds,
-    effective_max_points, effective_thresholds, is_valid_scheme_value, percent_from_points,
-    value_from_percent, weight_share, weighted_average,
+    InputMode, RoundingMode, SchemeKind, average_grade, best_worst_values,
+    effective_grade_thresholds, effective_max_points, effective_thresholds,
+    is_valid_scheme_value, percent_from_points, value_from_percent, weight_share, weighted_average,
 };
 use crate::state::AppState;
 use crate::terms::{self, Term, term_of_date};
@@ -254,10 +254,12 @@ pub struct Exam {
     /// Erfassungsmodus (Migration 0008): 'points' = berechnete Leistung aus Punkten,
     /// 'direct' = einfache Leistung mit direkter Noteneingabe im Raster.
     pub input_mode: InputMode,
-    /// Optionale pro-Leistungs-Schwelle „1 ab X %“ (Prozent) — nur bei input_mode 'points'
-    /// mit 'grade'-Schema der Klasse relevant; NULL = Schema-Default der Klasse.
+    /// Optionale pro-Leistungs-Schwelle „Beste Note ab X %“ (Prozent) — bei input_mode
+    /// 'points' für BEIDE Schema-Kinds relevant; NULL = Schema-Default der Klasse.
+    /// Der Feldname ist historisch („1 ab“); bei 'points'-Schemata meint er den Best-Anker.
     pub grade1_from: Option<f64>,
-    /// Optionale pro-Leistungs-Schwelle „6 bis Y %“ (Prozent) — Semantik wie grade1_from.
+    /// Optionale pro-Leistungs-Schwelle „Schlechteste Note bis Y %“ (Prozent) —
+    /// Semantik wie grade1_from (historisch „6 bis“).
     pub grade6_upto: Option<f64>,
 }
 
@@ -353,9 +355,10 @@ pub struct ClassOverviewColumn {
     /// Gesamtpunktzahl der Arbeit — nur noch DTO-Feld (nicht mehr gepflegt); Nenner ist
     /// immer die Summe der Aufgaben-Maxima (effective_max_points).
     pub max_points: Option<f64>,
-    /// Pro-Leistungs-Schwelle „1 ab X %“ (Prozent), nur bei 'points' + 'grade'-Schema.
+    /// Pro-Leistungs-Schwelle „Beste Note ab X %“ (Prozent), bei 'points' für beide
+    /// Schema-Kinds relevant (Feldname historisch „1 ab“).
     pub grade1_from: Option<f64>,
-    /// Pro-Leistungs-Schwelle „6 bis Y %“ (Prozent), Semantik wie grade1_from.
+    /// Pro-Leistungs-Schwelle „Schlechteste Note bis Y %“ (Prozent), Semantik wie grade1_from.
     pub grade6_upto: Option<f64>,
 }
 
@@ -468,8 +471,8 @@ pub struct ExamPointOverview {
     /// Erfassungsmodus (Migration 0008): 'points' = Punkte-Raster, 'direct' = Noteneingabe
     /// im Klassenraster (hier dann ohne Bedeutung für Aufgaben/Punkte).
     pub input_mode: InputMode,
-    /// Gespeicherte pro-Leistungs-Schwellen (NULL = Schema-Defaults), nur bei
-    /// input_mode 'points' + 'grade'-Schema relevant.
+    /// Gespeicherte pro-Leistungs-Schwellen (NULL = Schema-Defaults), bei
+    /// input_mode 'points' für beide Schema-Kinds relevant (Feldnamen historisch).
     pub grade1_from: Option<f64>,
     pub grade6_upto: Option<f64>,
     /// Notenschema der Klasse dieser Leistung (inkl. Schwellen für Anzeige/Notenspiegel).
@@ -481,6 +484,71 @@ pub struct ExamPointOverview {
     /// (Frontend zeigt dann keine Kennzahl bzw. „–“).
     pub grade_at_half_points: Option<f64>,
     pub rows: Vec<ExamPointOverviewRow>,
+}
+
+/// Eine Schüler-Zeile der Schwellen-Vorschau (`preview_exam_thresholds`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamThresholdPreviewRow {
+    pub student_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    /// Summe der ERFASSTEN Punkte über die Aufgaben der Leistung. None, wenn der Schüler
+    /// gar keine Punkte erfasst hat; bei unvollständiger Erfassung nur die Summe der
+    /// vorhandenen Werte (Prozent/Projektion bleiben dann None).
+    pub points_sum: Option<f64>,
+    /// Prozentwert (points_sum / tasks_max_sum * 100); None ohne vollständige Erfassung
+    /// (oder ohne jegliche Punkte) — analog zur Notenberechnung im Recompute-Pfad.
+    pub percent: Option<f64>,
+    /// Aktuell GESPEICHERTE Note aus grades (nicht neu berechnet); None, wenn keine Note
+    /// für diesen Schüler und diese Leistung existiert.
+    pub current_value: Option<f64>,
+    /// Projizierte Note mit den übergebenen Ankern (effektive Schwellentabelle +
+    /// Rundungsmodus des Schemas); None ohne vollständige Punkteerfassung.
+    pub projected_value: Option<f64>,
+}
+
+/// Zähler einer Schema-Stufe im Notenspiegel der Schwellen-Vorschau (alt oder neu).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ExamThresholdPreviewCount {
+    /// Schema-Wert (Stufe), auf aufsteigend nach Schema-Richtung sortiert (beste zuerst).
+    pub value: f64,
+    /// Anzahl der Schüler mit diesem Wert (nur Schüler MIT Wert zählen).
+    pub count: usize,
+}
+
+/// Read-only Vorschau einer Notenschlüssel-Anpassung pro Leistung
+/// (`preview_exam_thresholds`): projizierte Noten, Notenspiegel und Schnitt für die
+/// übergebenen Anker-Overrides, OHNE etwas zu persistieren. Die Anker-Semantik entspricht
+/// dem Persistenzpfad (NULL = Schema-Default; Best/Worst-Anker für beide Schema-Kinds).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExamThresholdPreview {
+    pub exam_id: i64,
+    /// Summe der Maximumpunkte aller Aufgaben (effektiver Nenner der Prozentwerte).
+    pub tasks_max_sum: f64,
+    /// Effektiver Best-Anker nach Schema-Default-Fallback („Beste Note ab X %“;
+    /// historisch Feldname „grade1_from“ / „1 ab“).
+    pub effective_grade1_from: f64,
+    /// Effektiver Worst-Anker nach Schema-Default-Fallback („Schlechteste Note bis Y %“;
+    /// historisch Feldname „grade6_upto“ / „6 bis“).
+    pub effective_grade6_upto: f64,
+    /// Eine Zeile je Schüler der Klasse (Reihenfolge wie in der Punkte-Übersicht).
+    pub rows: Vec<ExamThresholdPreviewRow>,
+    /// Notenspiegel der GESPEICHERTEN Noten (alt): Zähler je Schema-Stufe, beste Stufe
+    /// zuerst; nur Schüler mit einer gespeicherten Note zählen.
+    pub distribution_current: Vec<ExamThresholdPreviewCount>,
+    /// Notenspiegel der PROJIZIERTEN Noten (neu) mit den übergebenen Ankern.
+    pub distribution_projected: Vec<ExamThresholdPreviewCount>,
+    /// Notendurchschnitt der gespeicherten Noten (alt): arithmetisches Mittel der auf das
+    /// Schema-Raster gerundeten Noten — dieselbe Semantik wie der KPI „Notendurchschnitt“
+    /// in exam_statistics (statistics::math::mean über round_to_step-Werten). None ohne
+    /// gespeicherte Noten.
+    pub average_current: Option<f64>,
+    /// Notendurchschnitt der projizierten Noten (neu), gleiche Semantik; None ohne
+    /// projizierte Noten (keine vollständige Punkteerfassung).
+    pub average_projected: Option<f64>,
+    /// Mitgeschrieben-Zähler: Schüler mit einer Punktesumme (mindestens ein erfasster
+    /// Punktewert für diese Leistung).
+    pub mitgeschrieben: usize,
 }
 
 /// Eine anstehende Leistung (Datum heute oder in der Zukunft) für das Dashboard.
@@ -1220,20 +1288,28 @@ fn valid_input_mode(input_mode: Option<String>) -> Result<InputMode, String> {
 }
 
 /// Validiert und normalisiert die pro-Leistungs-Schwellen (Prozent-Overrides) gegen das
-/// Schema der Klasse. Regeln: Overrides werden nur gespeichert, wenn die Leistung im Modus
-/// 'points' ist UND das Schema der Klasse 'grade' ist (bei 'points'-Schemata greifen
-/// sie fachlich nicht); jeder gesetzte Wert muss endlich und in 0..=100 liegen; die
-/// effektiven Grenzen müssen geordnet sein („1 ab“ > „6 bis“); ein Wert, der exakt dem
-/// Schema-Default entspricht, wird zu NULL normalisiert (NULL = Schema-Default).
+/// Schema der Klasse. Regeln: Overrides werden nur gespeichert, wenn die Leistung im
+/// Modus 'points' ist (bei 'direct'/'average' sind sie fachlich nicht relevant); gilt für
+/// BEIDE Schema-Kinds ('grade' und 'points') — die DB-Spaltennamen grade1_from/grade6_upto
+/// sind historisch und meinen die Best/Worst-Anker „Beste Note ab X %“ / „Schlechteste
+/// Note bis Y %“ (siehe grading::best_worst_values). Jeder gesetzte Wert muss endlich
+/// und in 0..=100 liegen; die effektiven Grenzen müssen geordnet sein („Beste Note ab“ >
+/// „Schlechteste Note bis“; bei 'grade'-Schemata „1 ab“ > „6 bis“); ein Wert, der exakt
+/// dem Schema-Default entspricht, wird zu NULL normalisiert (NULL = Schema-Default).
 fn valid_exam_thresholds(
     scheme: &LoadedScheme,
     input_mode: InputMode,
     grade1_from: Option<f64>,
     grade6_upto: Option<f64>,
 ) -> Result<(Option<f64>, Option<f64>), String> {
-    if input_mode != InputMode::Points || scheme.kind != SchemeKind::Grade {
+    if input_mode != InputMode::Points {
         return Ok((None, None));
     }
+    // Feld-Labels je Schema-Kind für die Fehlermeldungen.
+    let (label_best, label_worst) = match scheme.kind {
+        SchemeKind::Grade => ("1 ab", "6 bis"),
+        SchemeKind::Points => ("Beste Note ab", "Schlechteste Note bis"),
+    };
     let valid_percent = |v: Option<f64>, label: &str| -> Result<Option<f64>, String> {
         match v {
             Some(p) if !p.is_finite() || !(0.0..=100.0).contains(&p) => Err(format!(
@@ -1242,20 +1318,17 @@ fn valid_exam_thresholds(
             other => Ok(other),
         }
     };
-    let g1 = valid_percent(grade1_from, "1 ab")?;
-    let g6 = valid_percent(grade6_upto, "6 bis")?;
-    let (default1, default6) = effective_grade_thresholds(
-        scheme.min_value,
-        scheme.max_value,
-        &scheme.thresholds,
-        None,
-        None,
-    );
+    let g1 = valid_percent(grade1_from, label_best)?;
+    let g6 = valid_percent(grade6_upto, label_worst)?;
+    // Schema-Defaults in der Best/Worst-Aufrufkonvention (beste Stufe zuerst).
+    let (best, worst) = best_worst_values(scheme.kind, scheme.min_value, scheme.max_value);
+    let (default1, default6) =
+        effective_grade_thresholds(best, worst, &scheme.thresholds, None, None);
     let eff1 = g1.unwrap_or(default1);
     let eff6 = g6.unwrap_or(default6);
     if eff1 <= eff6 {
         return Err(format!(
-            "„1 ab“ ({}) muss größer sein als „6 bis“ ({}).",
+            "„{label_best}“ ({}) muss größer sein als „{label_worst}“ ({}).",
             fmt_de(eff1),
             fmt_de(eff6)
         ));
@@ -1273,24 +1346,20 @@ fn valid_exam_thresholds(
     Ok((norm(g1, default1), norm(g6, default6)))
 }
 
-/// Effektive Schwellentabelle einer Leistung: Bei input_mode 'points' mit 'grade'-Schema
-/// die um die Overrides reskalierte Tabelle (siehe grading::effective_thresholds), sonst
-/// unverändert die Schema-Tabelle (bei 'points'-Schemata sind Overrides nicht
-/// übersteuerbar, bei 'direct' wird ohnehin nicht aus Punkten gerechnet).
+/// Effektive Schwellentabelle einer Leistung: Bei input_mode 'points' die um die Overrides
+/// reskalierte Tabelle (siehe grading::effective_thresholds) für BEIDE Schema-Kinds —
+/// die Argumentreihenfolge folgt grading::best_worst_values (beste Stufe zuerst: bei
+/// 'grade' min_value, bei 'points' max_value). Bei 'direct'/'average' unverändert die
+/// Schema-Tabelle (dort wird ohnehin nicht aus Punkten gerechnet).
 pub(crate) fn exam_effective_thresholds(
     scheme: &LoadedScheme,
     input_mode: InputMode,
     grade1_from: Option<f64>,
     grade6_upto: Option<f64>,
 ) -> Vec<(f64, f64)> {
-    if input_mode == InputMode::Points && scheme.kind == SchemeKind::Grade {
-        effective_thresholds(
-            scheme.min_value,
-            scheme.max_value,
-            &scheme.thresholds,
-            grade1_from,
-            grade6_upto,
-        )
+    if input_mode == InputMode::Points {
+        let (best, worst) = best_worst_values(scheme.kind, scheme.min_value, scheme.max_value);
+        effective_thresholds(best, worst, &scheme.thresholds, grade1_from, grade6_upto)
     } else {
         scheme.thresholds.clone()
     }
@@ -1344,7 +1413,7 @@ fn scheme_value_for_sum_thresholds(
 /// Aufgabenpunkten und schreibt sie als Upsert in `grades` (bleibt Quelle für den
 /// Schüler-Schnitt). Die Umrechnung läuft über das Notenschema der Klasse:
 /// Prozentanteil der Punktsumme -> Schema-Wert (siehe `scheme_value_for_sum`); bei
-/// input_mode 'points' mit 'grade'-Schema und gesetzten pro-Leistungs-Overrides über die
+/// input_mode 'points' mit gesetzten pro-Leistungs-Overrides (beide Schema-Kinds) über die
 /// effektive (reskalierte) Schwellentabelle (`exam_effective_thresholds`).
 /// Fehlen für eine Aufgabe die Punkte, ergibt das keine Note (NULL) und ein ggf.
 /// vorhandener Datensatz wird entfernt. Ohne Aufgaben bzw. ohne bestimmbaren Nenner
@@ -5125,7 +5194,7 @@ pub(crate) fn exam_point_overview_impl(conn: &Connection, exam_id: i64) -> Resul
     let input_mode = InputMode::parse(&input_mode_raw)
         .ok_or_else(|| format!("Ungültiger input_mode „{input_mode_raw}“ in der Datenbank."))?;
     let scheme = class_scheme(conn, class_id)?;
-    // Effektive Schwellentabelle (pro-Leistungs-Overrides bei 'points' + 'grade'-Schema).
+    // Effektive Schwellentabelle (pro-Leistungs-Overrides bei 'points', beide Schema-Kinds).
     let thresholds = exam_effective_thresholds(&scheme, input_mode, grade1_from, grade6_upto);
     let tasks_max_sum: f64 = conn
         .query_row(
@@ -5297,6 +5366,247 @@ pub(crate) fn exam_point_overview_impl(conn: &Connection, exam_id: i64) -> Resul
         scheme: scheme_dto(&scheme),
         grade_at_half_points,
         rows,
+    })
+}
+
+// ---------- Schwellen-Vorschau pro Leistung (read-only) ----------
+
+/// Read-only Vorschau einer Notenschlüssel-Anpassung pro Leistung: kalkuliert die
+/// projizierten Noten, den Notenspiegel und den Notendurchschnitt für die übergebenen
+/// Anker-Overrides, OHNE etwas zu persistieren (kein Schreiben in grades). Die Anker-
+/// Semantik entspricht exakt dem Persistenzpfad (NULL = Schema-Default; Best/Worst-Anker
+/// für beide Schema-Kinds, siehe grading::best_worst_values) — die projizierte Tabelle
+/// kommt aus derselben Funktion wie der Recompute-Pfad (`exam_effective_thresholds`),
+/// damit Vorschau und später persistierte Noten nie auseinanderlaufen.
+///
+/// Nur für Leistungen mit input_mode 'points' und mindestens einer Aufgabe mit positivem
+/// Maximum (Nenner = Summe der Aufgaben-Maxima). Pro Schüler: Punktesumme aus den
+/// erfassten task_points; Prozent und Projektion nur bei FULLSTÄNDIGER Erfassung (Punkte
+/// für ALLE Aufgaben) — analog zu `recompute_exam_grade`. `current_value` ist die
+/// aktuell GESPEICHERTE Note aus grades (Vergleichswert, keine Neuberechnung).
+#[tauri::command]
+pub fn preview_exam_thresholds(
+    state: State<'_, AppState>,
+    exam_id: i64,
+    grade1_from: Option<f64>,
+    grade6_upto: Option<f64>,
+) -> Result<ExamThresholdPreview, String> {
+    let conn = lock_conn(&state)?;
+    preview_exam_thresholds_impl(&conn, exam_id, grade1_from, grade6_upto)
+}
+
+pub(crate) fn preview_exam_thresholds_impl(
+    conn: &Connection,
+    exam_id: i64,
+    grade1_from: Option<f64>,
+    grade6_upto: Option<f64>,
+) -> Result<ExamThresholdPreview, String> {
+    // 1. Leistung laden und validieren: existiert, input_mode 'points', Aufgaben mit
+    // positivem Maximum (tasks_max_sum > 0).
+    let (class_id, input_mode_raw) = conn
+        .query_row(
+            "SELECT class_id, input_mode FROM exams WHERE id = ?1",
+            params![exam_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(to_err)?
+        .ok_or_else(|| format!("Keine Klassenarbeit mit der ID {exam_id} gefunden."))?;
+    let input_mode = InputMode::parse(&input_mode_raw)
+        .ok_or_else(|| format!("Ungültiger input_mode „{input_mode_raw}“ in der Datenbank."))?;
+    if input_mode != InputMode::Points {
+        return Err(format!(
+            "Die Schwellen-Vorschau ist nur für Leistungen im Modus 'points' möglich (diese Leistung: '{input_mode_raw}')."
+        ));
+    }
+    let tasks_max_sum: f64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(max_points), 0.0) FROM exam_tasks WHERE exam_id = ?1",
+            params![exam_id],
+            |row| row.get(0),
+        )
+        .map_err(to_err)?;
+    if effective_max_points(tasks_max_sum).is_none() {
+        return Err(
+            "Die Leistung hat keine Aufgaben mit positivem Maximum — eine Schwellen-Vorschau ist nicht möglich."
+                .to_string(),
+        );
+    }
+    // 2. Schema der Klasse laden.
+    let scheme = class_scheme(conn, class_id)?;
+    // 3. Anker-Argumente validieren — exakt dieselben Regeln wie im Persistenzpfad
+    // (update_exam/add_exam -> valid_exam_thresholds), inkl. NULL-Normalisierung.
+    let (g1, g6) = valid_exam_thresholds(&scheme, InputMode::Points, grade1_from, grade6_upto)?;
+    // 4. Effektive Anker (für die Rückgabe) und projizierte Schwellentabelle — dieselbe
+    // Funktion wie im Recompute-Pfad, mit Best/Worst-Aufrufkonvention für beide Kinds.
+    let (best, worst) = best_worst_values(scheme.kind, scheme.min_value, scheme.max_value);
+    let (effective_g1, effective_g6) =
+        effective_grade_thresholds(best, worst, &scheme.thresholds, g1, g6);
+    let projected_table = exam_effective_thresholds(&scheme, InputMode::Points, g1, g6);
+
+    // Schüler der Klasse (Reihenfolge wie in der Punkte-Übersicht).
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, first_name, last_name
+             FROM students
+             WHERE class_id = ?1
+             ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE",
+        )
+        .map_err(to_err)?;
+    let students = stmt
+        .query_map(params![class_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // Aufgaben der Leistung (für die Vollständigkeitsprüfung).
+    let mut stmt = conn
+        .prepare("SELECT id FROM exam_tasks WHERE exam_id = ?1")
+        .map_err(to_err)?;
+    let task_ids: Vec<i64> = stmt
+        .query_map(params![exam_id], |row| row.get(0))
+        .map_err(to_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // Punktwerte als Lookup (task_id, student_id) -> points.
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.task_id, p.student_id, p.points
+             FROM task_points p
+             JOIN exam_tasks t ON t.id = p.task_id
+             WHERE t.exam_id = ?1",
+        )
+        .map_err(to_err)?;
+    let point_rows = stmt
+        .query_map(params![exam_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(to_err)?;
+    let mut points_map: HashMap<(i64, i64), f64> = HashMap::new();
+    for row in point_rows {
+        let (task_id, student_id, points) = row.map_err(to_err)?;
+        points_map.insert((task_id, student_id), points);
+    }
+    drop(stmt);
+
+    // Aktuell GESPEICHERTNote je Schüler (Vergleichswert, nicht neu berechnet).
+    let mut stmt = conn
+        .prepare("SELECT student_id, value FROM grades WHERE exam_id = ?1")
+        .map_err(to_err)?;
+    let current_map: HashMap<i64, f64> = stmt
+        .query_map(params![exam_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
+        })
+        .map_err(to_err)?
+        .collect::<Result<HashMap<_, _>, _>>()
+        .map_err(to_err)?;
+    drop(stmt);
+
+    // 5.+6.+7. Zeilen je Schüler, Aggregation (Notenspiegel, Schnitt, Mitgeschrieben).
+    let mut rows: Vec<ExamThresholdPreviewRow> = Vec::with_capacity(students.len());
+    let mut mitgeschrieben = 0usize;
+    let mut current_values: Vec<f64> = Vec::new();
+    let mut projected_values: Vec<f64> = Vec::new();
+    for (student_id, first_name, last_name) in students {
+        // Punkteerfassung: Summe der erfassten Werte; Prozent/Projektion nur bei
+        // vollständiger Erfassung (Punkte für ALLE Aufgaben der Leistung).
+        let recorded: Vec<f64> = task_ids
+            .iter()
+            .filter_map(|task_id| points_map.get(&(*task_id, student_id)).copied())
+            .collect();
+        let complete = recorded.len() == task_ids.len();
+        let (points_sum, percent, projected) = if recorded.is_empty() {
+            (None, None, None)
+        } else {
+            let sum: f64 = recorded.iter().sum();
+            if complete {
+                let pct = percent_from_points(sum, tasks_max_sum);
+                let proj = pct.and_then(|p| {
+                    value_from_percent(
+                        scheme.kind,
+                        scheme.rounding_mode,
+                        scheme.min_value,
+                        scheme.max_value,
+                        &projected_table,
+                        p,
+                    )
+                });
+                (Some(sum), pct, proj)
+            } else {
+                (Some(sum), None, None)
+            }
+        };
+        if points_sum.is_some() {
+            mitgeschrieben += 1;
+        }
+        let current_value = current_map.get(&student_id).copied();
+        if let Some(v) = current_value {
+            current_values.push(v);
+        }
+        if let Some(v) = projected {
+            projected_values.push(v);
+        }
+        rows.push(ExamThresholdPreviewRow {
+            student_id,
+            first_name,
+            last_name,
+            points_sum,
+            percent,
+            current_value,
+            projected_value: projected,
+        });
+    }
+
+    // Notenspiegel: Zähler je Schema-Stufe (nur Schüler MIT Wert), beste Stufe zuerst.
+    let distribution = |values: &[f64]| -> Vec<ExamThresholdPreviewCount> {
+        let mut counts: Vec<(f64, usize)> = Vec::new();
+        for v in values {
+            match counts.iter_mut().find(|(cv, _)| (cv - v).abs() <= 1e-9) {
+                Some(entry) => entry.1 += 1,
+                None => counts.push((*v, 1)),
+            }
+        }
+        counts.sort_by(|a, b| scheme.kind.compare_best_first(Some(a.0), Some(b.0)));
+        counts
+            .into_iter()
+            .map(|(value, count)| ExamThresholdPreviewCount { value, count })
+            .collect()
+    };
+    // Notendurchschnitt mit EXAKT der Semantik des KPI "Notendurchschnitt" in
+    // exam_statistics: auf das Schema-Raster gerundete Noten (round_to_step), dann
+    // arithmetisches Mittel (statistics::math::mean).
+    let average = |values: &[f64]| -> Option<f64> {
+        let rounded: Vec<f64> = values
+            .iter()
+            .map(|v| statistics::math::round_to_step(scheme.step, *v))
+            .collect();
+        statistics::math::mean(&rounded)
+    };
+
+    Ok(ExamThresholdPreview {
+        exam_id,
+        tasks_max_sum,
+        effective_grade1_from: effective_g1,
+        effective_grade6_upto: effective_g6,
+        rows,
+        distribution_current: distribution(&current_values),
+        distribution_projected: distribution(&projected_values),
+        average_current: average(&current_values),
+        average_projected: average(&projected_values),
+        mitgeschrieben,
     })
 }
 
@@ -11626,7 +11936,7 @@ mod tests {
     }
 
     #[test]
-    fn exam_thresholds_are_only_stored_for_points_mode_and_grade_scheme() {
+    fn exam_thresholds_are_only_stored_for_points_mode() {
         let s = noten_scheme();
         // 'grade'-Schema + 'points': Werte werden validiert und gespeichert.
         let (g1, g6) =
@@ -11654,15 +11964,28 @@ mod tests {
         let (g1, g6) =
             valid_exam_thresholds(&s, InputMode::Direct, Some(90.0), Some(10.0)).unwrap();
         assert_eq!((g1, g6), (None, None));
-        // 'points'-Schema: Overrides greifen fachlich nicht -> NULL.
+        // 'points'-Schema: Overrides werden für BEIDE Kinds validiert und gespeichert
+        // (Freischaltung; Best/Worst-Anker). Schema-Defaults hier: 95 / 0.
         let p = kmk_bw_scheme();
         let (g1, g6) =
             valid_exam_thresholds(&p, InputMode::Points, Some(90.0), Some(10.0)).unwrap();
+        assert_eq!((g1, g6), (Some(90.0), Some(10.0)));
+        // Gleich dem Schema-Default (95 / 0) -> NULL-Normalisierung auch beim Punkte-Schema.
+        let (g1, g6) = valid_exam_thresholds(&p, InputMode::Points, Some(95.0), Some(0.0)).unwrap();
         assert_eq!((g1, g6), (None, None));
+        // Ordnung „Beste Note ab“ > „Schlechteste Note bis“ (effektiv):
+        // 5 % gegen 10 % -> ungültig; Worst 99 % gegen Default-Best 95 % -> ungültig.
+        let err = valid_exam_thresholds(&p, InputMode::Points, Some(5.0), Some(10.0))
+            .unwrap_err();
+        assert!(err.contains("Beste Note ab"), "Meldung: {err}");
+        assert!(valid_exam_thresholds(&p, InputMode::Points, None, Some(99.0)).is_err());
+        // Bereich 0..=100 auch beim Punkte-Schema.
+        assert!(valid_exam_thresholds(&p, InputMode::Points, Some(-1.0), None).is_err());
+        assert!(valid_exam_thresholds(&p, InputMode::Points, Some(100.5), None).is_err());
     }
 
     #[test]
-    fn exam_effective_thresholds_applies_overrides_only_for_points_grade() {
+    fn exam_effective_thresholds_applies_overrides_for_points_mode_both_kinds() {
         let s = noten_scheme();
         // Ohne Override: identisch zur Schema-Tabelle.
         let eff = exam_effective_thresholds(&s, InputMode::Points, None, None);
@@ -11677,16 +12000,321 @@ mod tests {
         };
         assert!((p_of(1.0) - 90.0).abs() < 1e-12);
         assert!((p_of(6.0) - 10.0).abs() < 1e-12);
-        // 'direct' und 'points'-Schema: Schema-Tabelle unverändert (nicht übersteuerbar).
+        // 'direct': Schema-Tabelle unverändert (dort wird nicht aus Punkten gerechnet).
         assert_eq!(
             exam_effective_thresholds(&s, InputMode::Direct, Some(90.0), Some(10.0)),
             s.thresholds
         );
+        // 'points'-Schema: Overrides reskalieren jetzt AUCH hier (Freischaltung) —
+        // Best/Worst-Konvention: beste Stufe 15 landet auf 90, schlechteste 0 auf 10.
         let p = kmk_bw_scheme();
+        let eff = exam_effective_thresholds(&p, InputMode::Points, Some(90.0), Some(10.0));
+        let p_of = |target: f64| {
+            eff.iter()
+                .find(|(v, _)| (v - target).abs() <= 1e-9)
+                .unwrap()
+                .1
+        };
+        assert!((p_of(15.0) - 90.0).abs() < 1e-12);
+        assert!((p_of(0.0) - 10.0).abs() < 1e-12);
+        // Ohne Override bleibt das Punkte-Schema bit-identisch (Nicht-Regression).
         assert_eq!(
-            exam_effective_thresholds(&p, InputMode::Points, Some(90.0), Some(10.0)),
+            exam_effective_thresholds(&p, InputMode::Points, None, None),
             p.thresholds
         );
+    }
+
+    // ---------- Schwellen-Vorschau (preview_exam_thresholds) + Freischaltung der
+    // Anker-Overrides für 'points'-Schemata ----------
+
+    /// Wie `seeded_points_conn`, aber die Klasse nutzt das gegebene Notenschema
+    /// (z. B. ID 2 = 'Punkte KMK-Standard', Kind 'points'; ID 3 = Aufrund-Variante).
+    fn seeded_conn_with_scheme(scheme_id: i64) -> Connection {
+        let conn = seeded_points_conn();
+        conn.execute(
+            "UPDATE classes SET grading_scheme_id = ?1 WHERE id = 1",
+            params![scheme_id],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn preview_null_anchors_matches_default_flow_grade_scheme() {
+        // NULL/NULL-Anker: projizierte Noten identisch zu den berechneten Noten des
+        // Default-Flows ('grade'-Schema).
+        let conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Default-Flow: Ada 40/40 = 100 % -> 1,0; Alan 15/40 = 37,5 % -> 4,0; Grace
+        // unvollständig -> keine Note.
+        let preview = preview_exam_thresholds_impl(&conn, 1, None, None).unwrap();
+        assert_eq!(preview.tasks_max_sum, 40.0);
+        // Effektive Anker nach Schema-Default-Fallback: „1 ab 97,5 %“ / „6 bis 0 %“.
+        assert!((preview.effective_grade1_from - 97.5).abs() < 1e-12);
+        assert!((preview.effective_grade6_upto - 0.0).abs() < 1e-12);
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        // Ada: vollständig, Projektion == gespeicherte Note.
+        assert_eq!(row(1).points_sum, Some(40.0));
+        assert_eq!(row(1).percent, Some(100.0));
+        assert_eq!(row(1).current_value, Some(1.0));
+        assert_eq!(row(1).projected_value, Some(1.0));
+        // Alan: vollständig, Projektion == gespeicherte Note.
+        assert_eq!(row(2).points_sum, Some(15.0));
+        assert!((row(2).percent.unwrap() - 37.5).abs() < 1e-12);
+        assert_eq!(row(2).current_value, Some(4.0));
+        assert_eq!(row(2).projected_value, Some(4.0));
+        // Grace: nur Aufgabe 1 erfasst -> Punktesumme vorhanden, aber kein Prozent/
+        // Projektion (unvollständig); keine gespeicherte Note.
+        assert_eq!(row(3).points_sum, Some(20.0));
+        assert_eq!(row(3).percent, None);
+        assert_eq!(row(3).current_value, None);
+        assert_eq!(row(3).projected_value, None);
+        // Mitgeschrieben: alle drei haben mindestens einen Punktewert.
+        assert_eq!(preview.mitgeschrieben, 3);
+        // Notenspiegel alt == neu (NULL-Anker -> identische Projektion), beste Stufe zuerst.
+        assert_eq!(preview.distribution_current, preview.distribution_projected);
+        assert_eq!(preview.distribution_current.len(), 2);
+        assert_eq!(preview.distribution_current[0].value, 1.0);
+        assert_eq!(preview.distribution_current[0].count, 1);
+        assert_eq!(preview.distribution_current[1].value, 4.0);
+        assert_eq!(preview.distribution_current[1].count, 1);
+        // Schnitt alt == neu: Mittel der gerundeten Noten (1,0 und 4,0) = 2,5.
+        assert_eq!(preview.average_current, Some(2.5));
+        assert_eq!(preview.average_projected, Some(2.5));
+    }
+
+    #[test]
+    fn preview_null_anchors_matches_default_flow_points_scheme() {
+        // NULL/NULL-Anker beim 'points'-Schema: Projektion == Default-Flow.
+        let conn = seeded_conn_with_scheme(2); // 'Punkte KMK-Standard (15-0)', Kind 'points'
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Default: Ada 100 % -> 15 Punkte; Alan 37,5 % -> 3 Punkte (33-%-Schwelle inklusiv).
+        assert_eq!(grade_value(&conn, 1, 1), Some(15.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(3.0));
+        let preview = preview_exam_thresholds_impl(&conn, 1, None, None).unwrap();
+        // Effektive Anker: beste Stufe 15 ab 95 %, schlechteste Stufe 0 bis 0 %.
+        assert!((preview.effective_grade1_from - 95.0).abs() < 1e-12);
+        assert!((preview.effective_grade6_upto - 0.0).abs() < 1e-12);
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        assert_eq!(row(1).projected_value, Some(15.0));
+        assert_eq!(row(1).current_value, Some(15.0));
+        assert_eq!(row(2).projected_value, Some(3.0));
+        assert_eq!(row(2).current_value, Some(3.0));
+        assert_eq!(row(3).projected_value, None);
+        assert_eq!(preview.distribution_current, preview.distribution_projected);
+        // Spiegel 'points': größte Stufe zuerst -> 15 vor 3.
+        assert_eq!(preview.distribution_projected[0].value, 15.0);
+        assert_eq!(preview.distribution_projected[1].value, 3.0);
+        // Schnitt: Mittel(15, 3) = 9.
+        assert_eq!(preview.average_current, Some(9.0));
+        assert_eq!(preview.average_projected, Some(9.0));
+    }
+
+    #[test]
+    fn preview_override_changes_spread_and_average_plausibly() {
+        // 'grade'-Schema: „6 bis 50 %“ (Worst-Anker hoch) -> schlechtere Noten.
+        let conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        let preview = preview_exam_thresholds_impl(&conn, 1, None, Some(50.0)).unwrap();
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        // Alan (37,5 %): alle reskalierten Schwellen liegen über 37,5 % -> keine Stufe
+        // erreicht -> schlechteste Note 6,0 (Default: 4,0).
+        assert_eq!(row(2).projected_value, Some(6.0));
+        // Ada (100 %) erreicht weiter die 1,0 (Best-Anker unverändert 97,5 %).
+        assert_eq!(row(1).projected_value, Some(1.0));
+        // Effektive Anker: Best = Schema-Default 97,5, Worst = 50.
+        assert!((preview.effective_grade1_from - 97.5).abs() < 1e-12);
+        assert!((preview.effective_grade6_upto - 50.0).abs() < 1e-12);
+        // Spiegel ändert sich: projiziert {1,0: 1, 6,0: 1} statt {1,0: 1, 4,0: 1}.
+        assert_eq!(preview.distribution_projected[1].value, 6.0);
+        // Schnitt verschlechtert sich: Mittel(1,0; 6,0) = 3,5 statt 2,5.
+        assert_eq!(preview.average_projected, Some(3.5));
+        assert_eq!(preview.average_current, Some(2.5));
+        // Kleinerer Best-Anker („1 ab 50 %“) -> bessere Noten (richtungsrichtig für 'grade').
+        let conn = seeded_points_conn();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        let preview = preview_exam_thresholds_impl(&conn, 1, Some(50.0), None).unwrap();
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        // Alan (37,5 %): reskalierte Tabelle -> beste erreichte Stufe 2,25 (Default: 4,0).
+        assert_eq!(row(2).projected_value, Some(2.25));
+        assert!(row(2).projected_value.unwrap() < 4.0); // 'grade': kleiner = besser
+        // 'points'-Schema: kleinerer Best-Anker („15 ab 50 %“) -> bessere (höhere) Punkte.
+        let conn = seeded_conn_with_scheme(2);
+        let preview = preview_exam_thresholds_impl(&conn, 1, Some(50.0), None).unwrap();
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        // Alan (37,5 %): reskalierte Tabelle -> 10 Punkte (Default: 3).
+        assert_eq!(row(2).projected_value, Some(10.0));
+        assert!(row(2).projected_value.unwrap() > 3.0); // 'points': größer = besser
+        // Ada (100 %) -> weiterhin Beststufe 15.
+        assert_eq!(row(1).projected_value, Some(15.0));
+        // Schlechterer Worst-Anker („0 bis 50 %“) -> Alan fällt auf die schlechteste Stufe 0.
+        let conn = seeded_conn_with_scheme(2);
+        let preview = preview_exam_thresholds_impl(&conn, 1, None, Some(50.0)).unwrap();
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        assert_eq!(row(2).projected_value, Some(0.0));
+    }
+
+    #[test]
+    fn preview_bonus_points_above_100_percent_project_to_best_stage() {
+        // Bonuspunkte über 100 % projizieren auf die beste Stufe (beide Kinds).
+        let conn = seeded_points_conn();
+        // Ada: Aufgabe 1 mit 27 statt max 25 (Bonus) -> Summe 42/40 = 105 %.
+        conn.execute(
+            "UPDATE task_points SET points = 27.0 WHERE task_id = 1 AND student_id = 1",
+            [],
+        )
+        .unwrap();
+        let preview = preview_exam_thresholds_impl(&conn, 1, None, None).unwrap();
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        assert!((row(1).percent.unwrap() - 105.0).abs() < 1e-12);
+        assert_eq!(row(1).projected_value, Some(1.0)); // 'grade': Bestnote 1,0
+        // 'points'-Schema: Beststufe 15.
+        let conn = seeded_conn_with_scheme(2);
+        conn.execute(
+            "UPDATE task_points SET points = 27.0 WHERE task_id = 1 AND student_id = 1",
+            [],
+        )
+        .unwrap();
+        let preview = preview_exam_thresholds_impl(&conn, 1, None, None).unwrap();
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        assert!((row(1).percent.unwrap() - 105.0).abs() < 1e-12);
+        assert_eq!(row(1).projected_value, Some(15.0));
+    }
+
+    #[test]
+    fn preview_students_without_points_stay_out_of_average_and_spread() {
+        // Schüler ohne jegliche Punkteerfassung: außen vor in Schnitt und Spiegel,
+        // mitgeschrieben-Zähler korrekt.
+        let conn = seeded_points_conn();
+        // Vierter Schüler ohne JEGLICHE Punkteerfassung.
+        conn.execute(
+            "INSERT INTO students (id, class_id, first_name, last_name)
+             VALUES (4, 1, 'Edsger', 'Dijkstra')",
+            [],
+        )
+        .unwrap();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        let preview = preview_exam_thresholds_impl(&conn, 1, None, None).unwrap();
+        let row = |id: i64| preview.rows.iter().find(|r| r.student_id == id).unwrap();
+        // Kein Punktewert -> keine Punktesumme, kein Prozent, keine Projektion, keine Note.
+        assert_eq!(row(4).points_sum, None);
+        assert_eq!(row(4).percent, None);
+        assert_eq!(row(4).projected_value, None);
+        assert_eq!(row(4).current_value, None);
+        // mitgeschrieben zählt nur Schüler MIT Punktesumme: Ada, Alan, Grace (unvollständig,
+        // aber mit erfasstem Wert) = 3 von 4 Schülern.
+        assert_eq!(preview.mitgeschrieben, 3);
+        assert_eq!(preview.rows.len(), 4);
+        // Schnitt nur über die Schüler MIT Wert: Mittel(1,0; 4,0) = 2,5.
+        assert_eq!(preview.average_current, Some(2.5));
+        assert_eq!(preview.average_projected, Some(2.5));
+        // Spiegel: nur 2 Stufen, je 1 Schüler.
+        assert_eq!(preview.distribution_projected.len(), 2);
+        assert!(preview.distribution_projected.iter().all(|c| c.count == 1));
+    }
+
+    #[test]
+    fn preview_rejects_invalid_anchors() {
+        // Ungültige Anker (Bereich, g1 <= g6) -> Err mit deutscher Meldung.
+        let conn = seeded_points_conn();
+        assert!(preview_exam_thresholds_impl(&conn, 1, Some(-1.0), None).is_err());
+        assert!(preview_exam_thresholds_impl(&conn, 1, Some(100.5), None).is_err());
+        assert!(preview_exam_thresholds_impl(&conn, 1, Some(f64::NAN), None).is_err());
+        assert!(preview_exam_thresholds_impl(&conn, 1, Some(5.0), Some(10.0)).is_err());
+        let err = preview_exam_thresholds_impl(&conn, 1, Some(5.0), Some(10.0)).unwrap_err();
+        assert!(err.contains("1 ab"), "Meldung: {err}");
+        // Gleiche Regeln beim 'points'-Schema (Best/Worst-Labels in der Meldung).
+        let conn = seeded_conn_with_scheme(2);
+        let err = preview_exam_thresholds_impl(&conn, 1, Some(5.0), Some(10.0)).unwrap_err();
+        assert!(err.contains("Beste Note ab"), "Meldung: {err}");
+        assert!(preview_exam_thresholds_impl(&conn, 1, Some(101.0), None).is_err());
+    }
+
+    #[test]
+    fn preview_rejects_wrong_input_mode_missing_tasks_and_unknown_exam() {
+        // input_mode != 'points' -> Err.
+        let conn = seeded_direct_conn();
+        let err = preview_exam_thresholds_impl(&conn, 1, None, None).unwrap_err();
+        assert!(err.contains("points"), "Meldung: {err}");
+        // Leistung ohne Aufgaben (tasks_max_sum = 0) -> Err.
+        let conn = seeded_points_conn();
+        conn.execute("DELETE FROM task_points", []).unwrap();
+        conn.execute("DELETE FROM exam_tasks WHERE exam_id = 1", [])
+            .unwrap();
+        let err = preview_exam_thresholds_impl(&conn, 1, None, None).unwrap_err();
+        assert!(err.contains("Maximum"), "Meldung: {err}");
+        // Unbekannte Leistung -> Err.
+        let conn = seeded_points_conn();
+        assert!(preview_exam_thresholds_impl(&conn, 999, None, None).is_err());
+    }
+
+    #[test]
+    fn recompute_points_scheme_with_persisted_anchors_rescales_linearly() {
+        // Freischaltung: Punkte-Schema mit persistierten Ankern -> Recalc liefert die
+        // korrekt reskalierten Noten (Best/Worst-Anker auf 15 bzw. 0, Zwischenstufen
+        // linear, Rundung des Schemas beachtet).
+        let conn = seeded_conn_with_scheme(3); // 'Punkte (15–0, Aufrunden)', ceil
+        // Persistierte Anker: „15 ab 90 %“, „0 bis 5 %“ (Best/Worst).
+        conn.execute(
+            "UPDATE exams SET grade1_from = 90.0, grade6_upto = 5.0 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        // Alan auf 29,1 % bringen (Summe 11,64 von 40): ceil(29,1) = 30.
+        conn.execute(
+            "UPDATE task_points SET points = 7.64 WHERE task_id = 1 AND student_id = 2",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE task_points SET points = 4.0 WHERE task_id = 2 AND student_id = 2",
+            [],
+        )
+        .unwrap();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Reskalierte Tabelle (Spanne 95): Stufe 15 @ 90, Stufe 0 @ 5, linear dazwischen.
+        // Alan: ceil(29,1) = 30 -> Stufe 2 @ 5 + 85*27/95 = 29,16 erreicht (30 >= 29,16),
+        // Stufe 3 @ 34,53 nicht -> 2 Punkte. Ohne Aufrunden wäre 29,1 < 29,16 -> 1 Punkt:
+        // beweist, dass die Rundung des Schemas auf der reskalierten Tabelle greift.
+        assert_eq!(grade_value(&conn, 1, 2), Some(2.0));
+        // Ada: 100 % -> Beststufe 15 (Best-Anker 90 erreicht).
+        assert_eq!(grade_value(&conn, 1, 1), Some(15.0));
+        // Grace: unvollständig -> keine Note.
+        assert_eq!(grade_value(&conn, 1, 3), None);
+        // Zwischenstufen linear: direkte Prüfung der effektiven Tabelle.
+        let scheme = class_scheme(&conn, 1).unwrap();
+        let eff = exam_effective_thresholds(&scheme, InputMode::Points, Some(90.0), Some(5.0));
+        let p_of = |target: f64| {
+            eff.iter()
+                .find(|(v, _)| (v - target).abs() <= 1e-9)
+                .unwrap()
+                .1
+        };
+        assert!((p_of(15.0) - 90.0).abs() < 1e-12); // Best-Anker landet auf Stufe 15
+        assert!((p_of(0.0) - 5.0).abs() < 1e-12); // Worst-Anker landet auf Stufe 0
+        // Linear: Stufe 10 (Schema 70 %) -> 5 + 85 * 70/95.
+        assert!((p_of(10.0) - (5.0 + 85.0 * 70.0 / 95.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn recompute_points_scheme_without_anchors_keeps_default_flow() {
+        // Nicht-Regression: ohne Anker bleibt der Default-Flow unverändert ('points'-Schema).
+        let conn = seeded_conn_with_scheme(2);
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        // Ada 100 % -> 15; Alan 37,5 % -> 3 (33-%-Schwelle inklusiv); Grace keine Note.
+        assert_eq!(grade_value(&conn, 1, 1), Some(15.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(3.0));
+        assert_eq!(grade_value(&conn, 1, 3), None);
+        // Anker exakt auf den Schema-Defaults (95 / 0) verhalten sich identisch
+        // (effective_thresholds liefert bei Default-Gleichstand die Originaltabelle).
+        conn.execute(
+            "UPDATE exams SET grade1_from = 95.0, grade6_upto = 0.0 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        recompute_all_exam_grades(&conn, 1).unwrap();
+        assert_eq!(grade_value(&conn, 1, 1), Some(15.0));
+        assert_eq!(grade_value(&conn, 1, 2), Some(3.0));
     }
 
     #[test]
