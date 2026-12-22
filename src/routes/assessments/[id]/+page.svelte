@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import {
@@ -386,9 +387,12 @@
     return () => mq.removeEventListener("change", update);
   });
   // Panel beim Wechsel der Leistung schließen (assessmentId ist die Route-Dependency).
+  // WICHTIG: closeKeyPanel() liest keyPanelOpen — ohne untrack würde dieser Effect
+  // bei JEDEM Panel-Toggle erneut laufen und das gerade geöffnete Panel sofort
+  // wieder schließen (Dependencies dürfen nur assessmentId sein).
   $effect(() => {
     void assessmentId;
-    closeKeyPanel();
+    untrack(() => closeKeyPanel());
   });
   // Der Adjuster mounted nur mit dem geöffneten Panel — beim Schließen daher die
   // projizierten Preview-Zeilen verwerfen, damit kein veralteter Stand (anderes
