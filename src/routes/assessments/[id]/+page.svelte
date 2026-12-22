@@ -334,6 +334,10 @@
   let keyPanelOpen = $state(false);
   const KEY_PANEL_BREAKPOINT_PX = 1100;
   let narrowWindow = $state(false);
+  // Referenz auf den Punktebereich (Grid mit Punkteraster + aside), damit das Panel
+  // beim Öffnen sanft in den View gescrollt werden kann — der Trigger steht oben
+  // unter den KPIs, das andockende Panel further unten neben dem Punkteraster.
+  let pointsGridRef = $state<HTMLDivElement | null>(null);
 
   // Aufgaben-Dialog (anlegen/bearbeiten) und Lösch-Bestätigung.
   let taskDialogOpen = $state(false);
@@ -377,6 +381,21 @@
     void assessmentId;
     keyPanelOpen = false;
   });
+
+  /** Schaltet das Notenschlüssel-Panel um. Beim Öffnen im breiten Fenster wird der
+   *  Punktebereich sanft in den View gescrollt, damit der Andock-Ort (aside neben dem
+   *  Punkteraster) sichtbar wird; schmal ist das Sheet modal und erscheint sofort
+   *  (kein Scrollen nötig). */
+  function toggleKeyPanel() {
+    if (keyPanelOpen) {
+      keyPanelOpen = false;
+      return;
+    }
+    keyPanelOpen = true;
+    if (!narrowWindow) {
+      pointsGridRef?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
   const tasks = $derived(overview?.tasks ?? []);
   // Schülerzeilen im gewählten Namensmodus sortiert (deutsche Collation; Backend-Reihenfolge ist nur ASCII-NOCASE).
   const nameMode = $derived<NameDisplayMode>(appSettings.nameDisplayMode);
@@ -1775,7 +1794,8 @@
       {tasksMaxSum}
       gradeAtHalfPoints={overview.grade_at_half_points ?? null}
       {keyExplanation}
-      onOpenKeyPanel={() => (keyPanelOpen = true)}
+      panelOpen={keyPanelOpen}
+      onTogglePanel={toggleKeyPanel}
     />
   {/if}
 
@@ -1953,6 +1973,7 @@
        Grid-Reihenhöhe gestreckt werden, damit das sticky Element innen scrollend stehen
        bleiben kann. -->
   <div
+    bind:this={pointsGridRef}
     class={cn(
       "grid gap-4",
       keyPanelOpen && !narrowWindow && "grid-cols-[minmax(0,1fr)_340px]",

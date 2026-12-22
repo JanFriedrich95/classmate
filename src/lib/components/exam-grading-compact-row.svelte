@@ -27,8 +27,9 @@
    * sichtbar, da sie im Points-Zweig der Route stand).
    *
    * Reine Präsentation: HoverCard zeigt den Notenschlüssel (grade-key-table) zum
-   * schnellen Nachschlagen, Klick auf den Trigger dockt das Notenschlüssel-Panel an
-   * (bzw. öffnet das Sheet bei schmalem Fenster). Der Adjuster mit Live-Preview
+   * schnellen Nachschlagen, Klick auf den Trigger schaltet das Notenschlüssel-Panel
+   * um (bzw. öffnet das Sheet bei schmalem Fenster); der Trigger zeigt den Panel-Status
+   * als Active-State (secondary + aria-pressed). Der Adjuster mit Live-Preview
    * (preview_exam_thresholds) liegt im Panel (grade-key-adjuster.svelte).
    */
   let {
@@ -42,15 +43,18 @@
     gradeAtHalfPoints,
     /** Erläuterungstext für das Info-Tooltip. */
     keyExplanation,
-    /** Klick auf den Trigger „Notenschlüssel“: Panel (Aside bzw. Sheet) öffnen. */
-    onOpenKeyPanel,
+    /** Ob das Notenschlüssel-Panel gerade offen ist (Trigger zeigt Active-State). */
+    panelOpen,
+    /** Klick auf den Trigger „Notenschlüssel“: Panel (Aside bzw. Sheet) umschalten. */
+    onTogglePanel,
   }: {
     scheme: GradingScheme | null;
     rows: GradeKeyTableRow[];
     tasksMaxSum: number;
     gradeAtHalfPoints: number | null;
     keyExplanation: string;
-    onOpenKeyPanel: () => void;
+    panelOpen: boolean;
+    onTogglePanel: () => void;
   } = $props();
 
   const firstRow = $derived(rows[0]);
@@ -99,14 +103,17 @@
     <HoverCard.Root openDelay={200} closeDelay={150}>
       <HoverCard.Trigger>
         {#snippet child({ props })}
-          <!-- Spread zuerst: props können eigene Handler enthalten; der Klick öffnet das
-               Panel — der HoverCard-Inhalt ist damit zusätzlich per Klick erreichbar. -->
+          <!-- Spread zuerst: props können eigene Handler enthalten; der Klick schaltet
+               das Panel um — der HoverCard-Inhalt ist damit zusätzlich per Klick
+               erreichbar. Active-State (secondary + aria-pressed) zeigt die Verbindung
+               Trigger ↔ geöffnetem Panel. -->
           <Button
-            variant="ghost"
+            variant={panelOpen ? "secondary" : "ghost"}
             size="sm"
             {...props}
-            onclick={onOpenKeyPanel}
-            aria-label="Notenschlüssel: Hover für Tabelle, Klick für Panel"
+            onclick={onTogglePanel}
+            aria-pressed={panelOpen}
+            aria-label="Notenschlüssel: Hover für Tabelle, Klick schaltet Panel um"
           >
             Notenschlüssel
             <ChevronDownIcon />
@@ -114,9 +121,13 @@
         {/snippet}
       </HoverCard.Trigger>
       <HoverCard.Content side="bottom" align="end" class="w-auto p-2">
-        <ScrollArea class="max-h-64">
-          <GradeKeyTable {rows} {tasksMaxSum} />
-        </ScrollArea>
+        <!-- Wie im Panel: definite Höhe über Flex-Container, damit der Viewport
+             (height:100%) scrollt statt über den Card-Rand hinauszugehen. -->
+        <div class="flex max-h-64 flex-col">
+          <ScrollArea class="min-h-0 grow">
+            <GradeKeyTable {rows} {tasksMaxSum} />
+          </ScrollArea>
+        </div>
       </HoverCard.Content>
     </HoverCard.Root>
   </div>
