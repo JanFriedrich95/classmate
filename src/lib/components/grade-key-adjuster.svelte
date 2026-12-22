@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     errorMessage,
     previewExamThresholds,
@@ -18,6 +19,16 @@
   import { SCORE_COLOR_LEVELS } from "$lib/score-color.js";
   import { cn } from "$lib/utils.js";
   import {
+    isPointsModeAvailable,
+    percentToPoints,
+    pointsToPercent,
+  } from "$lib/points-units.js";
+  import {
+    getThresholdUnitMode,
+    setThresholdUnitMode,
+    type ThresholdUnitMode,
+  } from "$lib/threshold-unit-mode.svelte.js";
+  import {
     buildGradeKeyRows,
     type GradeKeyTableRow,
   } from "$lib/components/grade-key-table.svelte";
@@ -27,14 +38,19 @@
   import { Label } from "$lib/components/ui/label/index.js";
   import { Skeleton } from "$lib/components/ui/skeleton/index.js";
   import { Slider } from "$lib/components/ui/slider/index.js";
+  import { ToggleGroup, ToggleGroupItem } from "$lib/components/ui/toggle-group/index.js";
 
   /**
    * Adjuster für die Notenschlüssel-Anker („Beste Note ab X %“ / „Schlechteste Note bis
    * Y %“) im Notenschlüssel-Panel — Draft-Modus mit Live-Preview (Teil 3).
    *
    * Zwei Slider (0..100 %, Step 0.5) plus exakte Editierfelder steuern die Drafts
-   * (number | null; null = Schema-Default, Anzeige als Platzhalter mit dem Default).
-   * Bei jeder Draft-Änderung wird debounced (~150 ms) `preview_exam_thresholds`
+   * (number | null; null = Schema-Default). Ein Tab über den Slidern schaltet die
+   * Eingabeeinheit um: „Prozent“ oder „Punkte“ (Punkte nur bei Aufgaben mit Maxima;
+   * Umrechnung über tasksMaxSum via points-units.js — Drafts bleiben intern immer
+   * Prozent, DB-Spalten unverändert; die Sitzungspräferenz liegt in
+   * threshold-unit-mode.svelte.ts). Bei jeder Draft-Änderung wird debounced
+   * (~150 ms) `preview_exam_thresholds`
    * aufgerufen (read-only); nur die zuletzt angeforderte Antwort darf das UI setzen
    * (Sequenz-Token). „Übernehmen“ persistiert über den Callback `onApply` des
    * Aufrufers (update_exam-Pfad + Refresh), „Zurücksetzen“ stellt die persistierten
@@ -85,8 +101,37 @@
   let fieldInvalid1 = $state(false);
   let fieldInvalid6 = $state(false);
   // Slider-Positionen (number; null-Drafts zeigt der Slider auf der Default-Position).
+  // Die Positionen sind in der AKTIVEN Einheit (Prozent oder Punkte).
   let slider1 = $state(0);
   let slider6 = $state(0);
+
+  // ---------- Einheit der Schwellen (Tab über den Slidern) ----------
+  // Sitzungspräferenz (wie im früheren grade-threshold-fields). Die Drafts bleiben
+  // intern IMMER Prozent (DB-Spalten grade1_from/grade6_upto) — die Umrechnung ist
+  // reine Eingabe-Darstellung, keine Semantik-Änderung. „Punkte“ ist nur verfügbar,
+  // wenn Aufgaben mit Maxima vorliegen (Nenner = tasksMaxSum, Summe der Maxima).
+  let unitMode = $state<ThresholdUnitMode>(getThresholdUnitMode());
+  const pointsAvailable = $derived(isPointsModeAvailable(tasksMaxSum));
+  const activeMode = $derived(pointsAvailable ? unitMode : "percent");
+  const unitLabel = $derived(activeMode === "points" ? "P" : "%");
+
+  /** Percent -> Anzeigewert in der aktiven Einheit. */
+  function toDisplay(percent: number): number {
+    return activeMode === "points" ? percentToPoints(percent, tasksMaxSum) : percent;
+  }
+  /** Anzeigewert (aktive Einheit) -> Percent für die Drafts; im Punkt-Modus auf
+   *  4 Nachkommastellen gerundet, damit Punkt↔Prozent-Roundtrips nicht driften.
+   *  null bei ungültigem Nenner. */
+  function toPercent(value: number): number | null {
+    if (activeMode !== "points") return value;
+    const percent = pointsToPercent(value, tasksMaxSum);
+    return percent === null ? null : Math.round(percent * 10000) / 10000;
+  }
+
+  function setUnitMode(mode: ThresholdUnitMode) {
+    unitMode = mode;
+    setThresholdUnitMode(mode);
+  }
 
   // ---------- Preview-Zustand ----------
 
@@ -127,9 +172,10 @@
 
   const applyDisabled = $derived(applyBusy || fieldInvalid1 || fieldInvalid6 || !draftsValid);
 
-  /** Draft -> Feldtext (null = leer, Platzhalter zeigt den Schema-Default). */
+  /** Draft -> Feldtext in der aktiven Einheit (null = leer, Platzhalter zeigt den
+   *  Schema-Default in der aktiven Einheit). */
   function draftToText(v: number | null): string {
-    return v === null || !Number.isFinite(v) ? "" : formatNumDe(v, 4);
+    return v === null || !Number.isFinite(v) ? "" : formatNumDe(toDisplay(v), 4);
   }
 
   /** Setzt beide Drafts inklusive Feldtext und Invalid-Flags (programmatic). */
@@ -142,13 +188,28 @@
     fieldInvalid6 = false;
   }
 
-  // Slider folgt den Drafts (null -> Default-Position); Nutzer-Drags schreiben über
-  // bind:value + onValueChange zurück in die Drafts.
+  // Slider folgt den Drafts (null -> Default-Position) in der aktiven Einheit;
+  // läuft auch bei Einheiten-/Nenner-Wechsel mit (toDisplay liest activeMode).
+  // Nutzer-Drags schreiben über bind:value + onValueChange zurück in die Drafts.
   $effect(() => {
-    slider1 = grade1Draft ?? default1;
+    slider1 = toDisplay(grade1Draft ?? default1);
   });
   $effect(() => {
-    slider6 = grade6Draft ?? default6;
+    slider6 = toDisplay(grade6Draft ?? default6);
+  });
+
+  // Einheiten- oder Nenner-Wechsel: beide Feldtexte aus den Drafts neu anzeigen
+  // (umgerechnet in die andere Einheit). Die Drafts selbst bleiben unverändert
+  // (intern immer Prozent) — ein Einheitenwechsel löst daher KEINEN Preview-Neulauf aus.
+  $effect(() => {
+    void activeMode;
+    void tasksMaxSum;
+    untrack(() => {
+      text1 = draftToText(grade1Draft);
+      text6 = draftToText(grade6Draft);
+      fieldInvalid1 = false;
+      fieldInvalid6 = false;
+    });
   });
 
   // Beim Öffnen (und nach einem Persistieren, dessen Anker sich geändert haben)
@@ -172,16 +233,20 @@
   // ---------- Feld-Eingabe ----------
 
   /**
-   * Parst ein Feld: „valid“ aktualisiert den Draft, „invalid“ (inkl. Zwischenzustände
-   * wie leer oder „9,“) invalidiert nur den Button — Draft und Preview-Cache-Daten
-   * bleiben unverändert.
+   * Parst ein Feld in der aktiven Einheit (Prozent oder Punkte): „valid“ aktualisiert
+   * den Draft (intern Immer Prozent; LEER = null = Schema-Default), „invalid“
+   * (Zwischenzustände wie „9,“) invalidiert nur den Button — Draft und
+   * Preview-Cache-Daten bleiben unverändert.
    */
   function parseField(raw: string): { status: "valid" | "invalid"; value: number | null } {
     const text = raw.trim();
-    if (text === "" || /[.,]$/.test(text)) return { status: "invalid", value: null };
+    if (text === "") return { status: "valid", value: null };
+    if (/[.,]$/.test(text)) return { status: "invalid", value: null };
     const n = Number(text.replace(",", "."));
-    if (!Number.isFinite(n) || n < 0 || n > 100) return { status: "invalid", value: null };
-    return { status: "valid", value: n };
+    if (!Number.isFinite(n)) return { status: "invalid", value: null };
+    const percent = toPercent(n);
+    if (percent === null || percent < 0 || percent > 100) return { status: "invalid", value: null };
+    return { status: "valid", value: percent };
   }
 
   function onFieldInput(which: 1 | 6, raw: string) {
@@ -199,14 +264,17 @@
     }
   }
 
+  /** Slider-Wert (aktive Einheit) -> Draft (Prozent) + Feldtext in der aktiven Einheit. */
   function onSliderChange(which: 1 | 6, v: number) {
+    const percent = toPercent(v);
+    if (percent === null) return;
     if (which === 1) {
-      grade1Draft = v;
-      text1 = draftToText(v);
+      grade1Draft = percent;
+      text1 = draftToText(percent);
       fieldInvalid1 = false;
     } else {
-      grade6Draft = v;
-      text6 = draftToText(v);
+      grade6Draft = percent;
+      text6 = draftToText(percent);
       fieldInvalid6 = false;
     }
   }
@@ -359,22 +427,49 @@
 </script>
 
 {#if !open}
-  <!-- Zugeklappt: kompakte Zeile mit den persistierten effektiven Ankern. -->
+  <!-- Zugeklappt: kompakte Zeile mit den persistierten effektiven Ankern (aktive Einheit). -->
   <div class="flex items-center justify-between gap-2">
     <p class="text-xs text-muted-foreground">
-      Beste Note ab {formatNumDe(effectivePersisted[0])} % · Schlechteste Note bis
-      {formatNumDe(effectivePersisted[1])} %
+      Beste Note ab {formatNumDe(toDisplay(effectivePersisted[0]), 4)} {unitLabel} ·
+      Schlechteste Note bis {formatNumDe(toDisplay(effectivePersisted[1]), 4)} {unitLabel}
     </p>
     <Button size="sm" variant="outline" onclick={() => (open = true)}>Anpassen</Button>
   </div>
 {:else}
   <div class="flex flex-col gap-3">
+    <!-- Einheit der Schwellen (Tab über den Slidern): Prozent oder absolute Punkte.
+         „Punkte“ nur verfügbar, wenn Aufgaben mit Maxima erfasst sind (Nenner > 0);
+         die Umrechnung läuft über die Summe der Aufgaben-Maxima (tasksMaxSum). -->
+    <div class="flex items-center justify-between gap-2">
+      <span class="text-xs text-muted-foreground">Einheit der Schwellen</span>
+      <ToggleGroup
+        type="single"
+        value={activeMode}
+        onValueChange={(v) => {
+          if (v === "percent" || v === "points") setUnitMode(v);
+        }}
+        aria-label="Einheit der Schwellen"
+      >
+        <ToggleGroupItem value="percent" size="sm">Prozent</ToggleGroupItem>
+        <ToggleGroupItem
+          value="points"
+          size="sm"
+          disabled={!pointsAvailable}
+          title={pointsAvailable
+            ? "Grenzen in absoluten Punkten eingeben (Umrechnung über die Summe der Aufgaben-Maxima)"
+            : "Punkte-Modus nicht verfügbar: noch keine Aufgaben mit Maxima angelegt"}
+        >
+          Punkte
+        </ToggleGroupItem>
+      </ToggleGroup>
+    </div>
+
     <!-- Anker 1: „Beste Note ab“ -->
     <div class="flex flex-col gap-1.5">
       <div class="flex items-baseline justify-between gap-2">
         <Label for="adjuster-grade1" class="text-xs text-muted-foreground">Beste Note ab</Label>
         <span class="text-[11px] text-muted-foreground tabular-nums">
-          Schema-Default {formatNumDe(default1)} %
+          Schema-Default {formatNumDe(toDisplay(default1), 4)} {unitLabel}
         </span>
       </div>
       <div class="flex items-center gap-2">
@@ -382,11 +477,11 @@
           bind:value={slider1}
           onValueChange={(v) => onSliderChange(1, v)}
           min={0}
-          max={100}
+          max={activeMode === "points" ? tasksMaxSum : 100}
           step={0.5}
           class="flex-1"
-          thumbLabel="Beste Note ab (Prozent)"
-          aria-label="Beste Note ab (Prozent)"
+          thumbLabel={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
+          aria-label={`Beste Note ab (${activeMode === "points" ? "Punkten" : "Prozent"})`}
         />
         <Input
           id="adjuster-grade1"
@@ -394,12 +489,12 @@
           inputmode="decimal"
           bind:value={text1}
           oninput={(e) => onFieldInput(1, e.currentTarget.value)}
-          placeholder={formatNumDe(default1)}
+          placeholder={formatNumDe(toDisplay(default1), 4)}
           aria-invalid={fieldInvalid1 || undefined}
-          aria-label="Beste Note ab in Prozent"
+          aria-label={`Beste Note ab in ${activeMode === "points" ? "Punkten" : "Prozent"}`}
           class="h-8 w-20 text-right tabular-nums"
         />
-        <span class="text-xs text-muted-foreground">%</span>
+        <span class="text-xs text-muted-foreground">{unitLabel}</span>
       </div>
     </div>
 
@@ -410,7 +505,7 @@
           Schlechteste Note bis
         </Label>
         <span class="text-[11px] text-muted-foreground tabular-nums">
-          Schema-Default {formatNumDe(default6)} %
+          Schema-Default {formatNumDe(toDisplay(default6), 4)} {unitLabel}
         </span>
       </div>
       <div class="flex items-center gap-2">
@@ -418,11 +513,11 @@
           bind:value={slider6}
           onValueChange={(v) => onSliderChange(6, v)}
           min={0}
-          max={100}
+          max={activeMode === "points" ? tasksMaxSum : 100}
           step={0.5}
           class="flex-1"
-          thumbLabel="Schlechteste Note bis (Prozent)"
-          aria-label="Schlechteste Note bis (Prozent)"
+          thumbLabel={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}
+          aria-label={`Schlechteste Note bis (${activeMode === "points" ? "Punkten" : "Prozent"})`}
         />
         <Input
           id="adjuster-grade6"
@@ -430,12 +525,12 @@
           inputmode="decimal"
           bind:value={text6}
           oninput={(e) => onFieldInput(6, e.currentTarget.value)}
-          placeholder={formatNumDe(default6)}
+          placeholder={formatNumDe(toDisplay(default6), 4)}
           aria-invalid={fieldInvalid6 || undefined}
-          aria-label="Schlechteste Note bis in Prozent"
+          aria-label={`Schlechteste Note bis in ${activeMode === "points" ? "Punkten" : "Prozent"}`}
           class="h-8 w-20 text-right tabular-nums"
         />
-        <span class="text-xs text-muted-foreground">%</span>
+        <span class="text-xs text-muted-foreground">{unitLabel}</span>
       </div>
     </div>
 
