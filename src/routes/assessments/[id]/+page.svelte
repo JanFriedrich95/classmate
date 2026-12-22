@@ -2020,11 +2020,13 @@
           {:else}
             <Button
               variant="outline"
-              size="sm"
+              size="icon"
+              class="size-8"
               onclick={() => (editMode = true)}
-              title="Entsperrt die gesamte Tabelle für diese Sitzung (rein lokaler UI-Zustand, wird nicht gespeichert)."
+              aria-label="Tabelle entsperren (Bearbeiten)"
+              title="Tabelle entsperren (Bearbeiten) — für diese Sitzung, wird nicht gespeichert."
             >
-              <PencilIcon /> Bearbeiten
+              <LockOpenIcon />
             </Button>
           {/if}
           <NameFormatToggle />
