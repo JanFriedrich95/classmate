@@ -130,18 +130,23 @@
       <Popover.Content side="bottom" align="end" class="w-auto gap-2 p-2">
         <!-- Scroll-Gebiet mit max-h + overflow-auto am SELBEN Element (zuverlässig);
              keine bits-ui ScrollArea (Viewport braucht definite Höhe). -->
-        <div class="max-h-64 overflow-y-auto">
+        <div class="max-h-80 overflow-y-auto">
           <GradeKeyTable {rows} {tasksMaxSum} />
         </div>
-        <div class="flex justify-end border-t pt-2">
-          <Button
-            size="sm"
-            variant="outline"
-            onclick={pinPanel}
-            aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
-          >
-            <PinIcon /> Anpinnen
-          </Button>
+        <div class="flex flex-col gap-2 border-t pt-2">
+          <p class="text-xs text-muted-foreground">
+            Nach dem Anpinnen lässt sich der Schlüssel im Panel bearbeiten.
+          </p>
+          <div class="flex justify-end">
+            <Button
+              size="sm"
+              variant="outline"
+              onclick={pinPanel}
+              aria-label="Notenschlüssel neben der Punktetabelle anpinnen"
+            >
+              <PinIcon /> Anpinnen
+            </Button>
+          </div>
         </div>
       </Popover.Content>
     </Popover.Root>

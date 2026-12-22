@@ -2170,7 +2170,11 @@
             <XIcon />
           </Button>
         </div>
-        <div class="max-h-[calc(100vh-6rem)] overflow-y-auto p-3">
+        <!-- KEIN Scroll-Wrapper mehr am aside-Panel: Das Panel hat natürliche Höhe
+             (grade-key-panel.svelte scrollt nur die Tabelle intern, max-h-[40vh]),
+             damit der Adjuster mit „Übernehmen“/„Zurücksetzen“ ohne Scrollen
+             erreichbar bleibt. -->
+        <div class="p-3">
           <GradeKeyPanel
             scheme={overview.scheme}
             rows={thresholdTableRows}

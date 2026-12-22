@@ -16,12 +16,12 @@
    * ist bzw. keine Preview-Zeilen liefert, zeigt die Tabelle die persistierten Zeilen
    * (`rows`).
    *
-   * Scrollen: EIN Scroll-Gebiet für den gesamten Panel-Inhalt (max-h + overflow-auto
-   * am selben Element). Bewusst KEINE bits-ui ScrollArea: deren Viewport (height:100%)
-   * benötigt eine definite Höhe — in Auto-/max-height-Containern schrumpft sie nicht
-   * und malt über benachbarte Inhalte (Overlap-Fehler). Das Panel wird auf 75 vh
-   * begrenzt, damit aside-Card (Header + Panel) und Sheet-Header in den Viewport
-   * passen und keine Inhalte unerreichbar werden.
+   * Scrollen: Das PANEL selbst scrollt NICHT (natürliche Höhe, kein max-h/overflow) —
+   * nur die TABELLE bekommt ein begrenztes Scroll-Gebiet (max-h + overflow-auto am
+   * selben Element, zuverlässig; keine bits-ui ScrollArea, deren Viewport eine
+   * definite Höhe braucht). So bleibt der Adjuster mit „Übernehmen“/„Zurücksetzen“
+   * direkt unter der Tabelle ohne Scrollen erreichbar. Das Sheet (schmales Fenster)
+   * scrollt stattdessen sein Body (Container in der Route).
    */
   let {
     /** Notenschema der Klasse (Anker-Felder, Nenner, Labels). */
@@ -51,17 +51,17 @@
   const tableRows = $derived(previewRows ?? rows);
 </script>
 
-<div class="max-h-[75vh] overflow-y-auto">
-  <div class="flex flex-col gap-3">
+<div class="flex flex-col gap-3">
+  <div class="max-h-[40vh] overflow-y-auto">
     <GradeKeyTable rows={tableRows} {tasksMaxSum} />
-    <GradeKeyAdjuster
-      {exam}
-      {scheme}
-      {tasksMaxSum}
-      {currentCounts}
-      {onApply}
-      bind:open={adjusterOpen}
-      bind:previewRows
-    />
   </div>
+  <GradeKeyAdjuster
+    {exam}
+    {scheme}
+    {tasksMaxSum}
+    {currentCounts}
+    {onApply}
+    bind:open={adjusterOpen}
+    bind:previewRows
+  />
 </div>
