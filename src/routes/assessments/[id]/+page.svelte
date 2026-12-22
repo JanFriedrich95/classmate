@@ -1778,24 +1778,6 @@
     />
   </div>
 
-  <!-- Kompaktzeile „Bewertungsparameter“ (ersetzt die einstige Card
-       exam-grading-params.svelte): Schema-Badge, Grenzwert-Badges, die beiden umgezogenen
-       KPIs, Info-Tooltip und der Trigger „Notenschlüssel“ (Popover mit Tabelle und
-       Pin-Button, der das Panel andockt). Steht nur in diesem Points-Zweig der Route —
-       bei 'direct'/'average' entfällt der Bereich (dort war die einstige Card ebenfalls
-       nicht sichtbar). -->
-  {#if overview}
-    <ExamGradingCompactRow
-      scheme={overview.scheme}
-      rows={thresholdTableRows}
-      {tasksMaxSum}
-      gradeAtHalfPoints={overview.grade_at_half_points ?? null}
-      {keyExplanation}
-      panelOpen={keyPanelOpen}
-      onPinPanel={openKeyPanel}
-    />
-  {/if}
-
   <section class="overflow-hidden rounded-md border bg-background" aria-label="Aufgaben">
     <div class="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
       <h2 class="text-sm font-semibold">Aufgaben</h2>
@@ -1962,6 +1944,26 @@
       {/if}
     </div>
   </section>
+
+  <!-- Kompaktzeile „Bewertungsparameter“ (ersetzt die einstige Card
+       exam-grading-params.svelte): Schema-Badge, Grenzwert-Badges, die beiden umgezogenen
+       KPIs, Info-Tooltip und der Trigger „Notenschlüssel“ (ButtonGroup: Drop-over mit
+       Tabelle + Pin-Button, der das Panel andockt). Steht ABSICHTLICH direkt über dem
+       Punkteraster (unter der Aufgaben-Card), damit Trigger und angedocktes Panel
+       räumlich zusammengehören — das Anpinnen passiert genau dort, wo das Panel
+       erscheint. Nur in diesem Points-Zweig der Route — bei 'direct'/'average'
+       entfällt der Bereich (dort war die einstige Card ebenfalls nicht sichtbar). -->
+  {#if overview}
+    <ExamGradingCompactRow
+      scheme={overview.scheme}
+      rows={thresholdTableRows}
+      {tasksMaxSum}
+      gradeAtHalfPoints={overview.grade_at_half_points ?? null}
+      {keyExplanation}
+      panelOpen={keyPanelOpen}
+      onPinPanel={openKeyPanel}
+    />
+  {/if}
 
   <!-- Punktebereich: CSS-Grid mit Hauptspalte (Punkteraster, minmax(0,1fr)) und optionaler
        rechter Aside-Spalte (~340 px) für das Notenschlüssel-Panel. Die Aside wird NUR
